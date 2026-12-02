@@ -1,5 +1,5 @@
 name = "catalog-api"
-main = "build/worker/shim.mjs"
+main = "build/index.js"
 compatibility_date = "2026-11-01"
 workers_dev = true
 preview_urls = false
@@ -13,3 +13,22 @@ APP_NAME = "Sonari"
 
 [build]
 command = "worker-build --release"
+
+[[kv_namespaces]]
+binding = "CREDENTIALS"
+
+[[ratelimits]]
+name = "REQUEST_LIMIT"
+namespace_id = "783122401"
+simple = { limit = 60, period = 60 }
+
+[triggers]
+crons = ["0 * * * *"]
+
+[env.staging]
+name = "catalog-api-staging"
+
+[[env.staging.ratelimits]]
+name = "REQUEST_LIMIT"
+namespace_id = "783122402"
+simple = { limit = 60, period = 60 }

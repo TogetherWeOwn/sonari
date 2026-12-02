@@ -1,13 +1,348 @@
+mod credentials;
+mod routes;
+
+use std::fmt::Write as _;
+
+use catalog_core::{catalog::Resource, resolve::Kind};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use worker::wasm_bindgen::JsCast;
 use worker::*;
 
+use crate::routes::{Call, Route};
+
+#[derive(Clone, Copy)]
+struct ApiError {
+    status: u16,
+    code: &'static str,
+}
+
+impl ApiError {
+    const INTERNAL: Self = Self::new(500, "internal_error");
+    const NOT_FOUND: Self = Self::new(404, "not_found");
+    const CREDENTIALS: Self = Self::new(503, "upstream_credentials_unavailable");
+    const UPSTREAM: Self = Self::new(502, "upstream_error");
+
+    const fn new(status: u16, code: &'static str) -> Self {
+        Self { status, code }
+    }
+
+    const fn bad(code: &'static str) -> Self {
+        Self::new(400, code)
+    }
+
+    fn response(self, request_id: &str) -> Result<Response> {
+        let mut response =
+            Response::from_json(&json!({"error": self.code, "request_id": request_id}))?
+                .with_status(self.status);
+        match self.status {
+            401 => response.headers_mut().set("WWW-Authenticate", "Bearer")?,
+            405 => response.headers_mut().set("Allow", "GET")?,
+            429 => response.headers_mut().set("Retry-After", "60")?,
+            _ => {}
+        }
+        Ok(response)
+    }
+}
+
+#[derive(Default)]
+struct RequestLog {
+    upstream_ms: u64,
+    cache_hit: bool,
+}
+
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    let configured = env.var("APP_NAME").ok().map(|v| v.to_string());
-    let name = catalog_core::app_name(configured.as_deref()).to_string();
-    Router::with_data(name)
-        .get("/health", |_, ctx| {
-            Response::from_json(&serde_json::json!({ "ok": true, "name": ctx.data }))
+async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    let path = req.path();
+    let route = Route::from_path(&path);
+    let request_id = request_id(&req)?;
+    let mut log = RequestLog::default();
+    let result = handle(&req, &env, &ctx, route, &mut log).await;
+    let (mut response, error) = match result {
+        Ok(response) => (response, None),
+        Err(error) => (error.response(&request_id)?, Some(error.code)),
+    };
+    response
+        .headers_mut()
+        .set("Cache-Control", "private, no-store")?;
+    response.headers_mut().set("X-Request-Id", &request_id)?;
+    console_log!(
+        "{}",
+        json!({
+            "route": route.name(),
+            "status": response.status_code(),
+            "upstream_ms": log.upstream_ms,
+            "cache_hit": log.cache_hit,
+            "request_id": request_id,
+            "error": error,
         })
-        .run(req, env)
+    );
+    Ok(response)
+}
+
+#[event(scheduled)]
+async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    credentials::hourly(&env).await;
+}
+
+async fn handle(
+    req: &Request,
+    env: &Env,
+    ctx: &Context,
+    route: Route<'_>,
+    log: &mut RequestLog,
+) -> std::result::Result<Response, ApiError> {
+    if matches!(route, Route::Unknown) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    if req.method() != Method::Get {
+        return Err(ApiError::new(405, "method_not_allowed"));
+    }
+    if matches!(route, Route::Health) {
+        let configured = env.var("APP_NAME").ok().map(|value| value.to_string());
+        return Response::from_json(&json!({
+            "ok": true,
+            "name": catalog_core::app_name(configured.as_deref()),
+            "commit": env.var("DEPLOY_COMMIT").ok().map(|value| value.to_string()),
+        }))
+        .map_err(|_| ApiError::INTERNAL);
+    }
+
+    authenticate(req, env).await?;
+    let url = req
+        .url()
+        .map_err(|_| ApiError::bad("invalid_request_url"))?;
+    let (call, resolved) = route.call(&url)?;
+    let cache = Cache::default();
+    let key = call.cache_key(&url);
+    let cached = match cache.get(&key, false).await {
+        Ok(Some(mut response)) => response.json::<Value>().await.ok(),
+        _ => None,
+    };
+    let value = match cached {
+        Some(value) => {
+            log.cache_hit = true;
+            value
+        }
+        None => {
+            let started = now_ms();
+            let result = catalog(env, &call).await;
+            log.upstream_ms = now_ms().saturating_sub(started);
+            let value = result?;
+            if let Ok(mut response) = Response::from_json(&value) {
+                if response
+                    .headers_mut()
+                    .set("Cache-Control", &format!("public, max-age={}", call.ttl))
+                    .is_ok()
+                {
+                    ctx.wait_until(async move {
+                        let _ = cache.put(&key, response).await;
+                    });
+                }
+            }
+            value
+        }
+    };
+    let value = match resolved {
+        Some(reference) => json!({ "type": reference.kind, "id": reference.id, "object": value }),
+        None => value,
+    };
+    Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
+}
+
+async fn authenticate(req: &Request, env: &Env) -> std::result::Result<(), ApiError> {
+    let unauthorized = ApiError::new(401, "unauthorized");
+    let header = req
+        .headers()
+        .get("Authorization")
+        .map_err(|_| unauthorized)?
+        .ok_or(unauthorized)?;
+    let mut parts = header.split_ascii_whitespace();
+    let (Some(scheme), Some(key), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(unauthorized);
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || key.len() > 1024 {
+        return Err(unauthorized);
+    }
+
+    let owner = env
+        .secret("OWNER_API_KEY")
+        .map_err(|_| ApiError::INTERNAL)?
+        .to_string();
+    if owner.is_empty() {
+        return Err(ApiError::INTERNAL);
+    }
+    let readers = env
+        .secret("API_KEYS")
+        .ok()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let readers = readers.trim();
+    let keys: Vec<String> = if readers.starts_with('[') {
+        serde_json::from_str(readers).map_err(|_| ApiError::INTERNAL)?
+    } else {
+        readers
+            .split([',', '\n'])
+            .map(|key| key.trim().to_owned())
+            .collect()
+    };
+
+    let hash = Sha256::digest(key.as_bytes());
+    let accepted = std::iter::once(owner.as_str())
+        .chain(keys.iter().map(String::as_str))
+        .filter(|key| !key.is_empty())
+        .map(|key| hash.ct_eq(&Sha256::digest(key.as_bytes())))
+        .fold(subtle::Choice::from(0), |accepted, matched| {
+            accepted | matched
+        });
+    if !bool::from(accepted) {
+        return Err(unauthorized);
+    }
+    let rate_key = hash
+        .iter()
+        .fold(String::with_capacity(64), |mut encoded, byte| {
+            let _ = write!(&mut encoded, "{byte:02x}");
+            encoded
+        });
+    let outcome = env
+        .rate_limiter("REQUEST_LIMIT")
+        .map_err(|_| ApiError::INTERNAL)?
+        .limit(rate_key)
         .await
+        .map_err(|_| ApiError::new(503, "rate_limit_unavailable"))?;
+    if !outcome.success {
+        return Err(ApiError::new(429, "rate_limit_exceeded"));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct UpstreamError {
+    message: Option<String>,
+}
+
+enum CatalogResponse {
+    Success(Value),
+    RejectedCredentials,
+    Failure(ApiError),
+}
+
+async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
+    let token = env
+        .secret("UPSTREAM_USER_AUTH_TOKEN")
+        .ok()
+        .map(|secret| secret.to_string());
+    let credentials = credentials::read(env).await?;
+    let outcome = request_catalog(call, &credentials.app_id, token.as_deref()).await?;
+    let outcome = match outcome {
+        CatalogResponse::RejectedCredentials => {
+            let replacement = credentials::recover(env, &credentials).await?;
+            request_catalog(call, &replacement.app_id, token.as_deref()).await?
+        }
+        outcome => outcome,
+    };
+    match outcome {
+        CatalogResponse::Success(value) => Ok(value),
+        CatalogResponse::Failure(error) => Err(error),
+        CatalogResponse::RejectedCredentials => Err(ApiError::CREDENTIALS),
+    }
+}
+
+async fn request_catalog(
+    call: &Call,
+    app_id: &str,
+    token: Option<&str>,
+) -> std::result::Result<CatalogResponse, ApiError> {
+    let url = call.upstream_url(app_id)?;
+    let headers = Headers::new();
+    headers
+        .set("Accept", "application/json")
+        .map_err(|_| ApiError::INTERNAL)?;
+    headers
+        .set("X-App-Id", app_id)
+        .map_err(|_| ApiError::CREDENTIALS)?;
+    if let Some(token) = token.filter(|token| !token.is_empty()) {
+        headers
+            .set("X-User-Auth-Token", token)
+            .map_err(|_| ApiError::INTERNAL)?;
+    }
+    let mut response = fetch_upstream(&url, headers).await?;
+    let status = response.status_code();
+    match status {
+        200 => {
+            let body = response.text().await.map_err(|_| ApiError::UPSTREAM)?;
+            let normalized = call
+                .resource
+                .normalize(&body)
+                .map_err(|_| ApiError::UPSTREAM)?
+                .ok_or(ApiError::UPSTREAM)?;
+            if matches!(call.resource, Resource::Entity(Kind::Playlist))
+                && normalized["is_public"] != true
+            {
+                return Ok(CatalogResponse::Failure(ApiError::NOT_FOUND));
+            }
+            Ok(CatalogResponse::Success(normalized))
+        }
+        400 | 401 => {
+            let error = response
+                .json::<UpstreamError>()
+                .await
+                .ok()
+                .and_then(|error| error.message)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if error.contains("invalid app id")
+                || error.contains("invalid app_id")
+                || error.contains("invalid application id")
+                || error.contains("signature")
+            {
+                return Ok(CatalogResponse::RejectedCredentials);
+            }
+            let error = if status == 401 {
+                ApiError::new(502, "upstream_authentication_required")
+            } else {
+                ApiError::bad("upstream_rejected_query")
+            };
+            Ok(CatalogResponse::Failure(error))
+        }
+        404 => Ok(CatalogResponse::Failure(ApiError::NOT_FOUND)),
+        429 => Ok(CatalogResponse::Failure(ApiError::new(
+            503,
+            "upstream_rate_limited",
+        ))),
+        _ => Ok(CatalogResponse::Failure(ApiError::UPSTREAM)),
+    }
+}
+
+async fn fetch_upstream(url: &Url, headers: Headers) -> std::result::Result<Response, ApiError> {
+    let mut init = RequestInit::new();
+    init.with_headers(headers)
+        .with_redirect(RequestRedirect::Manual);
+    let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
+    let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(10_000));
+    Fetch::Request(request)
+        .send_with_signal(&signal)
+        .await
+        .map_err(|_| ApiError::UPSTREAM)
+}
+
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+fn request_id(req: &Request) -> Result<String> {
+    if let Some(ray) = req.headers().get("cf-ray")?.filter(|ray| {
+        !ray.is_empty()
+            && ray.len() <= 128
+            && ray
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return Ok(ray);
+    }
+    let global: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
+    let crypto = global.crypto()?;
+    Ok(crypto.random_uuid())
 }
