@@ -1,0 +1,163 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use catalog_core::credentials::{bundle_version, parse_bundle, Credentials};
+use worker::{console_error, Delay, Env, Headers, Url};
+
+use crate::{fetch_upstream, now_ms, ApiError};
+
+const LOGIN: &str = "https://play.qobuz.com/login";
+const KV_KEY: &str = "upstream-credentials-v1";
+const FRESH_MS: u64 = 60_000;
+const WAIT_MS: u64 = 25_000;
+
+thread_local! {
+    static REFRESH: RefCell<RefreshState> = RefCell::new(RefreshState::default());
+}
+
+#[derive(Default)]
+struct RefreshState {
+    cached: Option<(Rc<Credentials>, u64)>,
+    busy: bool,
+    retry_after: u64,
+    recovery_after: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Check {
+    Read,
+    Rejected(u64),
+    Hourly,
+}
+
+pub async fn read(env: &Env) -> Result<Rc<Credentials>, ApiError> {
+    access(env, Check::Read).await
+}
+
+pub async fn recover(env: &Env, rejected: &Credentials) -> Result<Rc<Credentials>, ApiError> {
+    access(env, Check::Rejected(rejected.fetched_at)).await
+}
+
+pub async fn hourly(env: &Env) {
+    if let Err(error) = access(env, Check::Hourly).await {
+        console_error!(
+            "{}",
+            serde_json::json!({"event": "credential_version_check", "error": error.code})
+        );
+    }
+}
+
+fn current(state: &RefreshState, check: Check, now: u64) -> Option<Rc<Credentials>> {
+    let (credentials, expires) = state.cached.as_ref()?;
+    match check {
+        Check::Read if *expires > now => Some(credentials.clone()),
+        Check::Rejected(version) if credentials.fetched_at > version => Some(credentials.clone()),
+        _ => None,
+    }
+}
+
+struct Guard;
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        REFRESH.with_borrow_mut(|state| state.busy = false);
+    }
+}
+
+async fn access(env: &Env, check: Check) -> Result<Rc<Credentials>, ApiError> {
+    let started = now_ms();
+    loop {
+        let now = now_ms();
+        if let Some(credentials) = REFRESH.with_borrow(|state| current(state, check, now)) {
+            return Ok(credentials);
+        }
+        let acquired = REFRESH.with_borrow_mut(|state| {
+            if now < state.retry_after
+                || (matches!(check, Check::Rejected(_)) && now < state.recovery_after)
+            {
+                return Err(ApiError::CREDENTIALS);
+            }
+            if state.busy {
+                return Ok(false);
+            }
+            state.busy = true;
+            Ok(true)
+        })?;
+        if acquired {
+            let _guard = Guard;
+            let result = update(env, check).await.map(Rc::new);
+            REFRESH.with_borrow_mut(|state| {
+                let now = now_ms();
+                match &result {
+                    Ok(credentials) => state.cached = Some((credentials.clone(), now + FRESH_MS)),
+                    Err(_) => state.retry_after = now + 5_000,
+                }
+                if matches!(check, Check::Rejected(_)) {
+                    state.recovery_after = now + FRESH_MS;
+                }
+            });
+            return result;
+        }
+        if now.saturating_sub(started) >= WAIT_MS {
+            return Err(ApiError::CREDENTIALS);
+        }
+        // Each waiter uses its own timer, so no request awaits another request's I/O.
+        Delay::from(Duration::from_millis(100)).await;
+    }
+}
+
+async fn update(env: &Env, check: Check) -> Result<Credentials, ApiError> {
+    let kv = env.kv("CREDENTIALS").map_err(|_| ApiError::CREDENTIALS)?;
+    let saved = kv
+        .get(KV_KEY)
+        .json::<Credentials>()
+        .await
+        .map_err(|_| ApiError::CREDENTIALS)?;
+    let local = REFRESH.with_borrow(|state| state.cached.as_ref().map(|(value, _)| value.clone()));
+    let saved = match (saved, local) {
+        (Some(saved), Some(local)) if saved.fetched_at >= local.fetched_at => Some(saved),
+        (_, Some(local)) => Some((*local).clone()),
+        (saved, None) => saved,
+    };
+    if let Some(saved) = &saved {
+        match check {
+            Check::Read => return Ok(saved.clone()),
+            Check::Rejected(version) if saved.fetched_at > version => return Ok(saved.clone()),
+            _ => {}
+        }
+    }
+
+    let login = text(LOGIN).await?;
+    let version = bundle_version(&login).ok_or(ApiError::CREDENTIALS)?;
+    if matches!(check, Check::Hourly) {
+        if let Some(saved) = saved.filter(|saved| saved.bundle_version == version) {
+            return Ok(saved);
+        }
+    }
+
+    let bundle = text(&format!(
+        "https://play.qobuz.com/resources/{version}/bundle.js"
+    ))
+    .await?;
+    let cached =
+        parse_bundle(&bundle, version.to_owned(), now_ms()).ok_or(ApiError::CREDENTIALS)?;
+    let json = serde_json::to_string(&cached).map_err(|_| ApiError::CREDENTIALS)?;
+    kv.put(KV_KEY, json)
+        .map_err(|_| ApiError::CREDENTIALS)?
+        .execute()
+        .await
+        .map_err(|_| ApiError::CREDENTIALS)?;
+    Ok(cached)
+}
+
+async fn text(url: &str) -> Result<String, ApiError> {
+    let url = Url::parse(url).map_err(|_| ApiError::CREDENTIALS)?;
+    let mut res = fetch_upstream(&url, Headers::new())
+        .await
+        .map_err(|_| ApiError::CREDENTIALS)?;
+    if res.status_code() != 200 {
+        return Err(ApiError::CREDENTIALS);
+    }
+    res.text().await.map_err(|_| ApiError::CREDENTIALS)
+}

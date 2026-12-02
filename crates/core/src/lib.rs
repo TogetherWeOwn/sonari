@@ -1,6 +1,10 @@
 //! Pure catalog primitives: upstream response shapes, normalisation and credential parsing.
 //! No I/O here, so everything is unit-testable on the host.
 
+pub mod catalog;
+pub mod credentials;
+pub mod resolve;
+
 /// Display name for the product, read from configuration (`APP_NAME`).
 pub fn app_name(configured: Option<&str>) -> &str {
     match configured {

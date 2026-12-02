@@ -1,0 +1,440 @@
+pub mod upstream;
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use self::upstream::{
+    Album, Artist, Credits, Dates, Featured, Genre, Genres, Image, Label, Named, Page, Playlist,
+    PlaylistImage, Quality, Track,
+};
+use crate::resolve::Kind;
+
+static TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,2}:\d{2}$").unwrap());
+
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub struct Performer {
+    pub name: String,
+    pub roles: Vec<String>,
+}
+
+pub fn performers(input: &str) -> Vec<Performer> {
+    let mut credits: Vec<Performer> = Vec::new();
+    for entry in input.split(" - ") {
+        let mut tokens = entry
+            .split(',')
+            .map(str::trim)
+            .filter(|token| !token.is_empty() && !TIME.is_match(token));
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        let index = credits
+            .iter()
+            .position(|credit| credit.name.eq_ignore_ascii_case(name))
+            .unwrap_or_else(|| {
+                credits.push(Performer {
+                    name: name.into(),
+                    roles: Vec::new(),
+                });
+                credits.len() - 1
+            });
+        let roles = &mut credits[index].roles;
+        for token in tokens {
+            if !roles.iter().any(|role| role.eq_ignore_ascii_case(token)) {
+                roles.push(token.into());
+            }
+        }
+    }
+    credits
+}
+
+#[derive(Serialize)]
+struct ArtistName<'a> {
+    id: Option<String>,
+    name: &'a str,
+    role: &'static str,
+}
+
+fn artists<'a>(credits: &'a Credits, performers: &'a [Performer]) -> Vec<ArtistName<'a>> {
+    let mut artists: Vec<ArtistName<'a>> = Vec::new();
+    let mut add = |artist: &'a Named, role| {
+        let Some(name) = artist.name.as_deref().filter(|name| !name.is_empty()) else {
+            return;
+        };
+        let id = artist.id.as_ref().map(ToString::to_string);
+        if let Some(existing) = artists
+            .iter_mut()
+            .find(|existing| match (&id, &existing.id) {
+                (Some(id), Some(existing)) => id == existing,
+                _ => existing.name.eq_ignore_ascii_case(name),
+            })
+        {
+            existing.id = existing.id.take().or(id);
+            if role == "main" {
+                existing.role = role;
+            }
+        } else {
+            artists.push(ArtistName { id, name, role });
+        }
+    };
+    if let Some(main) = credits.performer.as_ref().or(credits.artist.as_ref()) {
+        add(main, "main");
+    }
+    for credit in credits.artists.as_deref().unwrap_or_default() {
+        let roles = credit
+            .roles
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(credit.role.as_deref());
+        let featured = credit
+            .is_featured
+            .unwrap_or_else(|| roles.into_iter().any(featured_role));
+        add(&credit.artist, if featured { "featured" } else { "main" });
+    }
+    for credit in performers {
+        let role = if credit.roles.iter().any(|role| featured_role(role)) {
+            "featured"
+        } else if credit.roles.iter().any(|role| {
+            role.eq_ignore_ascii_case("mainartist") || role.eq_ignore_ascii_case("main artist")
+        }) {
+            "main"
+        } else {
+            continue;
+        };
+        if !artists
+            .iter()
+            .any(|existing| existing.name.eq_ignore_ascii_case(&credit.name))
+        {
+            artists.push(ArtistName {
+                id: None,
+                name: &credit.name,
+                role,
+            });
+        }
+    }
+    artists
+}
+
+fn featured_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "featured" | "featuredartist" | "featured artist" | "featuring"
+    )
+}
+
+fn named(value: &Named) -> Value {
+    json!({ "id": value.id.as_ref().map(ToString::to_string), "name": value.name })
+}
+
+fn cover(
+    small: Option<&str>,
+    thumbnail: Option<&str>,
+    large: Option<&str>,
+    max: Option<&str>,
+) -> Value {
+    let original = large
+        .filter(|url| url.contains("_600"))
+        .map(|url| url.replacen("_600", "_org", 1));
+    json!({
+        "small": small,
+        "thumbnail": thumbnail,
+        "large": large,
+        "max": max.or(original.as_deref()),
+    })
+}
+
+fn cover_image(image: &Image) -> Value {
+    cover(
+        image.small.as_deref(),
+        image.thumbnail.as_deref(),
+        image.large.as_deref(),
+        image.max.as_deref().or(image.original.as_deref()),
+    )
+}
+
+fn playlist_cover(playlist: &Playlist) -> Option<Value> {
+    let first = playlist.images.as_deref()?.first()?;
+    match first {
+        PlaylistImage::Sizes(image) => Some(cover_image(image)),
+        PlaylistImage::Url(url) => Some(playlist_cover_urls(playlist, Some(url))),
+    }
+}
+
+fn first_url(urls: &Option<Vec<String>>) -> Option<&str> {
+    urls.as_deref()?.first().map(String::as_str)
+}
+
+fn playlist_cover_urls(playlist: &Playlist, fallback: Option<&str>) -> Value {
+    cover(
+        first_url(&playlist.images150),
+        first_url(&playlist.images300),
+        first_url(&playlist.images600).or(fallback),
+        None,
+    )
+}
+
+fn quality(
+    direct: &Quality,
+    rights: Option<&Quality>,
+    audio: Option<&Quality>,
+    album: Option<&Quality>,
+) -> Value {
+    let sources = [Some(direct), rights, audio, album];
+    json!({
+        "max_bit_depth": sources.iter().flatten().find_map(|value| value.maximum_bit_depth),
+        "max_sample_rate_khz": sources.iter().flatten().find_map(|value| value.maximum_sampling_rate),
+        "hires": sources.iter().flatten().find_map(|value| value.hires),
+        "hires_streamable": sources.iter().flatten().find_map(|value| value.hires_streamable),
+    })
+}
+
+fn release_dates(dates: &Dates, fallback: Option<&Dates>) -> Value {
+    let store = |dates: &Dates| {
+        dates
+            .release_date_download
+            .clone()
+            .or_else(|| dates.release_date_stream.clone())
+            .or_else(|| dates.release_date.clone())
+    };
+    json!({
+        "original": dates.release_date_original.as_ref().or_else(|| fallback.and_then(|dates| dates.release_date_original.as_ref())),
+        "store": store(dates).or_else(|| fallback.and_then(store)),
+    })
+}
+
+pub fn page<T>(page: &Page<T>, normalize: impl Fn(&T) -> Value) -> Value {
+    let items: Vec<_> = page.items.iter().flatten().map(normalize).collect();
+    json!({ "items": items, "total": page.total, "offset": page.offset, "limit": page.limit })
+}
+
+pub fn album(album: &Album) -> Value {
+    let credits = performers(album.credits.performers.as_deref().unwrap_or_default());
+    let tracks = album
+        .tracks
+        .as_ref()
+        .map(|tracks| page(tracks, |track| track_with_album(track, Some(album))));
+    let goodies: Vec<_> = album
+        .goodies
+        .iter()
+        .flatten()
+        .filter_map(|goodie| {
+            let url = goodie.url.as_deref().filter(|url| !url.is_empty())?;
+            Some(json!({ "name": goodie.name, "url": url }))
+        })
+        .collect();
+    json!({
+        "id": album.id.to_string(),
+        "title": album.title,
+        "version": album.version,
+        "artists": artists(&album.credits, &credits),
+        "composer": album.credits.composer.as_ref().map(named),
+        "performers": credits,
+        "upc": album.upc.as_ref().map(ToString::to_string),
+        "label": album.label.as_ref().map(named),
+        "copyright": album.copyright,
+        "genre": album.genre.as_ref().map(named),
+        "release_dates": release_dates(&album.dates, None),
+        "duration": album.duration,
+        "explicit": album.parental_warning,
+        "quality": quality(&album.quality, album.rights.as_ref(), album.audio_info.as_ref(), None),
+        "cover": album.image.as_ref().map(cover_image),
+        "goodies": goodies,
+        "tracks_count": album.tracks_count,
+        "discs_count": album.media_count,
+        "tracks": tracks,
+    })
+}
+
+pub fn track(track: &Track) -> Value {
+    track_with_album(track, None)
+}
+
+fn track_with_album(track: &Track, parent: Option<&Album>) -> Value {
+    let album = track.album.as_deref().or(parent);
+    let credits = performers(track.credits.performers.as_deref().unwrap_or_default());
+    let mut track_artists = artists(&track.credits, &credits);
+    if track_artists.is_empty() {
+        if let Some(album) = album {
+            track_artists = artists(&album.credits, &[]);
+        }
+    }
+    json!({
+        "id": track.id.to_string(),
+        "title": track.title,
+        "version": track.version,
+        "artists": track_artists,
+        "composer": track.credits.composer.as_ref().map(named),
+        "performers": credits,
+        "isrc": track.isrc,
+        "upc": album.and_then(|album| album.upc.as_ref()).map(ToString::to_string),
+        "album": album.map(|album| json!({ "id": album.id.to_string(), "title": album.title })),
+        "label": track.label.as_ref().or_else(|| album.and_then(|album| album.label.as_ref())).map(named),
+        "copyright": track.copyright.as_ref().or_else(|| album.and_then(|album| album.copyright.as_ref())),
+        "genre": track.genre.as_ref().or_else(|| album.and_then(|album| album.genre.as_ref())).map(named),
+        "track_number": track.track_number,
+        "disc_number": track.media_number,
+        "release_dates": release_dates(&track.dates, album.map(|album| &album.dates)),
+        "duration": track.duration,
+        "explicit": track.parental_warning,
+        "quality": quality(&track.quality, track.rights.as_ref(), track.audio_info.as_ref(), album.map(|album| &album.quality)),
+        "cover": track.image.as_ref().or_else(|| album.and_then(|album| album.image.as_ref())).map(cover_image),
+    })
+}
+
+pub fn artist(artist: &Artist) -> Value {
+    let image = artist.image.as_ref().or(artist.images.as_ref());
+    json!({
+        "id": artist.id.to_string(),
+        "name": artist.name,
+        "cover": image.map(|image| cover_image(image.portrait.as_deref().unwrap_or(image))),
+        "albums_count": artist.albums_count,
+        "albums": artist.albums.as_ref().map(|albums| page(albums, album)),
+    })
+}
+
+pub fn playlist(playlist: &Playlist) -> Value {
+    let cover = playlist
+        .image
+        .as_ref()
+        .map(cover_image)
+        .or_else(|| playlist_cover(playlist))
+        .or_else(|| {
+            (playlist.images150.is_some()
+                || playlist.images300.is_some()
+                || playlist.images600.is_some())
+            .then(|| playlist_cover_urls(playlist, None))
+        });
+    json!({
+        "id": playlist.id.to_string(),
+        "title": playlist.name,
+        "description": playlist.description,
+        "cover": cover,
+        "duration": playlist.duration,
+        "tracks_count": playlist.tracks_count,
+        "tracks": playlist.tracks.as_ref().map(|tracks| page(tracks, track)),
+    })
+}
+
+pub fn label(label: &Label) -> Value {
+    json!({
+        "id": label.id.to_string(),
+        "name": label.name,
+        "description": label.description,
+        "cover": label.image.as_ref().map(cover_image),
+        "albums_count": label.albums_count,
+        "albums": label.albums.as_ref().map(|albums| page(albums, album)),
+    })
+}
+
+pub fn genre(genre: &Genre) -> Value {
+    json!({
+        "id": genre.id.to_string(),
+        "name": genre.name,
+        "parent_id": genre.parent_id.as_ref().map(ToString::to_string),
+        "cover": genre.image.as_ref().map(cover_image),
+        "color": genre.color,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum Resource {
+    Search(Kind),
+    Entity(Kind),
+    ArtistReleases,
+    Genres,
+    Featured,
+}
+
+impl Resource {
+    pub fn normalize(self, body: &str) -> serde_json::Result<Option<Value>> {
+        fn from<T: serde::de::DeserializeOwned>(
+            body: &str,
+            normalize: impl FnOnce(T) -> Option<Value>,
+        ) -> serde_json::Result<Option<Value>> {
+            serde_json::from_str(body).map(normalize)
+        }
+        match self {
+            Self::Search(kind) => from(body, |search: upstream::Search| match kind {
+                Kind::Album => search.albums.as_ref().map(|results| page(results, album)),
+                Kind::Track => search.tracks.as_ref().map(|results| page(results, track)),
+                Kind::Artist => search.artists.as_ref().map(|results| page(results, artist)),
+                Kind::Playlist => search
+                    .playlists
+                    .as_ref()
+                    .map(|results| page(results, playlist)),
+                _ => None,
+            }),
+            Self::Entity(Kind::Album) => from(body, |value| Some(album(&value))),
+            Self::Entity(Kind::Track) => from(body, |value| Some(track(&value))),
+            Self::Entity(Kind::Artist) => from(body, |value| Some(artist(&value))),
+            Self::Entity(Kind::Playlist) => from(body, |value| Some(playlist(&value))),
+            Self::Entity(Kind::Label) => from(body, |value| Some(label(&value))),
+            Self::Entity(Kind::Genre) => from(body, |value| Some(genre(&value))),
+            Self::ArtistReleases => from(body, |value: upstream::ArtistReleases| {
+                value
+                    .releases
+                    .or(value.albums)
+                    .or_else(|| value.page.items.is_some().then_some(value.page))
+                    .map(|albums| page(&albums, album))
+            }),
+            Self::Genres => from(body, |value: Genres| Some(page(&value.genres, genre))),
+            Self::Featured => from(body, |value: Featured| Some(page(&value.albums, album))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn album_and_tracks_normalize_credits_and_keep_identifiers() {
+        let input = r#"{
+            "id": "test1", "title": "Synthetic release", "version": "Live",
+            "artist": {"id": 5, "name": "Performer"},
+            "artists": [{"id": 6, "name": "Guest", "roles": ["featured"]}],
+            "performers": "0:21, Performer, 2:30, Piano - Performer, piano, Writer - Guest, FeaturedArtist",
+            "upc": "0035100000000", "maximum_bit_depth": 24, "maximum_sampling_rate": 96,
+            "release_date_original": "2021-01-01", "release_date_download": "2022-01-01",
+            "image": {"small": "https://images.example/example_50.jpg", "large": "https://images.example/example_600.jpg"},
+            "goodies": [{"name": "Booklet", "url": "https://images.example/booklet.pdf"}],
+            "parental_warning": false, "hires": true,
+            "tracks": {"items": [{"id": 22, "title": "Synthetic track", "isrc": "XYABC0100001", "media_number": 2, "track_number": 1}]},
+            "upstream_only": "private"
+        }"#;
+        let result = Resource::Entity(Kind::Album)
+            .normalize(input)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["upc"], "0035100000000");
+        assert_eq!(
+            result["artists"][1],
+            json!({"id": "6", "name": "Guest", "role": "featured"})
+        );
+        assert_eq!(result["performers"][0]["roles"], json!(["Piano", "Writer"]));
+        assert_eq!(
+            result["cover"]["max"],
+            "https://images.example/example_org.jpg"
+        );
+        assert_eq!(result["explicit"], false);
+        assert!(result.get("upstream_only").is_none());
+        let track = &result["tracks"]["items"][0];
+        assert_eq!(track["id"], "22");
+        assert_eq!(track["disc_number"], 2);
+        assert_eq!(track["isrc"], "XYABC0100001");
+        assert_eq!(track["quality"]["max_bit_depth"], 24);
+        assert_eq!(track["release_dates"]["store"], "2022-01-01");
+    }
+
+    #[test]
+    fn search_selects_the_requested_collection() {
+        let result = Resource::Search(Kind::Artist)
+            .normalize(r#"{"albums":{"items":[]},"artists":{"items":[{"id":42,"name":"Example"}],"total":1}}"#)
+            .unwrap().unwrap();
+        assert_eq!(result["total"], 1);
+        assert_eq!(result["items"][0]["name"], "Example");
+    }
+}
