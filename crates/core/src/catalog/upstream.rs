@@ -75,6 +75,16 @@ pub struct ArtistCredit {
     pub is_featured: Option<bool>,
 }
 
+impl ArtistCredit {
+    pub fn listed_roles(&self) -> impl Iterator<Item = &str> {
+        self.roles
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(self.role.as_deref())
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub struct Quality {
     pub maximum_bit_depth: Option<u16>,
@@ -178,6 +188,7 @@ pub enum PlaylistImage {
 pub struct Playlist {
     pub id: Id,
     pub name: String,
+    pub is_public: Option<bool>,
     pub description: Option<String>,
     pub duration: Option<u64>,
     pub tracks_count: Option<u64>,

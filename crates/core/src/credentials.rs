@@ -35,10 +35,13 @@ pub fn bundle_version(login_html: &str) -> Option<&str> {
 
 pub fn parse_bundle(bundle: &str, version: String, fetched_at: u64) -> Option<Credentials> {
     let app_id = APP_ID.captures(bundle)?.get(1)?.as_str().to_owned();
-    let mut seeds: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut seeds: HashMap<String, Vec<&str>> = HashMap::new();
     for captures in SEED.captures_iter(bundle) {
         let [seed, timezone] = captures.extract().1;
-        seeds.entry(timezone).or_default().push(seed);
+        seeds
+            .entry(timezone.to_ascii_lowercase())
+            .or_default()
+            .push(seed);
     }
 
     let mut secrets = Vec::new();
@@ -91,7 +94,7 @@ mod tests {
         let bundle = format!(
             r#"development:{{api:{{appId:"000000000"}}}},production:{{api:{{appId:"123456789"}}}}
                a.initialSeed("c3",window.utimezone.city_one)
-               b.initialSeed("b3",window.utimezone.city_two)
+               b.initialSeed("b3",window.utimezone.City_Two)
                c.initialSeed("d",window.utimezone.invalid)
                a.initialSeed("Zg",window.utimezone.unmatched)
                name:"Area/City_One",info:"ludG",extras:"hldGlj{}"

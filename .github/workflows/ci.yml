@@ -79,6 +79,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
+          API_KEYS: ${{ secrets.API_KEYS }}
           UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
           CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
@@ -109,8 +110,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           STAGED_RUN_ID: ${{ inputs.staged_run_id }}
           DEPLOY_SHA: ${{ inputs.deploy_sha }}
+          REVIEWED_DEPLOY_SHA: ${{ vars.REVIEWED_DEPLOY_SHA }}
         run: |
-          [[ "$DEPLOY_SHA" == "$GITHUB_SHA" && "$STAGED_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$DEPLOY_SHA" == "$GITHUB_SHA" && "$DEPLOY_SHA" == "$REVIEWED_DEPLOY_SHA" && "$STAGED_RUN_ID" =~ ^[0-9]+$ ]]
           attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGED_RUN_ID" |
             jq -er --arg sha "$DEPLOY_SHA" '
               select(.head_sha == $sha and .head_branch == "main" and .event == "push"
@@ -122,6 +124,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
+          API_KEYS: ${{ secrets.API_KEYS }}
           UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
           CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}

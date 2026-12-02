@@ -83,25 +83,20 @@ fn artists<'a>(credits: &'a Credits, performers: &'a [Performer]) -> Vec<ArtistN
         add(main, "main");
     }
     for credit in credits.artists.as_deref().unwrap_or_default() {
-        let roles = credit
-            .roles
-            .iter()
-            .flatten()
-            .map(String::as_str)
-            .chain(credit.role.as_deref());
-        let featured = credit
-            .is_featured
-            .unwrap_or_else(|| roles.into_iter().any(featured_role));
-        add(&credit.artist, if featured { "featured" } else { "main" });
+        let mut roles = credit.listed_roles().peekable();
+        let role = if credit.is_featured == Some(true) {
+            Some("featured")
+        } else if roles.peek().is_none() {
+            Some("main")
+        } else {
+            artist_role(roles)
+        };
+        if let Some(role) = role {
+            add(&credit.artist, role);
+        }
     }
     for credit in performers {
-        let role = if credit.roles.iter().any(|role| featured_role(role)) {
-            "featured"
-        } else if credit.roles.iter().any(|role| {
-            role.eq_ignore_ascii_case("mainartist") || role.eq_ignore_ascii_case("main artist")
-        }) {
-            "main"
-        } else {
+        let Some(role) = artist_role(credit.roles.iter().map(String::as_str)) else {
             continue;
         };
         if !artists
@@ -118,11 +113,49 @@ fn artists<'a>(credits: &'a Credits, performers: &'a [Performer]) -> Vec<ArtistN
     artists
 }
 
-fn featured_role(role: &str) -> bool {
-    matches!(
-        role.trim().to_ascii_lowercase().as_str(),
-        "featured" | "featuredartist" | "featured artist" | "featuring"
-    )
+fn artist_role<'a>(roles: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
+    let mut role = None;
+    for raw in roles {
+        match normalized_role(raw).as_str() {
+            "featured" | "featuredartist" | "featuring" => return Some("featured"),
+            "main" | "mainartist" => role = Some("main"),
+            _ => {}
+        }
+    }
+    role
+}
+
+fn normalized_role(role: &str) -> String {
+    role.chars()
+        .filter(|character| !character.is_whitespace() && !matches!(character, '-' | '_'))
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn composer(credits: &Credits, performers: &[Performer]) -> Option<Value> {
+    let composer = credits.composer.as_ref().or_else(|| {
+        credits
+            .artists
+            .iter()
+            .flatten()
+            .find(|credit| {
+                credit
+                    .listed_roles()
+                    .any(|role| normalized_role(role) == "composer")
+            })
+            .map(|credit| &credit.artist)
+    });
+    composer.map(named).or_else(|| {
+        performers
+            .iter()
+            .find(|credit| {
+                credit
+                    .roles
+                    .iter()
+                    .any(|role| normalized_role(role) == "composer")
+            })
+            .map(|credit| json!({"id": null, "name": credit.name}))
+    })
 }
 
 fn named(value: &Named) -> Value {
@@ -206,7 +239,11 @@ fn release_dates(dates: &Dates, fallback: Option<&Dates>) -> Value {
 }
 
 pub fn page<T>(page: &Page<T>, normalize: impl Fn(&T) -> Value) -> Value {
-    let items: Vec<_> = page.items.iter().flatten().map(normalize).collect();
+    filter_page(page, |item| Some(normalize(item)))
+}
+
+fn filter_page<T>(page: &Page<T>, normalize: impl Fn(&T) -> Option<Value>) -> Value {
+    let items: Vec<_> = page.items.iter().flatten().filter_map(normalize).collect();
     json!({ "items": items, "total": page.total, "offset": page.offset, "limit": page.limit })
 }
 
@@ -230,7 +267,7 @@ pub fn album(album: &Album) -> Value {
         "title": album.title,
         "version": album.version,
         "artists": artists(&album.credits, &credits),
-        "composer": album.credits.composer.as_ref().map(named),
+        "composer": composer(&album.credits, &credits),
         "performers": credits,
         "upc": album.upc.as_ref().map(ToString::to_string),
         "label": album.label.as_ref().map(named),
@@ -266,7 +303,7 @@ fn track_with_album(track: &Track, parent: Option<&Album>) -> Value {
         "title": track.title,
         "version": track.version,
         "artists": track_artists,
-        "composer": track.credits.composer.as_ref().map(named),
+        "composer": composer(&track.credits, &credits),
         "performers": credits,
         "isrc": track.isrc,
         "upc": album.and_then(|album| album.upc.as_ref()).map(ToString::to_string),
@@ -310,6 +347,7 @@ pub fn playlist(playlist: &Playlist) -> Value {
     json!({
         "id": playlist.id.to_string(),
         "title": playlist.name,
+        "is_public": playlist.is_public,
         "description": playlist.description,
         "cover": cover,
         "duration": playlist.duration,
@@ -361,10 +399,11 @@ impl Resource {
                 Kind::Album => search.albums.as_ref().map(|results| page(results, album)),
                 Kind::Track => search.tracks.as_ref().map(|results| page(results, track)),
                 Kind::Artist => search.artists.as_ref().map(|results| page(results, artist)),
-                Kind::Playlist => search
-                    .playlists
-                    .as_ref()
-                    .map(|results| page(results, playlist)),
+                Kind::Playlist => search.playlists.as_ref().map(|results| {
+                    filter_page(results, |entry| {
+                        (entry.is_public != Some(false)).then(|| playlist(entry))
+                    })
+                }),
                 _ => None,
             }),
             Self::Entity(Kind::Album) => from(body, |value| Some(album(&value))),
@@ -395,7 +434,11 @@ mod tests {
         let input = r#"{
             "id": "test1", "title": "Synthetic release", "version": "Live",
             "artist": {"id": 5, "name": "Performer"},
-            "artists": [{"id": 6, "name": "Guest", "roles": ["featured"]}],
+            "artists": [
+                {"id": 5, "name": "Performer", "roles": ["main-artist"]},
+                {"id": 6, "name": "Guest", "roles": ["featured-artist", "lyricist"]},
+                {"id": 7, "name": "Writer", "roles": ["composer"]}
+            ],
             "performers": "0:21, Performer, 2:30, Piano - Performer, piano, Writer - Guest, FeaturedArtist",
             "upc": "0035100000000", "maximum_bit_depth": 24, "maximum_sampling_rate": 96,
             "release_date_original": "2021-01-01", "release_date_download": "2022-01-01",
@@ -410,6 +453,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result["upc"], "0035100000000");
+        assert_eq!(result["artists"].as_array().unwrap().len(), 2);
+        assert_eq!(result["artists"][0]["role"], "main");
+        assert_eq!(result["composer"]["id"], "7");
         assert_eq!(
             result["artists"][1],
             json!({"id": "6", "name": "Guest", "role": "featured"})
@@ -427,6 +473,21 @@ mod tests {
         assert_eq!(track["isrc"], "XYABC0100001");
         assert_eq!(track["quality"]["max_bit_depth"], 24);
         assert_eq!(track["release_dates"]["store"], "2022-01-01");
+    }
+
+    #[test]
+    fn search_omits_explicitly_private_playlists() {
+        let input = r#"{"playlists": {"items": [
+            {"id": 41, "name": "Public", "is_public": true},
+            {"id": 42, "name": "Private", "is_public": false}
+        ]}}"#;
+        let result = Resource::Search(Kind::Playlist)
+            .normalize(input)
+            .unwrap()
+            .unwrap();
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "41");
     }
 
     #[test]

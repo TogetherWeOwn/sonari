@@ -12,6 +12,8 @@ const KV_KEY: &str = "upstream-credentials-v1";
 const FRESH_MS: u64 = 60_000;
 const WAIT_MS: u64 = 25_000;
 
+// KV has no atomic lock across isolates. Each isolate coalesces its own refreshes
+// and re-reads KV before fetching a bundle to reuse any newer credentials it can see.
 thread_local! {
     static REFRESH: RefCell<RefreshState> = RefCell::new(RefreshState::default());
 }
@@ -22,6 +24,7 @@ struct RefreshState {
     busy: bool,
     retry_after: u64,
     recovery_after: u64,
+    rejected_at: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +39,9 @@ pub async fn read(env: &Env) -> Result<Rc<Credentials>, ApiError> {
 }
 
 pub async fn recover(env: &Env, rejected: &Credentials) -> Result<Rc<Credentials>, ApiError> {
+    REFRESH.with_borrow_mut(|state| {
+        state.rejected_at = state.rejected_at.max(Some(rejected.fetched_at));
+    });
     access(env, Check::Rejected(rejected.fetched_at)).await
 }
 
@@ -51,7 +57,14 @@ pub async fn hourly(env: &Env) {
 fn current(state: &RefreshState, check: Check, now: u64) -> Option<Rc<Credentials>> {
     let (credentials, expires) = state.cached.as_ref()?;
     match check {
-        Check::Read if *expires > now => Some(credentials.clone()),
+        Check::Read
+            if state
+                .rejected_at
+                .is_none_or(|rejected| credentials.fetched_at > rejected)
+                && (*expires > now || state.busy || state.retry_after > now) =>
+        {
+            Some(credentials.clone())
+        }
         Check::Rejected(version) if credentials.fetched_at > version => Some(credentials.clone()),
         _ => None,
     }

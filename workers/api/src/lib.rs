@@ -3,6 +3,7 @@ mod routes;
 
 use std::fmt::Write as _;
 
+use catalog_core::{catalog::Resource, resolve::Kind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -277,6 +278,11 @@ async fn request_catalog(
                 .normalize(&body)
                 .map_err(|_| ApiError::UPSTREAM)?
                 .ok_or(ApiError::UPSTREAM)?;
+            if matches!(call.resource, Resource::Entity(Kind::Playlist))
+                && normalized["is_public"] != true
+            {
+                return Ok(CatalogResponse::Failure(ApiError::NOT_FOUND));
+            }
             Ok(CatalogResponse::Success(normalized))
         }
         400 | 401 => {

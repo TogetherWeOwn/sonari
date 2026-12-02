@@ -1,5 +1,7 @@
 """Deploy the staged Worker package and smoke-test its version and auth."""
 
+from contextlib import closing
+from http.client import HTTPSConnection
 import json
 import os
 from pathlib import Path
@@ -8,9 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-import urllib.error
 import urllib.parse
-import urllib.request
 
 
 def required(name):
@@ -39,17 +39,15 @@ def worker_config(stage):
 
 
 def request(base_url, path, key=None):
-    req = urllib.request.Request(base_url + path)
-    if key is not None:
-        req.add_header("Authorization", "Bearer " + key)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            return response.status, json.load(response)
-    except urllib.error.HTTPError as error:
+    headers = {"Authorization": "Bearer " + key} if key is not None else {}
+    host = urllib.parse.urlsplit(base_url).netloc
+    with closing(HTTPSConnection(host, timeout=30)) as connection:
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
         try:
-            return error.code, json.load(error)
+            return response.status, json.load(response)
         except (ValueError, UnicodeError):
-            return error.code, {}
+            return response.status, {}
 
 
 def smoke(base_url, owner, sha):
@@ -66,7 +64,11 @@ def smoke(base_url, owner, sha):
         isinstance(item.get("id"), str) and item.get("title") and "quality" in item
         for item in items
     ):
-        raise SystemExit(f"Catalog smoke failed for {base_url} (HTTP {status})")
+        failure = catalog.get("error", "unexpected_catalog_response")
+        raise SystemExit(
+            f"{base_url} health=200 unknown_key=401 request_id={denied['request_id']} "
+            f"catalog smoke failed (HTTP {status}, {failure})"
+        )
     print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401 request_id={denied['request_id']}")
 
 
@@ -78,10 +80,12 @@ def main():
     subdomain = required("WORKERS_DEV_SUBDOMAIN")
     if not re.fullmatch(r"[a-z0-9-]+", subdomain):
         raise SystemExit("Invalid WORKERS_DEV_SUBDOMAIN")
-    secrets = {
-        "OWNER_API_KEY": required("OWNER_API_KEY"),
-        "UPSTREAM_USER_AUTH_TOKEN": required("UPSTREAM_USER_AUTH_TOKEN"),
-    }
+    secrets = {"OWNER_API_KEY": required("OWNER_API_KEY")}
+    for name in ("API_KEYS", "UPSTREAM_USER_AUTH_TOKEN"):
+        if value := os.environ.get(name):
+            secrets[name] = value
+    if environment == "production":
+        required("UPSTREAM_USER_AUTH_TOKEN")
     required("CLOUDFLARE_API_TOKEN")
     required("CLOUDFLARE_ACCOUNT_ID")
     sha = config["vars"]["DEPLOY_COMMIT"]

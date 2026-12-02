@@ -17,7 +17,7 @@ impl Kind {
         match name {
             "album" | "albums" => Some(Self::Album),
             "track" | "tracks" => Some(Self::Track),
-            "artist" | "artists" | "interpreter" | "interprete" | "interprète" => {
+            "artist" | "artists" | "interpreter" | "interprete" | "interpr%C3%A8te" => {
                 Some(Self::Artist)
             }
             "playlist" | "playlists" => Some(Self::Playlist),
