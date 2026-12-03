@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod credentials;
 pub mod resolve;
 pub mod session;
+pub mod tagger;
 pub mod track_file;
 
 /// Display name for the product, read from configuration (`APP_NAME`).

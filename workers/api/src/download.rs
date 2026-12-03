@@ -1,0 +1,509 @@
+//! `GET /v1/tracks/:id/download`: the signed file streamed through the tagger.
+
+use catalog_core::catalog::tags::{cover_urls, track_tags};
+use catalog_core::catalog::upstream::{Album, Track};
+use catalog_core::resolve::Kind;
+use catalog_core::tagger::{Format, Picture, Tagger, Tags, MAX_PICTURE_BYTES};
+use futures_util::{future, stream, Stream, StreamExt};
+use worker::js_sys::Uint8Array;
+use worker::wasm_bindgen::JsCast;
+use worker::{
+    Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Url,
+};
+
+use crate::routes::{Call, Query};
+use crate::{now_ms, send_upstream, track_file, upstream_body, ApiError, RequestLog};
+
+/// How long the file host may take to start answering. The body itself has no deadline.
+const FILE_HEADERS_TIMEOUT_MS: u64 = 30_000;
+
+pub(crate) async fn route(
+    env: &Env,
+    id: &str,
+    url: &Url,
+    log: &mut RequestLog,
+) -> Result<Response, ApiError> {
+    let track_id = id
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| id.parse::<u64>().ok())
+        .flatten()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| ApiError::bad("invalid_identifier"))?;
+    let query = Query::parse(url)?;
+    let quality = match query.get("quality") {
+        None | Some("27") => 27,
+        Some("7") => 7,
+        Some("6") => 6,
+        Some("5") => 5,
+        _ => return Err(ApiError::bad("invalid_quality")),
+    };
+    let started = now_ms();
+    let (file, metadata) = future::join(
+        track_file::resolve(env, track_id, quality),
+        metadata(env, id, &query),
+    )
+    .await;
+    let (file, (track, mut tags)) = (file?, metadata?);
+    tags.cover = cover(&track).await;
+    let source = open_file(file.url.expose()).await?;
+    let (format, body) = start(source, tags).await?;
+    log.upstream_ms = now_ms().saturating_sub(started);
+
+    let mut response = Response::from_stream(body).map_err(|_| ApiError::INTERNAL)?;
+    let headers = response.headers_mut();
+    headers
+        .set("Content-Type", format.mime())
+        .and_then(|_| {
+            headers.set(
+                "Content-Disposition",
+                &disposition(&track, track_id, format),
+            )
+        })
+        .and_then(|_| headers.set("X-Format-Id", &file.format_id.to_string()))
+        .map_err(|_| ApiError::INTERNAL)?;
+    Ok(response)
+}
+
+async fn metadata(env: &Env, id: &str, query: &Query) -> Result<(Track, Tags), ApiError> {
+    let body = upstream_body(env, &Call::entity(Kind::Track, id, query)?).await?;
+    let track: Track = serde_json::from_str(&body).map_err(|_| ApiError::UPSTREAM)?;
+    // The embedded album has no track list; fetch it only when per-disc totals need it.
+    let album = match track.album.as_deref() {
+        Some(album) if album.media_count.unwrap_or(1) > 1 => {
+            let call = Call::entity(Kind::Album, &album.id.to_string(), query)?;
+            upstream_body(env, &call)
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_str::<Album>(&body).ok())
+        }
+        _ => None,
+    };
+    let tags = track_tags(&track, album.as_ref());
+    Ok((track, tags))
+}
+
+/// The largest cover that fits a tag. A missing cover never fails the download.
+async fn cover(track: &Track) -> Option<Picture> {
+    for raw in cover_urls(track, None) {
+        let Ok(url) = Url::parse(&raw) else { continue };
+        if url.scheme() != "https" {
+            continue;
+        }
+        let Ok(request) = Request::new(url.as_str(), Method::Get) else {
+            continue;
+        };
+        let Ok(response) = send_upstream(request).await else {
+            continue;
+        };
+        if response.status_code() != 200 {
+            continue;
+        }
+        let mime = response
+            .headers()
+            .get("Content-Type")
+            .ok()
+            .flatten()
+            .filter(|mime| mime.starts_with("image/"))
+            .unwrap_or_else(|| "image/jpeg".into());
+        if declared_length(&response).is_some_and(|length| length > MAX_PICTURE_BYTES as u64) {
+            continue;
+        }
+        let Ok(body) = body_stream(&response) else {
+            continue;
+        };
+        if let Some(data) = read_capped(body, MAX_PICTURE_BYTES).await {
+            return Some(Picture { mime, data });
+        }
+    }
+    None
+}
+
+async fn open_file(
+    url: &str,
+) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
+    let url = Url::parse(url).map_err(|_| ApiError::UPSTREAM)?;
+    let headers = Headers::new();
+    headers
+        .set("Accept", "*/*")
+        .map_err(|_| ApiError::INTERNAL)?;
+    let mut init = RequestInit::new();
+    init.with_headers(headers);
+    let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
+    let fetch = Fetch::Request(request);
+    let send = std::pin::pin!(fetch.send());
+    let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_millis(
+        FILE_HEADERS_TIMEOUT_MS
+    )));
+    let response = match future::select(send, timeout).await {
+        future::Either::Left((Ok(response), _)) => response,
+        _ => return Err(file_unavailable()),
+    };
+    if response.status_code() != 200 {
+        return Err(file_unavailable());
+    }
+    let expected = declared_length(&response);
+    let body = body_stream(&response).map_err(|_| file_unavailable())?;
+    Ok(Box::pin(checked(body, expected)))
+}
+
+/// The response body as chunks. Unlike `Response::stream`, an aborted read stays an error
+/// instead of looking like the end of the body.
+fn body_stream(
+    response: &Response,
+) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
+    let ResponseBody::Stream(body) = response.body() else {
+        return Err(file_unavailable());
+    };
+    let raw: wasm_streams::readable::sys::ReadableStream = body.clone().unchecked_into();
+    let chunks = wasm_streams::ReadableStream::from_raw(raw)
+        .into_stream()
+        .map(|chunk| match chunk {
+            Ok(value) => Ok(Uint8Array::new(&value).to_vec()),
+            Err(_) => Err(worker::Error::RustError("file stream failed".into())),
+        });
+    Ok(Box::pin(chunks))
+}
+
+/// Body length the host promised, when the body is not content-encoded.
+fn declared_length(response: &Response) -> Option<u64> {
+    let headers = response.headers();
+    let encoded = headers
+        .get("Content-Encoding")
+        .ok()
+        .flatten()
+        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"));
+    if encoded {
+        return None;
+    }
+    headers
+        .get("Content-Length")
+        .ok()
+        .flatten()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Reads a whole body, giving up (and dropping the stream) once it passes `cap` bytes.
+async fn read_capped<S>(mut body: S, cap: usize) -> Option<Vec<u8>>
+where
+    S: Stream<Item = worker::Result<Vec<u8>>> + Unpin,
+{
+    let mut data = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.ok()?;
+        if chunk.len() > cap - data.len() {
+            return None;
+        }
+        data.extend(chunk);
+    }
+    (!data.is_empty()).then_some(data)
+}
+
+/// Turns an early end of `source` into an error. The runtime reports an aborted upstream
+/// read as a clean end of stream, so a short body would otherwise pass as a whole file.
+fn checked<S>(source: S, expected: Option<u64>) -> impl Stream<Item = worker::Result<Vec<u8>>>
+where
+    S: Stream<Item = worker::Result<Vec<u8>>> + Unpin,
+{
+    stream::unfold(Some((source, 0u64)), move |state| async move {
+        let (mut source, received) = state?;
+        match source.next().await {
+            Some(Ok(chunk)) => {
+                let received = received + chunk.len() as u64;
+                Some((Ok(chunk), Some((source, received))))
+            }
+            Some(Err(error)) => Some((Err(error), None)),
+            None if expected.is_some_and(|expected| expected != received) => Some((
+                Err(worker::Error::RustError("file stream ended early".into())),
+                None,
+            )),
+            None => None,
+        }
+    })
+}
+
+fn file_unavailable() -> ApiError {
+    ApiError::new(502, "file_unavailable")
+}
+
+/// Reads until the format is known, so a bad file fails with a status instead of a cut stream.
+/// Returns the format and the tagged body (header bytes first, then the rest of `source`).
+async fn start<S>(
+    mut source: S,
+    tags: Tags,
+) -> Result<(Format, impl Stream<Item = worker::Result<Vec<u8>>>), ApiError>
+where
+    S: Stream<Item = worker::Result<Vec<u8>>> + Unpin,
+{
+    let mut tagger = Tagger::new(tags);
+    let mut head = Vec::new();
+    let format = loop {
+        if let Some(format) = tagger.format() {
+            break format;
+        }
+        match source.next().await {
+            Some(Ok(chunk)) => head.extend(tagger.push(&chunk).map_err(|_| unsupported())?),
+            Some(Err(_)) => return Err(file_unavailable()),
+            None => return Err(unsupported()),
+        }
+    };
+    let rest = stream::unfold(Some((source, tagger)), |state| async move {
+        let (mut source, mut tagger) = state?;
+        loop {
+            match source.next().await {
+                Some(Ok(chunk)) => match tagger.push(&chunk) {
+                    Ok(bytes) if bytes.is_empty() => continue,
+                    Ok(bytes) => return Some((Ok(bytes), Some((source, tagger)))),
+                    Err(error) => return Some((Err(stream_error(error)), None)),
+                },
+                Some(Err(_)) => {
+                    return Some((
+                        Err(worker::Error::RustError("file stream failed".into())),
+                        None,
+                    ))
+                }
+                None => {
+                    return match tagger.finish() {
+                        Ok(bytes) => Some((Ok(bytes), None)),
+                        Err(error) => Some((Err(stream_error(error)), None)),
+                    }
+                }
+            }
+        }
+    });
+    let head = stream::iter((!head.is_empty()).then_some(Ok(head)));
+    Ok((format, head.chain(rest)))
+}
+
+fn unsupported() -> ApiError {
+    ApiError::new(502, "unsupported_file")
+}
+
+fn stream_error(error: catalog_core::tagger::TagError) -> worker::Error {
+    worker::Error::RustError(error.to_string())
+}
+
+/// `attachment` with an ASCII fallback name and the full UTF-8 name.
+fn disposition(track: &Track, track_id: u64, format: Format) -> String {
+    let artist = track
+        .album
+        .as_ref()
+        .and_then(|album| album.credits.artist.as_ref())
+        .or(track.credits.performer.as_ref())
+        .and_then(|artist| artist.name.as_deref())
+        .unwrap_or_default();
+    let title = track.title.trim();
+    let stem = match (artist.trim(), title) {
+        ("", "") => track_id.to_string(),
+        ("", title) => title.to_owned(),
+        (artist, "") => artist.to_owned(),
+        (artist, title) => format!("{artist} - {title}"),
+    };
+    let name: String = stem
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            character if character.is_control() => '_',
+            character => character,
+        })
+        .take(200)
+        .collect();
+    let name = format!("{}.{}", name.trim(), format.extension());
+    let ascii: String = name
+        .chars()
+        .map(|character| if character.is_ascii() { character } else { '_' })
+        .collect();
+    let encoded: String = name
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (byte as char).to_string()
+            }
+            byte => format!("%{byte:02X}"),
+        })
+        .collect();
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    use futures_util::TryStreamExt;
+
+    use super::*;
+    use crate::routes::Route;
+
+    const FILE_URL: &str = "https://files.example/track.flac?etsp=1&hmac=FakeFileSignature";
+    const FLAC: &[u8] = include_bytes!("../../../crates/core/src/tagger/testdata/input.flac");
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("expected a synchronous fake stream"),
+        }
+    }
+
+    fn source(chunks: Vec<worker::Result<Vec<u8>>>) -> impl Stream<Item = worker::Result<Vec<u8>>> {
+        stream::iter(chunks)
+    }
+
+    fn tags() -> Tags {
+        Tags {
+            isrc: Some("USABC2600001".into()),
+            upc: Some("0123456789012".into()),
+            ..Tags::default()
+        }
+    }
+
+    #[test]
+    fn streams_the_tagged_file_in_chunks() {
+        let chunks = FLAC.chunks(100).map(|chunk| Ok(chunk.to_vec())).collect();
+        let Ok((format, body)) = ready(start(source(chunks), tags())) else {
+            panic!("expected a stream")
+        };
+        assert_eq!(format, Format::Flac);
+        let parts: Vec<Vec<u8>> = ready(body.try_collect()).unwrap();
+        assert!(parts.len() > 2, "body is streamed, not buffered");
+        let expected = catalog_core::tagger::tag_bytes(tags(), FLAC).unwrap();
+        assert!(parts.concat() == expected);
+    }
+
+    #[test]
+    fn download_errors_and_logs_exclude_the_file_url() {
+        let route = Route::from_path("/v1/tracks/123/download");
+        let leak = || worker::Error::RustError(format!("fetch failed for {FILE_URL}"));
+        let failures = [
+            (source(vec![Err(leak())]), "file_unavailable"),
+            (source(vec![Ok(b"<html>".to_vec())]), "unsupported_file"),
+            (source(vec![]), "unsupported_file"),
+        ];
+        for (input, expected) in failures {
+            let Err(error) = ready(start(input, tags())) else {
+                panic!("expected an error")
+            };
+            assert_eq!(error.code, expected);
+            let output = format!(
+                "{} {}",
+                error.body("test-request-id"),
+                RequestLog::default().entry(
+                    route,
+                    error.status,
+                    "test-request-id",
+                    Some(error.code)
+                )
+            );
+            assert!(!output.contains(FILE_URL) && !output.contains("FakeFileSignature"));
+        }
+
+        // A failure after the headers went out ends the stream without the URL either.
+        let mut chunks: Vec<_> = vec![Ok(FLAC[..FLAC.len() - 50].to_vec())];
+        chunks.push(Err(leak()));
+        let Ok((_, body)) = ready(start(source(chunks), tags())) else {
+            panic!("expected a stream")
+        };
+        let error = ready(body.try_collect::<Vec<Vec<u8>>>()).unwrap_err();
+        assert!(!error.to_string().contains("FakeFileSignature"));
+        let log = RequestLog::default().entry(route, 200, "test-request-id", None);
+        assert!(!log.to_string().contains("FakeFileSignature"));
+        assert!(!format!(
+            "{:?}",
+            catalog_core::track_file::Redacted::new(FILE_URL.into())
+        )
+        .contains("FakeFileSignature"));
+    }
+
+    #[test]
+    fn names_the_file_safely() {
+        let track: Track = serde_json::from_str(
+            r#"{"id": 1, "title": "Señal / \"Live\"", "album": {"id": "a", "title": "A", "artist": {"name": "Zoë"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            disposition(&track, 1, Format::Flac),
+            "attachment; filename=\"Zo_ - Se_al _ _Live_.flac\"; filename*=UTF-8''Zo%C3%AB%20-%20Se%C3%B1al%20_%20_Live_.flac"
+        );
+        let untitled: Track = serde_json::from_str(r#"{"id": 9, "title": ""}"#).unwrap();
+        assert_eq!(
+            disposition(&untitled, 9, Format::Mp3),
+            "attachment; filename=\"9.mp3\"; filename*=UTF-8''9.mp3"
+        );
+    }
+
+    #[test]
+    fn download_routes_answer_only_the_owner_key() {
+        let readers = r#"["reader-key"]"#;
+        let catalog = Route::from_path("/v1/tracks/123");
+        assert!(crate::authorize(
+            Some("Bearer reader-key"),
+            "owner-key",
+            readers,
+            catalog.requires_owner()
+        )
+        .is_ok());
+        for path in ["/v1/tracks/123/download", "/v1/tracks/123/file"] {
+            let route = Route::from_path(path);
+            let owner_only = route.requires_owner();
+            for header in [
+                None,
+                Some("Bearer reader-key"),
+                Some("Bearer other"),
+                Some("reader-key"),
+            ] {
+                let Err(error) = crate::authorize(header, "owner-key", readers, owner_only) else {
+                    panic!("{path} accepted {header:?}")
+                };
+                assert_eq!((error.status, error.code), (403, "forbidden"), "{path}");
+            }
+            assert!(
+                crate::authorize(Some("Bearer owner-key"), "owner-key", readers, owner_only)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            Route::from_path("/v1/tracks/123/download").name(),
+            "/v1/tracks/:id/download"
+        );
+    }
+
+    #[test]
+    fn short_file_bodies_fail_instead_of_ending_cleanly() {
+        let whole = || source(vec![Ok(vec![1; 10]), Ok(vec![2; 5])]);
+        let parts: Vec<Vec<u8>> =
+            ready(checked(Box::pin(whole()), Some(15)).try_collect()).unwrap();
+        assert_eq!(parts.concat().len(), 15);
+        assert!(ready(checked(Box::pin(whole()), None).try_collect::<Vec<Vec<u8>>>()).is_ok());
+        let short = ready(checked(Box::pin(whole()), Some(20)).try_collect::<Vec<Vec<u8>>>());
+        assert!(short.is_err());
+
+        let chunks = FLAC[..FLAC.len() - 10]
+            .chunks(100)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect();
+        let source = Box::pin(checked(Box::pin(source(chunks)), Some(FLAC.len() as u64)));
+        let Ok((_, body)) = ready(start(source, tags())) else {
+            panic!("expected a stream")
+        };
+        assert!(ready(body.try_collect::<Vec<Vec<u8>>>()).is_err());
+    }
+
+    #[test]
+    fn covers_over_the_cap_are_dropped_while_reading() {
+        let chunks = || {
+            source(vec![
+                Ok(vec![0; 6]),
+                Ok(vec![0; 6]),
+                Err(worker::Error::RustError("unread".into())),
+            ])
+        };
+        assert_eq!(ready(read_capped(Box::pin(chunks()), 10)), None);
+        let small = source(vec![Ok(vec![1; 4]), Ok(vec![2; 4])]);
+        assert_eq!(
+            ready(read_capped(Box::pin(small), 10)),
+            Some([[1; 4], [2; 4]].concat())
+        );
+    }
+}

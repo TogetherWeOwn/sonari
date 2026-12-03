@@ -1,5 +1,6 @@
 pub mod matching;
 pub mod meta;
+pub mod tags;
 pub mod upstream;
 
 use std::sync::LazyLock;

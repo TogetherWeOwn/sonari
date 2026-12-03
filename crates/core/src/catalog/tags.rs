@@ -1,0 +1,234 @@
+//! Store metadata -> file tags.
+
+use super::upstream::{Album, Image, Track};
+use super::{artists, composer, cover_image, performers};
+use crate::tagger::Tags;
+
+/// Tags for `track`. `album` (e.g. from an album lookup with its track list) wins over the
+/// album embedded in the track; its track list gives per-disc track totals.
+/// The cover is left empty: fetch one of [`cover_urls`] and set it.
+pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
+    let album = album.or(track.album.as_deref());
+    let credits = performers(track.credits.performers.as_deref().unwrap_or_default());
+    let names = |list: Vec<super::ArtistName<'_>>| -> Vec<String> {
+        list.into_iter()
+            .map(|artist| artist.name.to_owned())
+            .collect()
+    };
+    let album_artists = album
+        .map(|album| {
+            let list = artists(&album.credits, &[]);
+            let main: Vec<_> = list
+                .iter()
+                .filter(|artist| artist.role == "main")
+                .map(|artist| artist.name.to_owned())
+                .collect();
+            if main.is_empty() {
+                names(list)
+            } else {
+                main
+            }
+        })
+        .unwrap_or_default();
+    let mut track_artists = names(artists(&track.credits, &credits));
+    if track_artists.is_empty() {
+        track_artists = album_artists.clone();
+    }
+    let dates = |pick: fn(&super::upstream::Dates) -> Option<&String>| {
+        pick(&track.dates)
+            .or_else(|| album.and_then(|album| pick(&album.dates)))
+            .cloned()
+    };
+    let disc = disc_number(track).and_then(|value| u32::try_from(value).ok());
+    let disc_total = album
+        .and_then(|album| album.media_count)
+        .and_then(|value| u32::try_from(value).ok());
+    Tags {
+        title: Some(with_version(&track.title, track.version.as_deref())),
+        artists: track_artists,
+        album: album.map(|album| with_version(&album.title, album.version.as_deref())),
+        album_artists,
+        composer: composer(&track.credits, &credits)
+            .and_then(|value| value["name"].as_str().map(str::to_owned)),
+        isrc: track.isrc.clone(),
+        upc: album
+            .and_then(|album| album.upc.as_ref())
+            .map(ToString::to_string),
+        label: track
+            .label
+            .as_ref()
+            .or_else(|| album.and_then(|album| album.label.as_ref()))
+            .and_then(|label| label.name.clone()),
+        copyright: track
+            .copyright
+            .clone()
+            .or_else(|| album.and_then(|album| album.copyright.clone())),
+        genre: track
+            .genre
+            .as_ref()
+            .or_else(|| album.and_then(|album| album.genre.as_ref()))
+            .and_then(|genre| genre.name.clone()),
+        track_number: track
+            .track_number
+            .or_else(|| track.physical_support.as_ref()?.track_number)
+            .and_then(|value| u32::try_from(value).ok()),
+        track_total: album.and_then(|album| track_total(album, disc, disc_total)),
+        disc_number: disc,
+        disc_total,
+        date: dates(|dates| dates.release_date_original.as_ref())
+            .or_else(|| dates(|dates| dates.release_date_download.as_ref()))
+            .or_else(|| dates(|dates| dates.release_date_stream.as_ref())),
+        cover: None,
+    }
+}
+
+/// Cover image URLs for `track`, largest first.
+pub fn cover_urls(track: &Track, album: Option<&Album>) -> Vec<String> {
+    let image: Option<&Image> = track
+        .image
+        .as_ref()
+        .or_else(|| album.and_then(|album| album.image.as_ref()))
+        .or_else(|| track.album.as_ref().and_then(|album| album.image.as_ref()));
+    let Some(image) = image else {
+        return Vec::new();
+    };
+    let cover = cover_image(image);
+    let mut urls: Vec<String> = Vec::new();
+    for size in ["max", "large"] {
+        if let Some(url) = cover[size].as_str() {
+            if !urls.iter().any(|existing| existing == url) {
+                urls.push(url.to_owned());
+            }
+        }
+    }
+    urls
+}
+
+fn disc_number(track: &Track) -> Option<u64> {
+    track
+        .media_number
+        .or_else(|| track.physical_support.as_ref()?.media_number)
+}
+
+fn with_version(title: &str, version: Option<&str>) -> String {
+    match version.map(str::trim).filter(|version| !version.is_empty()) {
+        Some(version) if !title.to_lowercase().contains(&version.to_lowercase()) => {
+            format!("{title} ({version})")
+        }
+        _ => title.to_owned(),
+    }
+}
+
+/// Tracks on this disc when the album's track list is known; otherwise the album total,
+/// but only for single-disc albums where that is the same number.
+fn track_total(album: &Album, disc: Option<u32>, discs: Option<u32>) -> Option<u32> {
+    let listed = album.tracks.as_ref().and_then(|page| page.items.as_ref());
+    let complete = listed.is_some_and(|items| {
+        album
+            .tracks_count
+            .is_none_or(|count| items.len() as u64 >= count)
+    });
+    if let (Some(items), true) = (listed, complete) {
+        let on_disc = items
+            .iter()
+            .filter(|item| disc_number(item).unwrap_or(1) == u64::from(disc.unwrap_or(1)))
+            .count();
+        return u32::try_from(on_disc).ok().filter(|&count| count > 0);
+    }
+    if discs.unwrap_or(1) <= 1 {
+        album
+            .tracks_count
+            .and_then(|count| u32::try_from(count).ok())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(body: &str) -> Track {
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn maps_store_metadata_to_tags() {
+        let track = track(
+            r#"{
+            "id": 22, "title": "Synthetic track", "version": "Remastered", "isrc": "XYABC0100001",
+            "track_number": 4, "media_number": 2,
+            "performer": {"id": 5, "name": "Performer"},
+            "composer": {"id": 7, "name": "Writer"},
+            "performers": "Performer, MainArtist - Guest, FeaturedArtist - Writer, Composer",
+            "copyright": "2021 Track rights",
+            "release_date_original": "2021-01-01",
+            "album": {
+                "id": "a1", "title": "Synthetic release", "upc": "0035100000000",
+                "artist": {"id": 5, "name": "Performer"},
+                "label": {"id": 9, "name": "Example Label"},
+                "genre": {"id": 3, "name": "Jazz"},
+                "copyright": "2021 Album rights",
+                "tracks_count": 12, "media_count": 2,
+                "image": {"large": "https://images.example/x_600.jpg"}
+            }
+        }"#,
+        );
+        let tags = track_tags(&track, None);
+        assert_eq!(tags.title.as_deref(), Some("Synthetic track (Remastered)"));
+        assert_eq!(tags.artists, ["Performer", "Guest"]);
+        assert_eq!(tags.album.as_deref(), Some("Synthetic release"));
+        assert_eq!(tags.album_artists, ["Performer"]);
+        assert_eq!(tags.composer.as_deref(), Some("Writer"));
+        assert_eq!(tags.isrc.as_deref(), Some("XYABC0100001"));
+        assert_eq!(tags.upc.as_deref(), Some("0035100000000"));
+        assert_eq!(tags.label.as_deref(), Some("Example Label"));
+        assert_eq!(tags.copyright.as_deref(), Some("2021 Track rights"));
+        assert_eq!(tags.genre.as_deref(), Some("Jazz"));
+        assert_eq!((tags.track_number, tags.disc_number), (Some(4), Some(2)));
+        assert_eq!(tags.disc_total, Some(2));
+        assert_eq!(
+            tags.track_total, None,
+            "album total is not a per-disc total"
+        );
+        assert_eq!(tags.date.as_deref(), Some("2021-01-01"));
+        assert_eq!(
+            cover_urls(&track, None),
+            [
+                "https://images.example/x_org.jpg",
+                "https://images.example/x_600.jpg"
+            ]
+        );
+    }
+
+    #[test]
+    fn counts_tracks_per_disc_from_a_full_album() {
+        let track = track(r#"{"id": 2, "title": "B", "media_number": 2, "track_number": 1}"#);
+        let album: Album = serde_json::from_str(
+            r#"{"id": "a", "title": "Album (Deluxe)", "version": "Deluxe", "tracks_count": 3, "media_count": 2,
+                "tracks": {"items": [
+                    {"id": 1, "title": "A", "media_number": 1},
+                    {"id": 2, "title": "B", "media_number": 2},
+                    {"id": 3, "title": "C", "media_number": 2}
+                ]}}"#,
+        )
+        .unwrap();
+        let tags = track_tags(&track, Some(&album));
+        assert_eq!(tags.track_total, Some(2));
+
+        let physical: Track = serde_json::from_str(
+            r#"{"id": 3, "title": "C", "physical_support": {"media_number": 2, "track_number": 2}}"#,
+        )
+        .unwrap();
+        let tags = track_tags(&physical, Some(&album));
+        assert_eq!((tags.track_number, tags.disc_number), (Some(2), Some(2)));
+        assert_eq!(tags.track_total, Some(2));
+        assert_eq!(tags.album.as_deref(), Some("Album (Deluxe)"));
+
+        let single: Album = serde_json::from_str(
+            r#"{"id": "s", "title": "S", "tracks_count": 9, "media_count": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(track_tags(&track, Some(&single)).track_total, Some(9));
+    }
+}
