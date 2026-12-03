@@ -141,12 +141,14 @@ impl Tagger {
         }
     }
 
-    /// The detected format, once enough bytes have arrived.
+    /// The format, once the stream is confirmed as audio: a valid FLAC STREAMINFO block, or
+    /// a valid MP3 frame header after any leading ID3v2 tags. Callers that must answer before
+    /// streaming (e.g. an HTTP status) should push until this is `Some`.
     pub fn format(&self) -> Option<Format> {
-        match self.state {
-            State::Flac(_) => Some(Format::Flac),
-            State::Mp3(_) => Some(Format::Mp3),
-            State::Detect(_) | State::Done => None,
+        match &self.state {
+            State::Flac(rewriter) if rewriter.confirmed() => Some(Format::Flac),
+            State::Mp3(rewriter) if rewriter.confirmed() => Some(Format::Mp3),
+            _ => None,
         }
     }
 
@@ -166,7 +168,7 @@ impl Tagger {
                 self.push(&head)
             }
             State::Flac(rewriter) => rewriter.push(chunk),
-            State::Mp3(rewriter) => Ok(rewriter.push(chunk)),
+            State::Mp3(rewriter) => rewriter.push(chunk),
             State::Done => Ok(Vec::new()),
         }
     }
@@ -204,7 +206,7 @@ fn detect(head: &[u8]) -> Result<Option<Format>, TagError> {
     }
     if head.starts_with(b"fLaC") {
         Ok(Some(Format::Flac))
-    } else if head.starts_with(b"ID3") || is_mpeg_sync(head) {
+    } else if head.starts_with(b"ID3") || id3::is_layer3_frame(head) {
         Ok(Some(Format::Mp3))
     } else {
         Err(TagError::UnknownFormat)

@@ -1,4 +1,7 @@
 //! FLAC: keep STREAMINFO and structural blocks, replace VORBIS_COMMENT, PICTURE and PADDING.
+//!
+//! Kept blocks are streamed straight through (last-block bit cleared); only STREAMINFO
+//! (34 bytes) and small pieces of the old comment block are held in memory.
 
 use super::{picture_size, Field, TagError, Tags};
 
@@ -7,28 +10,30 @@ const PADDING: u8 = 1;
 const VORBIS_COMMENT: u8 = 4;
 const PICTURE: u8 = 6;
 const INVALID: u8 = 127;
-/// Old comment blocks larger than this are skipped instead of read for their vendor string.
-const MAX_OLD_COMMENT: usize = 1 << 20;
+const STREAMINFO_LENGTH: usize = 34;
+/// Old vendor strings longer than this are dropped.
+const MAX_VENDOR: usize = 8 * 1024;
+/// Old comment fields kept across a retag (speaker assignment is part of the audio layout).
+const KEPT_FIELDS: [&str; 1] = ["WAVEFORMATEXTENSIBLE_CHANNEL_MASK="];
+const MAX_KEPT_FIELD: usize = 256;
 
 pub(super) struct Rewriter {
     comment: Vec<u8>,
     picture: Option<Vec<u8>>,
     state: State,
-    /// Bytes of the magic or of a block header read so far.
+    /// Bytes of the magic, STREAMINFO or a block header read so far.
     pending: Vec<u8>,
-    kept: Vec<(u8, Vec<u8>)>,
-    vendor: Option<Vec<u8>>,
+    old: OldComment,
+    seen_comment: bool,
 }
 
 enum State {
     Magic,
+    StreamInfo,
     Header,
-    Body {
-        kind: u8,
-        last: bool,
-        remaining: usize,
-        body: Option<Vec<u8>>,
-    },
+    Copy { remaining: usize, last: bool },
+    Skip { remaining: usize, last: bool },
+    Comment { remaining: usize, last: bool },
     Audio,
 }
 
@@ -51,9 +56,14 @@ impl Rewriter {
             }),
             state: State::Magic,
             pending: Vec::new(),
-            kept: Vec::new(),
-            vendor: None,
+            old: OldComment::default(),
+            seen_comment: false,
         }
+    }
+
+    /// True once a valid STREAMINFO block has been read.
+    pub(super) fn confirmed(&self) -> bool {
+        !matches!(self.state, State::Magic | State::StreamInfo)
     }
 
     pub(super) fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>, TagError> {
@@ -66,7 +76,20 @@ impl Rewriter {
                             return Err(TagError::InvalidFlac);
                         }
                         self.pending.clear();
-                        self.state = State::Header;
+                        self.state = State::StreamInfo;
+                    }
+                }
+                State::StreamInfo => {
+                    if take(&mut self.pending, &mut input, 4 + STREAMINFO_LENGTH) {
+                        let block = std::mem::take(&mut self.pending);
+                        let last = block[0] & 0x80 != 0;
+                        if !valid_streaminfo(&block) {
+                            return Err(TagError::InvalidFlac);
+                        }
+                        out.extend_from_slice(b"fLaC");
+                        out.push(STREAMINFO);
+                        out.extend_from_slice(&block[1..]);
+                        self.end_block(last, &mut out);
                     }
                 }
                 State::Header => {
@@ -74,40 +97,45 @@ impl Rewriter {
                         let header = std::mem::take(&mut self.pending);
                         let kind = header[0] & 0x7F;
                         let last = header[0] & 0x80 != 0;
-                        let length = usize::from(header[1]) << 16
+                        let remaining = usize::from(header[1]) << 16
                             | usize::from(header[2]) << 8
                             | usize::from(header[3]);
-                        let first = self.kept.is_empty();
-                        if kind == INVALID
-                            || first != (kind == STREAMINFO)
-                            || (kind == STREAMINFO && length != 34)
-                        {
-                            return Err(TagError::InvalidFlac);
-                        }
-                        let keep = match kind {
-                            PADDING | PICTURE => false,
-                            VORBIS_COMMENT => length <= MAX_OLD_COMMENT,
-                            _ => true,
+                        self.state = match kind {
+                            INVALID | STREAMINFO => return Err(TagError::InvalidFlac),
+                            PADDING | PICTURE => State::Skip { remaining, last },
+                            VORBIS_COMMENT if !self.seen_comment => {
+                                self.seen_comment = true;
+                                State::Comment { remaining, last }
+                            }
+                            VORBIS_COMMENT => State::Skip { remaining, last },
+                            _ => {
+                                out.push(kind);
+                                out.extend_from_slice(&header[1..]);
+                                State::Copy { remaining, last }
+                            }
                         };
-                        self.state = State::Body {
-                            kind,
-                            last,
-                            remaining: length,
-                            body: keep.then(|| Vec::with_capacity(length)),
-                        };
-                        self.end_block_if_empty(&mut out);
+                        self.end_block_if_done(&mut out);
                     }
                 }
-                State::Body {
-                    remaining, body, ..
-                } => {
+                State::Copy { remaining, .. } => {
                     let step = (*remaining).min(input.len());
-                    if let Some(body) = body {
-                        body.extend_from_slice(&input[..step]);
-                    }
+                    out.extend_from_slice(&input[..step]);
                     *remaining -= step;
                     input = &input[step..];
-                    self.end_block_if_empty(&mut out);
+                    self.end_block_if_done(&mut out);
+                }
+                State::Skip { remaining, .. } => {
+                    let step = (*remaining).min(input.len());
+                    *remaining -= step;
+                    input = &input[step..];
+                    self.end_block_if_done(&mut out);
+                }
+                State::Comment { remaining, .. } => {
+                    let step = (*remaining).min(input.len());
+                    self.old.push(&input[..step]);
+                    *remaining -= step;
+                    input = &input[step..];
+                    self.end_block_if_done(&mut out);
                 }
                 State::Audio => {
                     out.extend_from_slice(input);
@@ -125,47 +153,163 @@ impl Rewriter {
         }
     }
 
-    fn end_block_if_empty(&mut self, out: &mut Vec<u8>) {
-        let State::Body {
-            kind,
-            last,
-            remaining: 0,
-            body,
-        } = &mut self.state
-        else {
-            return;
-        };
-        let (kind, last, body) = (*kind, *last, body.take());
-        match (kind, body) {
-            (VORBIS_COMMENT, Some(body)) => self.vendor = vendor(&body),
-            (_, Some(body)) => self.kept.push((kind, body)),
-            (_, None) => {}
+    fn end_block_if_done(&mut self, out: &mut Vec<u8>) {
+        match self.state {
+            State::Copy { remaining: 0, last }
+            | State::Skip { remaining: 0, last }
+            | State::Comment { remaining: 0, last } => self.end_block(last, out),
+            _ => {}
         }
+    }
+
+    fn end_block(&mut self, last: bool, out: &mut Vec<u8>) {
         if last {
-            self.write_header(out);
+            self.write_tags(out);
             self.state = State::Audio;
         } else {
             self.state = State::Header;
         }
     }
 
-    fn write_header(&mut self, out: &mut Vec<u8>) {
+    fn write_tags(&mut self, out: &mut Vec<u8>) {
+        let old = std::mem::take(&mut self.old);
         let mut comment = Vec::new();
-        put_le(&mut comment, self.vendor.as_deref().unwrap_or_default());
-        comment.extend_from_slice(&self.comment);
-        let mut blocks: Vec<(u8, Vec<u8>)> = std::mem::take(&mut self.kept);
-        blocks.push((VORBIS_COMMENT, comment));
+        put_le(&mut comment, old.vendor.as_deref().unwrap_or_default());
+        let count = u32::from_le_bytes(self.comment[..4].try_into().unwrap_or_default())
+            + old.kept.len() as u32;
+        comment.extend(count.to_le_bytes());
+        comment.extend_from_slice(&self.comment[4..]);
+        for field in &old.kept {
+            put_le(&mut comment, field);
+        }
+        let mut blocks = vec![(VORBIS_COMMENT, comment)];
         if let Some(picture) = self.picture.take() {
             blocks.push((PICTURE, picture));
         }
-        out.extend_from_slice(b"fLaC");
         let count = blocks.len();
         for (index, (kind, body)) in blocks.into_iter().enumerate() {
             let last = if index + 1 == count { 0x80 } else { 0 };
-            let length = body.len() as u32;
             out.push(kind | last);
-            out.extend_from_slice(&length.to_be_bytes()[1..]);
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
             out.extend(body);
+        }
+    }
+}
+
+/// STREAMINFO header (type 0, length 34) with a sane block size and sample rate.
+fn valid_streaminfo(block: &[u8]) -> bool {
+    let length = u32::from_be_bytes([0, block[1], block[2], block[3]]) as usize;
+    let body = &block[4..];
+    let min_block = u16::from_be_bytes([body[0], body[1]]);
+    let max_block = u16::from_be_bytes([body[2], body[3]]);
+    let sample_rate =
+        u32::from(body[10]) << 12 | u32::from(body[11]) << 4 | u32::from(body[12]) >> 4;
+    block[0] & 0x7F == STREAMINFO
+        && length == STREAMINFO_LENGTH
+        && min_block >= 16
+        && max_block >= min_block
+        && sample_rate > 0
+}
+
+/// Reads an old VORBIS_COMMENT block incrementally, keeping only the vendor string and the
+/// fields in [`KEPT_FIELDS`]. Malformed lengths just stop the parse; the block length bounds it.
+#[derive(Default)]
+struct OldComment {
+    vendor: Option<Vec<u8>>,
+    kept: Vec<Vec<u8>>,
+    step: CommentStep,
+    number: Vec<u8>,
+    /// Remaining bytes of the current vendor or field.
+    remaining: usize,
+    value: Vec<u8>,
+    fields_left: u32,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum CommentStep {
+    #[default]
+    VendorLength,
+    Vendor,
+    Count,
+    FieldLength,
+    Field,
+    Done,
+}
+
+impl OldComment {
+    fn push(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            match self.step {
+                CommentStep::VendorLength | CommentStep::Count | CommentStep::FieldLength => {
+                    if !take(&mut self.number, &mut input, 4) {
+                        continue;
+                    }
+                    let number = u32::from_le_bytes(
+                        std::mem::take(&mut self.number)
+                            .try_into()
+                            .unwrap_or_default(),
+                    );
+                    self.step = match self.step {
+                        CommentStep::VendorLength => {
+                            self.remaining = number as usize;
+                            CommentStep::Vendor
+                        }
+                        CommentStep::Count => {
+                            self.fields_left = number;
+                            CommentStep::FieldLength
+                        }
+                        _ => {
+                            self.remaining = number as usize;
+                            CommentStep::Field
+                        }
+                    };
+                    self.finish_value();
+                }
+                CommentStep::Vendor | CommentStep::Field => {
+                    let step = self.remaining.min(input.len());
+                    let limit = if self.step == CommentStep::Vendor {
+                        MAX_VENDOR
+                    } else {
+                        MAX_KEPT_FIELD
+                    };
+                    let room = (limit + 1).saturating_sub(self.value.len()).min(step);
+                    self.value.extend_from_slice(&input[..room]);
+                    self.remaining -= step;
+                    input = &input[step..];
+                    self.finish_value();
+                }
+                CommentStep::Done => return,
+            }
+        }
+    }
+
+    /// Moves on once the current vendor or field is fully read.
+    fn finish_value(&mut self) {
+        if self.remaining > 0 && matches!(self.step, CommentStep::Vendor | CommentStep::Field) {
+            return;
+        }
+        let value = std::mem::take(&mut self.value);
+        match self.step {
+            CommentStep::Vendor => {
+                self.vendor = (value.len() <= MAX_VENDOR).then_some(value);
+                self.step = CommentStep::Count;
+            }
+            CommentStep::Field => {
+                let keep = value.len() <= MAX_KEPT_FIELD
+                    && KEPT_FIELDS.iter().any(|prefix| {
+                        value.len() >= prefix.len()
+                            && value[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+                    });
+                if keep {
+                    self.kept.push(value);
+                }
+                self.fields_left -= 1;
+                self.step = CommentStep::FieldLength;
+            }
+            _ => {}
+        }
+        if self.step == CommentStep::FieldLength && self.fields_left == 0 {
+            self.step = CommentStep::Done;
         }
     }
 }
@@ -176,11 +320,6 @@ fn take(pending: &mut Vec<u8>, input: &mut &[u8], want: usize) -> bool {
     pending.extend_from_slice(&input[..step]);
     *input = &input[step..];
     pending.len() == want
-}
-
-fn vendor(body: &[u8]) -> Option<Vec<u8>> {
-    let length = u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize;
-    body.get(4..4 + length).map(<[u8]>::to_vec)
 }
 
 fn put(out: &mut Vec<u8>, data: &[u8]) {

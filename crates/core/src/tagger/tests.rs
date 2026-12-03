@@ -251,7 +251,18 @@ fn detects_the_format_from_the_first_bytes() {
     assert_eq!(tagger.push(b"fL").unwrap(), b"");
     assert_eq!(tagger.format(), None);
     tagger.push(b"aC").unwrap();
+    assert_eq!(tagger.format(), None, "not confirmed before STREAMINFO");
+    let header = tagger.push(&INPUT_FLAC[4..42]).unwrap();
     assert_eq!(tagger.format(), Some(Format::Flac));
+    assert_eq!(
+        &header[..5],
+        b"fLaC\x00",
+        "STREAMINFO emitted with the last bit cleared"
+    );
+
+    let mut mp3 = Tagger::new(tags());
+    mp3.push(&INPUT_MP3[..10]).unwrap();
+    assert_eq!(mp3.format(), None, "an ID3 tag alone is not audio");
     assert_eq!(Format::Flac.mime(), "audio/flac");
     assert_eq!(Format::Mp3.extension(), "mp3");
 }
@@ -288,4 +299,126 @@ fn reads_jpeg_and_png_dimensions() {
     ];
     assert_eq!(picture_size(&jpeg), (800, 600));
     assert_eq!(picture_size(b"not an image"), (0, 0));
+}
+
+/// `fLaC` + STREAMINFO from the fixture, then `blocks`, then `audio`.
+fn flac_with(blocks: &[(u8, Vec<u8>)], audio: &[u8]) -> Vec<u8> {
+    let mut file = b"fLaC".to_vec();
+    file.push(0);
+    file.extend_from_slice(&INPUT_FLAC[5..42]);
+    for (index, (kind, body)) in blocks.iter().enumerate() {
+        let last = if index + 1 == blocks.len() { 0x80 } else { 0 };
+        file.push(kind | last);
+        file.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        file.extend_from_slice(body);
+    }
+    file.extend_from_slice(audio);
+    file
+}
+
+fn vorbis_comment(vendor: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+    let mut block = (vendor.len() as u32).to_le_bytes().to_vec();
+    block.extend_from_slice(vendor);
+    block.extend((fields.len() as u32).to_le_bytes());
+    for field in fields {
+        block.extend((field.len() as u32).to_le_bytes());
+        block.extend_from_slice(field);
+    }
+    block
+}
+
+#[test]
+fn streams_kept_flac_blocks_without_holding_them() {
+    let application = vec![7u8; 3 << 20];
+    let file = flac_with(
+        &[(2, application.clone()), (1, vec![0; 100])],
+        b"\xFF\xF8audio",
+    );
+    let mut tagger = Tagger::new(tags());
+    let first = tagger.push(&file[..42 + 4 + 1000]).unwrap();
+    assert_eq!(
+        first.len(),
+        42 + 4 + 1000,
+        "block bytes come out as they arrive"
+    );
+    let mut out = first;
+    for chunk in file[42 + 4 + 1000..].chunks(64 * 1024) {
+        let emitted = tagger.push(chunk).unwrap();
+        assert!(
+            emitted.len() <= chunk.len() + 64 * 1024,
+            "nothing accumulates"
+        );
+        out.extend(emitted);
+    }
+    out.extend(tagger.finish().unwrap());
+    let blocks = flac_blocks(&out);
+    let kinds: Vec<u8> = blocks.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, [0, 2, 4, 6]);
+    assert!(blocks[1].1 == application);
+    assert!(out.ends_with(b"\xFF\xF8audio"));
+}
+
+#[test]
+fn keeps_vendor_and_channel_mask_from_any_size_of_old_comment() {
+    let big = vec![b'x'; 2 << 20];
+    let mut huge_field = b"COMMENT=".to_vec();
+    huge_field.extend_from_slice(&big);
+    let old = vorbis_comment(
+        b"encoder 1.0",
+        &[
+            b"TITLE=Old",
+            &huge_field,
+            b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x8",
+            b"ARTIST=Stale",
+        ],
+    );
+    let file = flac_with(&[(4, old)], b"\xFF\xF8audio");
+    for size in [1, 5, 4096, file.len()] {
+        let out = chunked_with(&file, size, tags());
+        let blocks = flac_blocks(&out);
+        let (vendor, fields) = comments(&blocks[1].1);
+        assert_eq!(vendor, "encoder 1.0");
+        assert_eq!(
+            fields.last().map(String::as_str),
+            Some("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x8")
+        );
+        assert!(!fields
+            .iter()
+            .any(|field| field == "TITLE=Old" || field.starts_with("COMMENT=")));
+    }
+}
+
+fn chunked_with(audio: &[u8], size: usize, tags: Tags) -> Vec<u8> {
+    let mut tagger = Tagger::new(tags);
+    let mut out = Vec::new();
+    for chunk in audio.chunks(size) {
+        out.extend(tagger.push(chunk).unwrap());
+    }
+    out.extend(tagger.finish().unwrap());
+    out
+}
+
+#[test]
+fn rejects_streams_that_are_not_flac_or_layer_3() {
+    // AAC in ADTS shares the MPEG sync word but is layer 0.
+    let adts = [0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 0, 0, 0];
+    assert_eq!(tag_bytes(tags(), &adts), Err(TagError::UnknownFormat));
+    let mut after_tag = INPUT_MP3[..10].to_vec();
+    after_tag[6..10].copy_from_slice(&[0, 0, 0, 0]);
+    after_tag.extend_from_slice(&adts);
+    assert_eq!(tag_bytes(tags(), &after_tag), Err(TagError::UnknownFormat));
+    assert_eq!(tag_bytes(tags(), b"ID3\x04"), Err(TagError::Truncated));
+
+    let mut bad_streaminfo = INPUT_FLAC.to_vec();
+    bad_streaminfo[18..21].copy_from_slice(&[0, 0, 0]);
+    assert_eq!(
+        tag_bytes(tags(), &bad_streaminfo),
+        Err(TagError::InvalidFlac)
+    );
+    let mut short_streaminfo = INPUT_FLAC.to_vec();
+    short_streaminfo[7] = 33;
+    assert_eq!(
+        tag_bytes(tags(), &short_streaminfo),
+        Err(TagError::InvalidFlac)
+    );
 }

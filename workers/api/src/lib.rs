@@ -217,16 +217,37 @@ fn authenticate(
     env: &Env,
     owner_only: bool,
 ) -> std::result::Result<String, ApiError> {
+    let header = req.headers().get("Authorization").ok().flatten();
+    let owner = env
+        .secret("OWNER_API_KEY")
+        .map_err(|_| ApiError::INTERNAL)?
+        .to_string();
+    let readers = if owner_only {
+        String::new()
+    } else {
+        env.secret("API_KEYS")
+            .ok()
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+    };
+    authorize(header.as_deref(), &owner, &readers, owner_only)
+}
+
+/// Checks an `Authorization` header against the owner key and, unless `owner_only`, the
+/// read-only `readers` list (JSON array or comma/newline separated). Returns the key's
+/// hex SHA-256, used as its rate-limit key.
+fn authorize(
+    header: Option<&str>,
+    owner: &str,
+    readers: &str,
+    owner_only: bool,
+) -> std::result::Result<String, ApiError> {
     let unauthorized = if owner_only {
         ApiError::new(403, "forbidden")
     } else {
         ApiError::new(401, "unauthorized")
     };
-    let header = req
-        .headers()
-        .get("Authorization")
-        .map_err(|_| unauthorized.clone())?
-        .ok_or_else(|| unauthorized.clone())?;
+    let header = header.ok_or_else(|| unauthorized.clone())?;
     let mut parts = header.split_ascii_whitespace();
     let (Some(scheme), Some(key), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(unauthorized);
@@ -234,22 +255,12 @@ fn authenticate(
     if !scheme.eq_ignore_ascii_case("bearer") || key.len() > 1024 {
         return Err(unauthorized);
     }
-
-    let owner = env
-        .secret("OWNER_API_KEY")
-        .map_err(|_| ApiError::INTERNAL)?
-        .to_string();
     if owner.is_empty() {
         return Err(ApiError::INTERNAL);
     }
     let hash = Sha256::digest(key.as_bytes());
     let mut accepted = hash.ct_eq(&Sha256::digest(owner.as_bytes()));
     if !owner_only {
-        let readers = env
-            .secret("API_KEYS")
-            .ok()
-            .map(|value| value.to_string())
-            .unwrap_or_default();
         let readers = readers.trim();
         let keys: Vec<String> = if readers.starts_with('[') {
             serde_json::from_str(readers).map_err(|_| ApiError::INTERNAL)?

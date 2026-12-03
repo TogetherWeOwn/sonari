@@ -102,17 +102,22 @@ async fn cover(track: &Track) -> Option<Picture> {
             .flatten()
             .filter(|mime| mime.starts_with("image/"))
             .unwrap_or_else(|| "image/jpeg".into());
-        let Ok(data) = response.bytes().await else {
+        if declared_length(&response).is_some_and(|length| length > MAX_PICTURE_BYTES as u64) {
+            continue;
+        }
+        let Ok(body) = response.stream() else {
             continue;
         };
-        if !data.is_empty() && data.len() <= MAX_PICTURE_BYTES {
+        if let Some(data) = read_capped(body, MAX_PICTURE_BYTES).await {
             return Some(Picture { mime, data });
         }
     }
     None
 }
 
-async fn open_file(url: &str) -> Result<impl Stream<Item = worker::Result<Vec<u8>>>, ApiError> {
+async fn open_file(
+    url: &str,
+) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
     let url = Url::parse(url).map_err(|_| ApiError::UPSTREAM)?;
     let headers = Headers::new();
     headers
@@ -133,7 +138,67 @@ async fn open_file(url: &str) -> Result<impl Stream<Item = worker::Result<Vec<u8
     if response.status_code() != 200 {
         return Err(file_unavailable());
     }
-    response.stream().map_err(|_| file_unavailable())
+    let expected = declared_length(&response);
+    let body = response.stream().map_err(|_| file_unavailable())?;
+    Ok(Box::pin(checked(body, expected)))
+}
+
+/// Body length the host promised, when the body is not content-encoded.
+fn declared_length(response: &Response) -> Option<u64> {
+    let headers = response.headers();
+    let encoded = headers
+        .get("Content-Encoding")
+        .ok()
+        .flatten()
+        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"));
+    if encoded {
+        return None;
+    }
+    headers
+        .get("Content-Length")
+        .ok()
+        .flatten()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Reads a whole body, giving up (and dropping the stream) once it passes `cap` bytes.
+async fn read_capped<S>(mut body: S, cap: usize) -> Option<Vec<u8>>
+where
+    S: Stream<Item = worker::Result<Vec<u8>>> + Unpin,
+{
+    let mut data = Vec::new();
+    while let Some(chunk) = body.next().await {
+        data.extend(chunk.ok()?);
+        if data.len() > cap {
+            return None;
+        }
+    }
+    (!data.is_empty()).then_some(data)
+}
+
+/// Turns an early end of `source` into an error. The runtime reports an aborted upstream
+/// read as a clean end of stream, so a short body would otherwise pass as a whole file.
+fn checked<S>(source: S, expected: Option<u64>) -> impl Stream<Item = worker::Result<Vec<u8>>>
+where
+    S: Stream<Item = worker::Result<Vec<u8>>> + Unpin,
+{
+    stream::unfold(Some((source, 0u64)), move |state| async move {
+        let (mut source, received) = state?;
+        match source.next().await {
+            Some(Ok(chunk)) => {
+                let received = received + chunk.len() as u64;
+                Some((Ok(chunk), Some((source, received))))
+            }
+            Some(Err(error)) => Some((Err(error), None)),
+            None if expected.is_some_and(|expected| expected != received) => Some((
+                Err(worker::Error::RustError("file stream ended early".into())),
+                None,
+            )),
+            None => None,
+        }
+    })
 }
 
 fn file_unavailable() -> ApiError {
@@ -346,9 +411,76 @@ mod tests {
     }
 
     #[test]
-    fn download_route_is_owner_only() {
-        let route = Route::from_path("/v1/tracks/123/download");
-        assert_eq!(route.name(), "/v1/tracks/:id/download");
-        assert!(route.requires_owner());
+    fn download_routes_answer_only_the_owner_key() {
+        let readers = r#"["reader-key"]"#;
+        let catalog = Route::from_path("/v1/tracks/123");
+        assert!(crate::authorize(
+            Some("Bearer reader-key"),
+            "owner-key",
+            readers,
+            catalog.requires_owner()
+        )
+        .is_ok());
+        for path in ["/v1/tracks/123/download", "/v1/tracks/123/file"] {
+            let route = Route::from_path(path);
+            let owner_only = route.requires_owner();
+            for header in [
+                None,
+                Some("Bearer reader-key"),
+                Some("Bearer other"),
+                Some("reader-key"),
+            ] {
+                let Err(error) = crate::authorize(header, "owner-key", readers, owner_only) else {
+                    panic!("{path} accepted {header:?}")
+                };
+                assert_eq!((error.status, error.code), (403, "forbidden"), "{path}");
+            }
+            assert!(
+                crate::authorize(Some("Bearer owner-key"), "owner-key", readers, owner_only)
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            Route::from_path("/v1/tracks/123/download").name(),
+            "/v1/tracks/:id/download"
+        );
+    }
+
+    #[test]
+    fn short_file_bodies_fail_instead_of_ending_cleanly() {
+        let whole = || source(vec![Ok(vec![1; 10]), Ok(vec![2; 5])]);
+        let parts: Vec<Vec<u8>> =
+            ready(checked(Box::pin(whole()), Some(15)).try_collect()).unwrap();
+        assert_eq!(parts.concat().len(), 15);
+        assert!(ready(checked(Box::pin(whole()), None).try_collect::<Vec<Vec<u8>>>()).is_ok());
+        let short = ready(checked(Box::pin(whole()), Some(20)).try_collect::<Vec<Vec<u8>>>());
+        assert!(short.is_err());
+
+        let chunks = FLAC[..FLAC.len() - 10]
+            .chunks(100)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect();
+        let source = Box::pin(checked(Box::pin(source(chunks)), Some(FLAC.len() as u64)));
+        let Ok((_, body)) = ready(start(source, tags())) else {
+            panic!("expected a stream")
+        };
+        assert!(ready(body.try_collect::<Vec<Vec<u8>>>()).is_err());
+    }
+
+    #[test]
+    fn covers_over_the_cap_are_dropped_while_reading() {
+        let chunks = || {
+            source(vec![
+                Ok(vec![0; 6]),
+                Ok(vec![0; 6]),
+                Err(worker::Error::RustError("unread".into())),
+            ])
+        };
+        assert_eq!(ready(read_capped(Box::pin(chunks()), 10)), None);
+        let small = source(vec![Ok(vec![1; 4]), Ok(vec![2; 4])]);
+        assert_eq!(
+            ready(read_capped(Box::pin(small), 10)),
+            Some([[1; 4], [2; 4]].concat())
+        );
     }
 }

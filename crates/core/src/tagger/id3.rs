@@ -29,24 +29,34 @@ impl Rewriter {
         }
     }
 
-    pub(super) fn push(&mut self, mut input: &[u8]) -> Vec<u8> {
+    /// True once the first MPEG audio frame header has been validated.
+    pub(super) fn confirmed(&self) -> bool {
+        matches!(self.state, State::Audio)
+    }
+
+    pub(super) fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>, TagError> {
         let mut out = Vec::new();
         while !input.is_empty() {
             match &mut self.state {
                 State::Header => {
-                    let step = (10 - self.pending.len()).min(input.len());
+                    let want = if self.pending.len() < 3 || self.pending.starts_with(b"ID3") {
+                        10
+                    } else {
+                        4
+                    };
+                    let step = (want - self.pending.len()).min(input.len());
                     self.pending.extend_from_slice(&input[..step]);
                     input = &input[step..];
-                    if !b"ID3".starts_with(&self.pending[..self.pending.len().min(3)]) {
-                        self.start_audio(&mut out);
-                    } else if self.pending.len() == 10 {
-                        match id3v2_length(&self.pending) {
-                            Some(length) => {
-                                self.pending.clear();
-                                self.state = State::Skip(length);
-                            }
-                            None => self.start_audio(&mut out),
+                    let is_tag = b"ID3".starts_with(&self.pending[..self.pending.len().min(3)]);
+                    if is_tag && self.pending.len() == 10 {
+                        let length = id3v2_length(&self.pending).ok_or(TagError::UnknownFormat)?;
+                        self.pending.clear();
+                        self.state = State::Skip(length);
+                    } else if !is_tag && self.pending.len() >= 4 {
+                        if !is_layer3_frame(&self.pending) {
+                            return Err(TagError::UnknownFormat);
                         }
+                        self.start_audio(&mut out);
                     }
                 }
                 State::Skip(remaining) => {
@@ -63,16 +73,14 @@ impl Rewriter {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     pub(super) fn finish(mut self) -> Result<Vec<u8>, TagError> {
-        let mut out = Vec::new();
-        match self.state {
-            State::Header if !self.pending.is_empty() => self.start_audio(&mut out),
-            State::Audio => {}
-            State::Header | State::Skip(_) => return Err(TagError::Truncated),
+        if !matches!(self.state, State::Audio) {
+            return Err(TagError::Truncated);
         }
+        let mut out = Vec::new();
         if !(self.tail.len() == ID3V1 && self.tail.starts_with(b"TAG")) {
             out.append(&mut self.tail);
         }
@@ -93,6 +101,19 @@ impl Rewriter {
             out.extend(self.tail.drain(..emit));
         }
     }
+}
+
+/// MPEG audio Layer III frame header: sync, a valid version, bitrate and sample rate.
+pub(super) fn is_layer3_frame(header: &[u8]) -> bool {
+    let [first, second, third, ..] = header else {
+        return false;
+    };
+    *first == 0xFF
+        && second & 0xE0 == 0xE0
+        && second & 0x18 != 0x08
+        && second & 0x06 == 0x02
+        && third & 0xF0 != 0xF0
+        && third & 0x0C != 0x0C
 }
 
 /// Total length (header excluded) of the ID3v2 tag whose 10-byte header is `header`.
