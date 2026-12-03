@@ -91,7 +91,7 @@ def smoke(base_url, owner, sha):
         for item in items
     ):
         raise SystemExit(
-            f"{base_url} health=200 unknown_key=401 request_id={denied['request_id']} "
+            f"{base_url} health=200 unknown_key=401 "
             f"catalog smoke failed (HTTP {status})"
         )
     results = []
@@ -101,10 +101,11 @@ def smoke(base_url, owner, sha):
         # Fixed diagnostics only: response content never reaches the CI log.
         value = body.get(field) if isinstance(body, dict) else None
         if catalog_path == ISRC_PATH and isinstance(value, list):
-            value = value if any(isinstance(item, dict) and item.get("isrc") == ISRC for item in value) else None
+            exact = value and all(isinstance(item, dict) and item.get("isrc") == ISRC for item in value)
+            value = value if exact else None
         if status != 200 or type(value) is not kind:
             raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, bad {field})")
-    print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401 request_id={denied['request_id']}")
+    print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401")
     print("catalog views: " + " ".join(results))
 
     session_path = "/v1/session/status"

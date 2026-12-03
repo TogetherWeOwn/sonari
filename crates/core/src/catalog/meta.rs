@@ -71,8 +71,9 @@ struct Tags {
     tags: Vec<Tag>,
 }
 
-/// Public catalog collections whose totals `/v1/search/count` may report.
-const COUNTED: [&str; 4] = ["albums", "tracks", "artists", "playlists"];
+/// Public catalog collections whose totals `/v1/search/count` may report. Playlist totals
+/// are left out: under the owner sign-in they could count the owner's private playlists.
+const COUNTED: [&str; 3] = ["albums", "tracks", "artists"];
 
 impl Meta {
     /// Distinguishes views that share one upstream call in the cache key.
