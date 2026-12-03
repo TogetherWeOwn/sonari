@@ -12,6 +12,7 @@ pub enum Route<'a> {
     Search,
     Entity(Kind, &'a str),
     ArtistReleases(&'a str),
+    TrackFile(&'a str),
     Genres,
     Featured,
     Resolve,
@@ -31,6 +32,7 @@ impl<'a> Route<'a> {
             ["", "v1", "resolve"] => Self::Resolve,
             ["", "v1", "session", "status"] => Self::SessionStatus,
             ["", "v1", "artists", id, "albums"] => Self::ArtistReleases(id),
+            ["", "v1", "tracks", id, "file"] => Self::TrackFile(id),
             ["", "v1", collection, id] => match *collection {
                 "albums" => Self::Entity(Kind::Album, id),
                 "tracks" => Self::Entity(Kind::Track, id),
@@ -54,6 +56,7 @@ impl<'a> Route<'a> {
             Self::Entity(Kind::Label, _) => "/v1/labels/:id",
             Self::Entity(Kind::Genre, _) | Self::Unknown => "unmatched",
             Self::ArtistReleases(_) => "/v1/artists/:id/albums",
+            Self::TrackFile(_) => "/v1/tracks/:id/file",
             Self::Genres => "/v1/genres",
             Self::Featured => "/v1/featured",
             Self::Resolve => "/v1/resolve",
@@ -62,7 +65,7 @@ impl<'a> Route<'a> {
     }
 
     pub fn requires_owner(self) -> bool {
-        matches!(self, Self::SessionStatus)
+        matches!(self, Self::SessionStatus | Self::TrackFile(_))
     }
 
     pub fn call(self, url: &Url) -> Result<(Call, Option<CatalogRef>), ApiError> {
@@ -119,16 +122,18 @@ impl<'a> Route<'a> {
                 resolved = Some(reference);
                 call
             }
-            Self::Health | Self::SessionStatus | Self::Unknown => return Err(ApiError::NOT_FOUND),
+            Self::Health | Self::SessionStatus | Self::TrackFile(_) | Self::Unknown => {
+                return Err(ApiError::NOT_FOUND)
+            }
         };
         Ok((call, resolved))
     }
 }
 
-struct Query(BTreeMap<String, String>);
+pub(crate) struct Query(BTreeMap<String, String>);
 
 impl Query {
-    fn parse(url: &Url) -> Result<Self, ApiError> {
+    pub(crate) fn parse(url: &Url) -> Result<Self, ApiError> {
         if url.query().is_some_and(|query| query.len() > 4096) {
             return Err(ApiError::bad("query_too_long"));
         }
@@ -144,7 +149,7 @@ impl Query {
         Ok(Self(values))
     }
 
-    fn get(&self, key: &str) -> Option<&str> {
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
         self.0.get(key).map(String::as_str)
     }
 

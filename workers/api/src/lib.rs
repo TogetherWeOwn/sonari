@@ -1,6 +1,7 @@
 mod credentials;
 mod routes;
 mod session;
+mod track_file;
 
 use std::fmt::Write as _;
 
@@ -14,10 +15,11 @@ use worker::*;
 
 use crate::routes::{Call, Route};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ApiError {
     status: u16,
     code: &'static str,
+    restriction: Option<String>,
 }
 
 impl ApiError {
@@ -27,18 +29,26 @@ impl ApiError {
     const UPSTREAM: Self = Self::new(502, "upstream_error");
 
     const fn new(status: u16, code: &'static str) -> Self {
-        Self { status, code }
+        Self {
+            status,
+            code,
+            restriction: None,
+        }
     }
 
     const fn bad(code: &'static str) -> Self {
         Self::new(400, code)
     }
 
-    fn body(self, request_id: &str) -> Value {
-        json!({"error": self.code, "request_id": request_id})
+    fn body(&self, request_id: &str) -> Value {
+        let mut body = json!({"error": self.code, "request_id": request_id});
+        if let Some(reason) = &self.restriction {
+            body["restriction"] = json!(reason);
+        }
+        body
     }
 
-    fn response(self, request_id: &str) -> Result<Response> {
+    fn response(&self, request_id: &str) -> Result<Response> {
         let mut response = Response::from_json(&self.body(request_id))?.with_status(self.status);
         match self.status {
             401 => response.headers_mut().set("WWW-Authenticate", "Bearer")?,
@@ -136,6 +146,12 @@ async fn handle(
     let url = req
         .url()
         .map_err(|_| ApiError::bad("invalid_request_url"))?;
+    if let Route::TrackFile(id) = route {
+        let started = now_ms();
+        let result = track_file::route(env, id, &url).await;
+        log.upstream_ms = now_ms().saturating_sub(started);
+        return result;
+    }
     let (call, resolved) = route.call(&url)?;
     let cache = Cache::default();
     let key = call.cache_key(&url);
@@ -187,8 +203,8 @@ async fn authenticate(
     let header = req
         .headers()
         .get("Authorization")
-        .map_err(|_| unauthorized)?
-        .ok_or(unauthorized)?;
+        .map_err(|_| unauthorized.clone())?
+        .ok_or_else(|| unauthorized.clone())?;
     let mut parts = header.split_ascii_whitespace();
     let (Some(scheme), Some(key), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(unauthorized);
