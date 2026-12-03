@@ -69,11 +69,23 @@ CATALOG_PATHS = (
     ("/v1/playlists/featured?limit=5", "items", list),
     ("/v1/playlists/tags", "items", list),
 )
+def matches(item, expected):
+    """`artist` must start a credited name (ranking contract); other keys compare exactly."""
+    for key, value in expected.items():
+        if key == "artist":
+            names = [credit.get("name") for credit in item.get("artists") or [] if isinstance(credit, dict)]
+            if not any(isinstance(name, str) and name.lower().startswith(value) for name in names):
+                return False
+        elif item.get(key) != value:
+            return False
+    return True
+
+
 # One live proof per /v1/match lookup type; each must return a candidate with these values.
 MATCH_PATHS = (
     ("/v1/match?isrc=USQX91300101", {"isrc": "USQX91300101", "upc": "0886443927087"}),
     ("/v1/match?upc=3618116394219", {"upc": "3618116394219", "track_id": "451640945", "disc_number": 1}),
-    ("/v1/match?artist=Daft+Punk&title=Get+Lucky", {"title": "Get Lucky"}),
+    ("/v1/match?artist=Daft+Punk&title=Get+Lucky&limit=1", {"title": "Get Lucky", "artist": "daft punk"}),
 )
 ISRC_PATH, ISRC = "/v1/search?q=USSM19900543&type=isrc", "USSM19900543"
 
@@ -115,8 +127,7 @@ def smoke(base_url, owner, sha):
         status, body = request(base_url, match_path, owner)
         items = body.get("items") if isinstance(body, dict) else None
         found = isinstance(items, list) and any(
-            isinstance(item, dict) and all(item.get(key) == value for key, value in expected.items())
-            for item in items
+            isinstance(item, dict) and matches(item, expected) for item in items
         )
         if status != 200 or not found:
             raise SystemExit(f"{base_url} match smoke failed: {match_path} (HTTP {status})")

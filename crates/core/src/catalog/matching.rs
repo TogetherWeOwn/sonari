@@ -80,7 +80,23 @@ pub fn upc(input: &str) -> Option<String> {
     }
 }
 
-/// Orders free-text candidates: exact title first, then those crediting the artist.
+/// How strongly a credited name matches the requested artist: 2 for the same name, 1 when
+/// the credit starts with the whole name ("Daft Punk feat. X"), 0 otherwise ("Queens ..."
+/// does not credit "Queen").
+fn credit_score(credit: &str, artist: &str) -> u8 {
+    if credit == artist {
+        return 2;
+    }
+    let whole_name = credit.strip_prefix(artist).is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_some_and(|next| !next.is_alphanumeric())
+    });
+    u8::from(whole_name)
+}
+
+/// Orders free-text candidates: exact title first, then by how well the artist is credited.
+/// The sort is stable, so upstream relevance breaks ties.
 pub fn rank(items: &mut [Value], artist: &str, title: &str) {
     let fold = |text: &str| text.trim().to_lowercase();
     let (artist, title) = (fold(artist), fold(title));
@@ -92,12 +108,11 @@ pub fn rank(items: &mut [Value], artist: &str, title: &str) {
             .as_array()
             .into_iter()
             .flatten()
-            .any(|credit| {
-                credit["name"]
-                    .as_str()
-                    .is_some_and(|name| fold(name).contains(&artist))
-            });
-        u8::from(exact_title) * 2 + u8::from(credited)
+            .filter_map(|credit| credit["name"].as_str())
+            .map(|name| credit_score(&fold(name), &artist))
+            .max()
+            .unwrap_or(0);
+        u8::from(exact_title) * 4 + credited
     };
     items.sort_by_key(|item| std::cmp::Reverse(score(item)));
 }
@@ -154,5 +169,18 @@ mod tests {
         rank(&mut items, "daft punk", "Get Lucky");
         assert_eq!(items[0]["artists"][0]["name"], "Daft Punk feat. Guest");
         assert_eq!(items[1]["artists"][0]["name"], "Someone");
+    }
+
+    #[test]
+    fn rank_credits_whole_artist_names_only() {
+        let mut items = vec![
+            json!({"title": "Song", "artists": [{"name": "Queens of the Stone Age"}]}),
+            json!({"title": "Song", "artists": [{"name": "Queen & Guest"}]}),
+            json!({"title": "Song", "artists": [{"name": "Queen"}]}),
+        ];
+        rank(&mut items, "Queen", "song");
+        assert_eq!(items[0]["artists"][0]["name"], "Queen");
+        assert_eq!(items[1]["artists"][0]["name"], "Queen & Guest");
+        assert_eq!(items[2]["artists"][0]["name"], "Queens of the Stone Age");
     }
 }

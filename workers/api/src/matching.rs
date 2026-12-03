@@ -41,7 +41,8 @@ pub async fn find(env: &Env, url: &Url) -> Result<Value, ApiError> {
             if artist.len() > MAX_TERM || title.len() > MAX_TERM {
                 return Err(ApiError::bad("invalid_search_query"));
             }
-            let mut items = tracks(env, &format!("{artist} {title}"), limit).await?;
+            // Rank a full pool first so a later, better candidate survives a small `limit`.
+            let mut items = tracks(env, &format!("{artist} {title}"), 50).await?;
             rank(&mut items, artist, title);
             items
         }
@@ -75,12 +76,17 @@ async fn album_tracks(env: &Env, code: &str) -> Result<Vec<Value>, ApiError> {
     search.arg("limit", "10");
     let album_id = items(catalog(env, &search).await?)
         .into_iter()
-        .find(|album| album["upc"].as_str() == Some(code))
+        .find(|album| album["upc"].as_str().and_then(upc).as_deref() == Some(code))
         .and_then(|album| album["id"].as_str().map(str::to_owned));
     let Some(album_id) = album_id else {
         return Ok(Vec::new());
     };
     let mut album = Call::new("album/get", Resource::Match(Match::Album), 0);
     album.id("album_id", &album_id)?;
-    Ok(items(catalog(env, &album).await?))
+    match catalog(env, &album).await {
+        Ok(value) => Ok(items(value)),
+        // A search hit for a release that is gone means no match, not a missing route.
+        Err(error) if error.status == 404 => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
