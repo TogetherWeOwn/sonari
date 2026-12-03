@@ -20,6 +20,14 @@ fn name<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
     NameValue::deserialize(input).map(Into::into)
 }
 
+/// Extra search sections must never break the core collections: drop them if malformed.
+fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    input: D,
+) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(T::deserialize(value).ok())
+}
+
 fn optional_name<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
     Option::<NameValue>::deserialize(input).map(|name| name.map(Into::into))
 }
@@ -54,7 +62,9 @@ pub struct Search {
     pub tracks: Option<Page<Track>>,
     pub artists: Option<Page<Artist>>,
     pub playlists: Option<Page<Playlist>>,
+    #[serde(default, deserialize_with = "lenient")]
     pub stories: Option<Page<Story>>,
+    #[serde(default, deserialize_with = "lenient")]
     pub most_popular: Option<Page<Popular>>,
 }
 

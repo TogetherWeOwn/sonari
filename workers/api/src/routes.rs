@@ -96,7 +96,7 @@ impl<'a> Route<'a> {
                     "story" => ("catalog/search", Resource::Meta(Meta::Stories), term.into()),
                     "popular" => (
                         "catalog/search",
-                        Resource::Meta(Meta::MostPopular),
+                        Resource::Meta(Meta::MostPopular(query.number("limit", 25)? as usize)),
                         term.into(),
                     ),
                     "isrc" => (

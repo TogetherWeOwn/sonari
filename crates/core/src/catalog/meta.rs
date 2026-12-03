@@ -16,7 +16,8 @@ use super::{album, artist, filter_page, label, page, playlist, public, track};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Meta {
     Stories,
-    MostPopular,
+    /// Upstream always sends its top 30; keep the first `limit`.
+    MostPopular(usize),
     Count,
     ArtistPage,
     SimilarArtists,
@@ -78,7 +79,7 @@ impl Meta {
     pub fn name(self) -> &'static str {
         match self {
             Self::Stories => "stories",
-            Self::MostPopular => "most_popular",
+            Self::MostPopular(_) => "most_popular",
             Self::Count => "count",
             Self::ArtistPage => "artist_page",
             Self::SimilarArtists => "similar_artists",
@@ -102,10 +103,13 @@ impl Meta {
             Self::Stories => from(body, |value: Search| {
                 value.stories.map(|stories| page(&stories, story))
             }),
-            Self::MostPopular => from(body, |value: Search| {
-                value
-                    .most_popular
-                    .map(|results| filter_page(&results, popular))
+            Self::MostPopular(limit) => from(body, |value: Search| {
+                let mut results = value.most_popular?;
+                if let Some(items) = results.items.as_mut() {
+                    items.truncate(limit);
+                }
+                results.limit = Some(limit as u64);
+                Some(filter_page(&results, popular))
             }),
             Self::Count => from(body, |value: BTreeMap<String, Total>| {
                 let totals: BTreeMap<_, _> = value
@@ -270,7 +274,10 @@ mod tests {
         let stories = Meta::Stories.normalize(body).unwrap().unwrap();
         assert_eq!(stories["items"][0]["authors"], json!(["Writer"]));
         assert_eq!(stories["items"][0]["summary"], Value::Null);
-        let popular = Meta::MostPopular.normalize(body).unwrap().unwrap();
+        let first = Meta::MostPopular(1).normalize(body).unwrap().unwrap();
+        assert_eq!(first["items"].as_array().unwrap().len(), 1);
+        assert_eq!(first["limit"], 1);
+        let popular = Meta::MostPopular(3).normalize(body).unwrap().unwrap();
         let items = popular["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["type"], "artist");
@@ -279,6 +286,18 @@ mod tests {
             "https://images.example/a.jpg"
         );
         assert_eq!(items[1]["item"]["id"], "x1");
+    }
+
+    #[test]
+    fn malformed_extra_sections_do_not_break_core_search() {
+        let body = r#"{"albums": {"items": [{"id": "a1", "title": "Record"}]},
+            "stories": {"items": [{"id": "S1", "title": "Story", "image": {"url": "x"}}]}}"#;
+        let albums = crate::catalog::Resource::Search(crate::resolve::Kind::Album)
+            .normalize(body)
+            .unwrap()
+            .unwrap();
+        assert_eq!(albums["items"][0]["id"], "a1");
+        assert_eq!(Meta::Stories.normalize(body).unwrap(), None);
     }
 
     #[test]

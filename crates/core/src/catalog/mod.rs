@@ -344,8 +344,10 @@ fn award_date(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(date) => Some(date.clone()),
         Value::Number(seconds) => {
+            // Upstream stamps awards at midnight store time (Paris, UTC+1/+2), i.e. 22:00 or
+            // 23:00 UTC the day before; shift two hours so the date matches the string form.
             // Civil-from-days (Howard Hinnant), valid for the proleptic Gregorian calendar.
-            let days = seconds.as_i64()?.div_euclid(86_400) + 719_468;
+            let days = (seconds.as_i64()? + 7_200).div_euclid(86_400) + 719_468;
             let era = days.div_euclid(146_097);
             let day_of_era = days.rem_euclid(146_097);
             let year_of_era =
@@ -606,7 +608,12 @@ mod tests {
     fn award_dates_accept_strings_and_timestamps() {
         assert_eq!(
             award_date(Some(&json!(1730156400))).as_deref(),
-            Some("2024-10-28")
+            Some("2024-10-29")
+        );
+        // 2024-07-01 00:00 CEST.
+        assert_eq!(
+            award_date(Some(&json!(1719784800))).as_deref(),
+            Some("2024-07-01")
         );
         assert_eq!(award_date(Some(&json!(0))).as_deref(), Some("1970-01-01"));
         assert_eq!(
