@@ -186,6 +186,11 @@ CATALOG_PATHS = (
     ("/v1/featured/types", "items", list),
     ("/v1/playlists/featured?limit=5", "items", list),
     ("/v1/playlists/tags", "items", list),
+    ("/v1/me", "plan", dict),
+    ("/v1/me/favorites?limit=5", "albums", dict),
+    ("/v1/me/favorites/ids", "albums", list),
+    ("/v1/me/playlists?limit=5", "items", list),
+    ("/v1/me/purchases?limit=5", "albums", dict),
 )
 def matches(item, expected):
     """`isrc_prefix` must start the candidate's ISRC; other keys compare exactly."""
@@ -272,6 +277,10 @@ def smoke(base_url, owner, sha):
         if failure == "session_expired":
             raise SystemExit("Qobuz sign-in expired")
         raise SystemExit(f"Session status smoke failed (HTTP {status})")
+    for key in (None, "deploy-smoke-unknown-key"):
+        status, denied = request(base_url, "/v1/me", key)
+        if status != 403 or denied.get("error") != "forbidden":
+            raise SystemExit(f"Owner view authorization smoke failed (HTTP {status})")
     print(f"{base_url} {sha} session=200 non_owner=403")
 
 

@@ -77,10 +77,11 @@ impl<'a> Route<'a> {
     }
 
     pub fn requires_owner(self) -> bool {
-        matches!(
-            self,
-            Self::SessionStatus | Self::TrackFile(_) | Self::TrackDownload(_)
-        )
+        match self {
+            Self::SessionStatus | Self::TrackFile(_) | Self::TrackDownload(_) => true,
+            Self::Meta(endpoint) => endpoint.owner_only(),
+            _ => false,
+        }
     }
 
     pub fn call(self, url: &Url) -> Result<(Call, Option<CatalogRef>), ApiError> {

@@ -1,4 +1,5 @@
 pub mod matching;
+pub mod me;
 pub mod meta;
 pub mod tags;
 pub mod upstream;
@@ -500,6 +501,7 @@ pub enum Resource {
     Featured,
     Meta(meta::Meta),
     Match(matching::Match),
+    Me(me::Me),
 }
 
 impl Resource {
@@ -539,6 +541,7 @@ impl Resource {
             Self::Featured => from(body, |value: Featured| Some(page(&value.albums, album))),
             Self::Meta(view) => view.normalize(body),
             Self::Match(view) => view.normalize(body),
+            Self::Me(view) => view.normalize(body),
         }
     }
 }
