@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.parse
 
@@ -50,8 +51,33 @@ def request(base_url, path, key=None):
             return response.status, {}
 
 
+# Catalog views checked live on every deploy; each must answer 200 with a JSON object.
+CATALOG_PATHS = (
+    ("/v1/search?q=miles+davis&type=story", "items", list),
+    ("/v1/search?q=miles+davis&type=popular", "items", list),
+    ("/v1/search?q=USSM19900543&type=isrc", "items", list),
+    ("/v1/search/count?q=miles+davis", "albums", int),
+    ("/v1/albums/0886443927087", "awards", list),
+    ("/v1/tracks/19512574", "replaygain", dict),
+    ("/v1/artists/36819", "biography", dict),
+    ("/v1/artists/36819/page", "top_tracks", list),
+    ("/v1/artists/36819/similar?limit=5", "items", list),
+    ("/v1/labels?limit=5", "items", list),
+    ("/v1/discover", "new_releases", dict),
+    ("/v1/discover/featured?limit=5", "albums", dict),
+    ("/v1/featured/types", "items", list),
+    ("/v1/playlists/featured?limit=5", "items", list),
+    ("/v1/playlists/tags", "items", list),
+)
+ISRC_PATH, ISRC = "/v1/search?q=USSM19900543&type=isrc", "USSM19900543"
+
+
 def smoke(base_url, owner, sha):
-    status, health = request(base_url, "/health")
+    for attempt in range(6):
+        status, health = request(base_url, "/health")
+        if status != 404:
+            break
+        time.sleep(5)  # A new workers.dev route can take a few seconds to appear.
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
@@ -64,12 +90,23 @@ def smoke(base_url, owner, sha):
         isinstance(item.get("id"), str) and item.get("title") and "quality" in item
         for item in items
     ):
-        failure = catalog.get("error", "unexpected_catalog_response")
         raise SystemExit(
-            f"{base_url} health=200 unknown_key=401 request_id={denied['request_id']} "
-            f"catalog smoke failed (HTTP {status}, {failure})"
+            f"{base_url} health=200 unknown_key=401 "
+            f"catalog smoke failed (HTTP {status})"
         )
-    print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401 request_id={denied['request_id']}")
+    results = []
+    for catalog_path, field, kind in CATALOG_PATHS:
+        status, body = request(base_url, catalog_path, owner)
+        results.append(f"{catalog_path}={status}")
+        # Fixed diagnostics only: response content never reaches the CI log.
+        value = body.get(field) if isinstance(body, dict) else None
+        if catalog_path == ISRC_PATH and isinstance(value, list):
+            exact = value and all(isinstance(item, dict) and item.get("isrc") == ISRC for item in value)
+            value = value if exact else None
+        if status != 200 or type(value) is not kind:
+            raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, bad {field})")
+    print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401")
+    print("catalog views: " + " ".join(results))
 
     session_path = "/v1/session/status"
     for key in (None, "deploy-smoke-unknown-key"):

@@ -1,4 +1,5 @@
 mod credentials;
+mod meta;
 mod routes;
 mod session;
 mod track_file;
@@ -274,10 +275,7 @@ enum CatalogResponse {
 }
 
 async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
-    let token = env
-        .secret("UPSTREAM_USER_AUTH_TOKEN")
-        .ok()
-        .map(|secret| secret.to_string());
+    let token = user_token(env);
     let credentials = credentials::read(env).await?;
     let outcome = request_catalog(call, &credentials.app_id, token.as_deref()).await?;
     let outcome = match outcome {
@@ -292,6 +290,13 @@ async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError>
         CatalogResponse::Failure(error) => Err(error),
         CatalogResponse::RejectedCredentials => Err(ApiError::CREDENTIALS),
     }
+}
+
+/// The owner's upstream sign-in; swap for the session accessor once it lands.
+fn user_token(env: &Env) -> Option<String> {
+    env.secret("UPSTREAM_USER_AUTH_TOKEN")
+        .ok()
+        .map(|secret| secret.to_string())
 }
 
 async fn request_catalog(

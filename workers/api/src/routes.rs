@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
-use catalog_core::catalog::Resource;
+use catalog_core::catalog::{meta::Meta, Resource};
 use catalog_core::resolve::{resolve_url, valid_id, CatalogRef, Kind};
 use worker::Url;
 
+use crate::meta::{isrc, search_term, Endpoint};
 use crate::ApiError;
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,7 @@ pub enum Route<'a> {
     Featured,
     Resolve,
     SessionStatus,
+    Meta(Endpoint<'a>),
     Unknown,
 }
 
@@ -24,6 +26,9 @@ impl<'a> Route<'a> {
     pub fn from_path(path: &'a str) -> Self {
         let path = path.strip_suffix('/').unwrap_or(path);
         let parts: Vec<_> = path.split('/').collect();
+        if let Some(endpoint) = Endpoint::from_parts(&parts) {
+            return Self::Meta(endpoint);
+        }
         match parts.as_slice() {
             ["", "health"] => Self::Health,
             ["", "v1", "search"] => Self::Search,
@@ -61,6 +66,7 @@ impl<'a> Route<'a> {
             Self::Featured => "/v1/featured",
             Self::Resolve => "/v1/resolve",
             Self::SessionStatus => "/v1/session/status",
+            Self::Meta(endpoint) => endpoint.name(),
         }
     }
 
@@ -73,22 +79,47 @@ impl<'a> Route<'a> {
         let mut resolved = None;
         let call = match self {
             Self::Search => {
-                let kind = match query.get("type").unwrap_or("album") {
-                    "album" => Kind::Album,
-                    "track" => Kind::Track,
-                    "artist" => Kind::Artist,
-                    "playlist" => Kind::Playlist,
+                let term = search_term(&query)?;
+                let (path, resource, term) = match query.get("type").unwrap_or("album") {
+                    "album" => ("catalog/search", Resource::Search(Kind::Album), term.into()),
+                    "track" => ("catalog/search", Resource::Search(Kind::Track), term.into()),
+                    "artist" => (
+                        "catalog/search",
+                        Resource::Search(Kind::Artist),
+                        term.into(),
+                    ),
+                    "playlist" => (
+                        "catalog/search",
+                        Resource::Search(Kind::Playlist),
+                        term.into(),
+                    ),
+                    "story" => ("catalog/search", Resource::Meta(Meta::Stories), term.into()),
+                    "popular" => (
+                        "catalog/search",
+                        Resource::Meta(Meta::MostPopular {
+                            offset: query.number("offset", 0)? as usize,
+                            limit: query.number("limit", 25)? as usize,
+                        }),
+                        term.into(),
+                    ),
+                    "isrc" => (
+                        "track/search",
+                        Resource::Search(Kind::Track),
+                        isrc(term).ok_or(ApiError::bad("invalid_isrc"))?,
+                    ),
                     _ => return Err(ApiError::bad("invalid_search_type")),
                 };
-                let term = query.get("q").unwrap_or_default().trim();
-                if term.is_empty() || term.len() > 256 {
-                    return Err(ApiError::bad("invalid_search_query"));
-                }
-                let mut call = Call::new("catalog/search", Resource::Search(kind), 600);
+                let mut call = Call::new(path, resource, 600);
                 call.arg("query", term);
                 call.page(&query)?;
+                if let Resource::Meta(Meta::MostPopular { .. }) = resource {
+                    // The popular list only comes back at offset 0; the Worker pages it.
+                    call.arg("offset", "0");
+                    call.arg("limit", "1");
+                }
                 call
             }
+            Self::Meta(endpoint) => endpoint.call(&query)?,
             Self::Entity(kind, id) => Call::entity(kind, id, &query)?,
             Self::ArtistReleases(id) => {
                 let mut call = Call::new("artist/getReleasesList", Resource::ArtistReleases, 86400);
@@ -172,7 +203,7 @@ pub struct Call {
 }
 
 impl Call {
-    fn new(path: &'static str, resource: Resource, ttl: u32) -> Self {
+    pub fn new(path: &'static str, resource: Resource, ttl: u32) -> Self {
         Self {
             path,
             resource,
@@ -201,7 +232,7 @@ impl Call {
         Ok(call)
     }
 
-    fn id(&mut self, key: &'static str, value: &str) -> Result<(), ApiError> {
+    pub fn id(&mut self, key: &'static str, value: &str) -> Result<(), ApiError> {
         if !valid_id(value) {
             return Err(ApiError::bad("invalid_identifier"));
         }
@@ -209,11 +240,11 @@ impl Call {
         Ok(())
     }
 
-    fn arg(&mut self, key: &'static str, value: impl Into<String>) {
+    pub fn arg(&mut self, key: &'static str, value: impl Into<String>) {
         self.args.insert(key, value.into());
     }
 
-    fn page(&mut self, query: &Query) -> Result<(), ApiError> {
+    pub fn page(&mut self, query: &Query) -> Result<(), ApiError> {
         let limit = query.number("limit", 25)?;
         let offset = query.number("offset", 0)?;
         if !(1..=100).contains(&limit) {
@@ -235,7 +266,7 @@ impl Call {
 
     pub fn cache_key(&self, url: &Url) -> String {
         let mut key = url.clone();
-        key.set_path(&format!("/.catalog-cache/v1/{}", self.path));
+        key.set_path(&format!("/.catalog-cache/v2/{}", self.path));
         key.set_query(None);
         key.set_fragment(None);
         key.query_pairs_mut().extend_pairs(&self.args);
@@ -248,6 +279,13 @@ impl Call {
                 Kind::Label | Kind::Genre => unreachable!("unsupported search kind"),
             };
             key.query_pairs_mut().append_pair("type", kind);
+        }
+        if let Resource::Meta(view) = self.resource {
+            key.query_pairs_mut().append_pair("view", view.name());
+        }
+        if let Resource::Meta(Meta::MostPopular { offset, limit }) = self.resource {
+            key.query_pairs_mut()
+                .append_pair("window", &format!("{offset}-{limit}"));
         }
         key.into()
     }
