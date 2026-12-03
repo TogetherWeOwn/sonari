@@ -17,7 +17,11 @@ use super::{album, artist, filter_page, label, page, playlist, public, track};
 pub enum Meta {
     Stories,
     /// Upstream always sends its top 30; keep the first `limit`.
-    MostPopular(usize),
+    /// Upstream sends its ranked list (up to 30) only at offset 0, so page it here.
+    MostPopular {
+        offset: usize,
+        limit: usize,
+    },
     Count,
     ArtistPage,
     SimilarArtists,
@@ -80,7 +84,7 @@ impl Meta {
     pub fn name(self) -> &'static str {
         match self {
             Self::Stories => "stories",
-            Self::MostPopular(_) => "most_popular",
+            Self::MostPopular { .. } => "most_popular",
             Self::Count => "count",
             Self::ArtistPage => "artist_page",
             Self::SimilarArtists => "similar_artists",
@@ -104,11 +108,12 @@ impl Meta {
             Self::Stories => from(body, |value: Search| {
                 value.stories.map(|stories| page(&stories, story))
             }),
-            Self::MostPopular(limit) => from(body, |value: Search| {
+            Self::MostPopular { offset, limit } => from(body, |value: Search| {
                 let mut results = value.most_popular?;
-                if let Some(items) = results.items.as_mut() {
-                    items.truncate(limit);
-                }
+                let items = results.items.take().unwrap_or_default();
+                results.total = Some(items.len() as u64);
+                results.items = Some(items.into_iter().skip(offset).take(limit).collect());
+                results.offset = Some(offset as u64);
                 results.limit = Some(limit as u64);
                 Some(filter_page(&results, popular))
             }),
@@ -273,10 +278,31 @@ mod tests {
         let stories = Meta::Stories.normalize(body).unwrap().unwrap();
         assert_eq!(stories["items"][0]["authors"], json!(["Writer"]));
         assert_eq!(stories["items"][0]["summary"], Value::Null);
-        let first = Meta::MostPopular(1).normalize(body).unwrap().unwrap();
+        let first = Meta::MostPopular {
+            offset: 0,
+            limit: 1,
+        }
+        .normalize(body)
+        .unwrap()
+        .unwrap();
         assert_eq!(first["items"].as_array().unwrap().len(), 1);
         assert_eq!(first["limit"], 1);
-        let popular = Meta::MostPopular(3).normalize(body).unwrap().unwrap();
+        let second = Meta::MostPopular {
+            offset: 1,
+            limit: 1,
+        }
+        .normalize(body)
+        .unwrap()
+        .unwrap();
+        assert_eq!(second["items"][0]["item"]["id"], "x1");
+        assert_eq!(second["total"], 3);
+        let popular = Meta::MostPopular {
+            offset: 0,
+            limit: 3,
+        }
+        .normalize(body)
+        .unwrap()
+        .unwrap();
         let items = popular["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["type"], "artist");

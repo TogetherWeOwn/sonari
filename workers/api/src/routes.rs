@@ -96,7 +96,10 @@ impl<'a> Route<'a> {
                     "story" => ("catalog/search", Resource::Meta(Meta::Stories), term.into()),
                     "popular" => (
                         "catalog/search",
-                        Resource::Meta(Meta::MostPopular(query.number("limit", 25)? as usize)),
+                        Resource::Meta(Meta::MostPopular {
+                            offset: query.number("offset", 0)? as usize,
+                            limit: query.number("limit", 25)? as usize,
+                        }),
                         term.into(),
                     ),
                     "isrc" => (
@@ -109,6 +112,11 @@ impl<'a> Route<'a> {
                 let mut call = Call::new(path, resource, 600);
                 call.arg("query", term);
                 call.page(&query)?;
+                if let Resource::Meta(Meta::MostPopular { .. }) = resource {
+                    // The popular list only comes back at offset 0; the Worker pages it.
+                    call.arg("offset", "0");
+                    call.arg("limit", "1");
+                }
                 call
             }
             Self::Meta(endpoint) => endpoint.call(&query)?,
@@ -274,6 +282,10 @@ impl Call {
         }
         if let Resource::Meta(view) = self.resource {
             key.query_pairs_mut().append_pair("view", view.name());
+        }
+        if let Resource::Meta(Meta::MostPopular { offset, limit }) = self.resource {
+            key.query_pairs_mut()
+                .append_pair("window", &format!("{offset}-{limit}"));
         }
         key.into()
     }
