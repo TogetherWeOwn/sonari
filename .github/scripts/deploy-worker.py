@@ -12,7 +12,6 @@ import tempfile
 import time
 import tomllib
 import urllib.parse
-import urllib.request
 
 MAX_RESPONSE_BYTES = 1 << 20
 API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
@@ -87,33 +86,45 @@ def request_id(response):
 
 
 def cloudflare(path):
-    account = required("CLOUDFLARE_ACCOUNT_ID")
-    req = urllib.request.Request(
-        f"https://api.cloudflare.com/client/v4/accounts/{account}{path}",
-        headers={"Authorization": "Bearer " + required("CLOUDFLARE_API_TOKEN")},
-    )
+    """GET a Cloudflare API path on a fixed HTTPS host; redirects are failures."""
+    label = path.split("?")[0]
+    headers = {"Authorization": "Bearer " + required("CLOUDFLARE_API_TOKEN")}
     try:
-        with urllib.request.urlopen(req, timeout=30) as response:
-            value = json.loads(response.read(MAX_RESPONSE_BYTES))
+        with closing(HTTPSConnection("api.cloudflare.com", timeout=30)) as connection:
+            connection.request("GET", "/client/v4" + path, headers=headers)
+            response = connection.getresponse()
+            status, body = response.status, response.read(MAX_RESPONSE_BYTES + 1)
+        value = json.loads(body) if status == 200 and len(body) <= MAX_RESPONSE_BYTES else None
     except (OSError, HTTPException, ValueError):
-        raise SystemExit(f"Cloudflare check failed for {path.split('?')[0]}") from None
+        raise SystemExit(f"Cloudflare check failed for {label}") from None
     if not isinstance(value, dict) or value.get("success") is not True:
-        raise SystemExit(f"Cloudflare check failed for {path.split('?')[0]}")
+        raise SystemExit(f"Cloudflare check failed for {label} (HTTP {status})")
     return value.get("result")
 
 
 def verify_production_routing(name, hostname):
-    subdomain = cloudflare(f"/workers/scripts/{name}/subdomain")
+    account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
+    subdomain = cloudflare(f"{account}/workers/scripts/{name}/subdomain")
     if not isinstance(subdomain, dict) or subdomain.get("enabled") is not False or subdomain.get(
         "previews_enabled"
     ) is not False:
         raise SystemExit("Production workers.dev or preview URLs are still enabled")
-    domains = cloudflare("/workers/domains?" + urllib.parse.urlencode({"hostname": hostname}))
-    if not isinstance(domains, list) or [
-        (domain.get("hostname"), domain.get("service")) for domain in domains
-    ] != [(hostname, name)]:
-        raise SystemExit("Production custom domain is not attached to the production Worker")
-    print(f"{hostname} attached to {name}; workers.dev=off previews=off")
+    domains = cloudflare(f"{account}/workers/domains?" + urllib.parse.urlencode({"service": name}))
+    if (
+        not isinstance(domains, list)
+        or [(domain.get("hostname"), domain.get("service")) for domain in domains if isinstance(domain, dict)]
+        != [(hostname, name)]
+        or len(domains) != 1
+        or domains[0].get("previews_enabled") is True
+    ):
+        raise SystemExit("Production must have exactly its approved custom domain")
+    zone = domains[0].get("zone_id")
+    if not isinstance(zone, str) or not re.fullmatch(r"[a-f0-9]{32}", zone):
+        raise SystemExit("Production custom domain has no zone")
+    routes = cloudflare(f"/zones/{zone}/workers/routes")
+    if not isinstance(routes, list) or any(not isinstance(route, dict) or route.get("script") == name for route in routes):
+        raise SystemExit("Production Worker still has an ordinary zone route")
+    print(f"{hostname} is the only route to {name}; workers.dev=off previews=off")
 
 
 def health_check(base_url, sha):
@@ -133,6 +144,27 @@ def health_check(base_url, sha):
     return status, health
 
 
+# Catalog views checked live on every deploy; each must answer 200 with a JSON object.
+CATALOG_PATHS = (
+    ("/v1/search?q=miles+davis&type=story", "items", list),
+    ("/v1/search?q=miles+davis&type=popular", "items", list),
+    ("/v1/search?q=USSM19900543&type=isrc", "items", list),
+    ("/v1/search/count?q=miles+davis", "albums", int),
+    ("/v1/albums/0886443927087", "awards", list),
+    ("/v1/tracks/19512574", "replaygain", dict),
+    ("/v1/artists/36819", "biography", dict),
+    ("/v1/artists/36819/page", "top_tracks", list),
+    ("/v1/artists/36819/similar?limit=5", "items", list),
+    ("/v1/labels?limit=5", "items", list),
+    ("/v1/discover", "new_releases", dict),
+    ("/v1/discover/featured?limit=5", "albums", dict),
+    ("/v1/featured/types", "items", list),
+    ("/v1/playlists/featured?limit=5", "items", list),
+    ("/v1/playlists/tags", "items", list),
+)
+ISRC_PATH, ISRC = "/v1/search?q=USSM19900543&type=isrc", "USSM19900543"
+
+
 def smoke(base_url, owner, sha):
     status, health = health_check(base_url, sha)
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
@@ -147,14 +179,23 @@ def smoke(base_url, owner, sha):
         isinstance(item.get("id"), str) and item.get("title") and "quality" in item
         for item in items
     ):
-        failure = catalog.get("error")
-        if not isinstance(failure, str) or not re.fullmatch(r"[a-z_]{1,64}", failure):
-            failure = "unexpected_catalog_response"
         raise SystemExit(
-            f"{base_url} health=200 unknown_key=401 request_id={request_id(denied)} "
-            f"catalog smoke failed (HTTP {status}, {failure})"
+            f"{base_url} health=200 unknown_key=401 "
+            f"catalog smoke failed (HTTP {status})"
         )
-    print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401 request_id={request_id(denied)}")
+    results = []
+    for catalog_path, field, kind in CATALOG_PATHS:
+        status, body = request(base_url, catalog_path, owner)
+        results.append(f"{catalog_path}={status}")
+        # Fixed diagnostics only: response content never reaches the CI log.
+        value = body.get(field) if isinstance(body, dict) else None
+        if catalog_path == ISRC_PATH and isinstance(value, list):
+            exact = value and all(isinstance(item, dict) and item.get("isrc") == ISRC for item in value)
+            value = value if exact else None
+        if status != 200 or type(value) is not kind:
+            raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, bad {field})")
+    print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401")
+    print("catalog views: " + " ".join(results))
 
     for path in ("/", "/docs", "/v1/search"):
         status, denied = request(base_url, path)
