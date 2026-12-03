@@ -103,20 +103,21 @@ def cloudflare(path, missing_ok=False, missing_code=None):
             connection.request("GET", "/client/v4" + path, headers=headers)
             response = connection.getresponse()
             status, body = response.status, response.read(MAX_RESPONSE_BYTES + 1)
-        value = json.loads(body) if status in (200, 404) and len(body) <= MAX_RESPONSE_BYTES else None
-    except (OSError, HTTPException, ValueError):
+    except (OSError, HTTPException):
         raise SystemExit(f"Cloudflare check failed for {label}") from None
     if missing_ok and status == 404:
         return None
+    try:
+        value = json.loads(body) if len(body) <= MAX_RESPONSE_BYTES else None
+    except ValueError:
+        value = None
     if missing_code is not None and status == 404 and isinstance(value, dict):
         errors = value.get("errors")
         if isinstance(errors, list) and any(
             isinstance(error, dict) and error.get("code") == missing_code for error in errors
         ):
             return MISSING
-    if status != 200:
-        raise SystemExit(f"Cloudflare check failed for {label} (HTTP {status})")
-    if not isinstance(value, dict) or value.get("success") is not True:
+    if status != 200 or not isinstance(value, dict) or value.get("success") is not True:
         raise SystemExit(f"Cloudflare check failed for {label} (HTTP {status})")
     return value.get("result")
 
