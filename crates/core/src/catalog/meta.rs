@@ -150,9 +150,7 @@ impl Meta {
 
 /// Editorial views are cached for every key, so a playlist must be explicitly public.
 fn listed(entry: &Playlist) -> Option<Value> {
-    (public(entry) == Some(true)
-        && entry.rights.as_ref().and_then(|rights| rights.public) != Some(false))
-    .then(|| playlist(entry))
+    (public(entry) == Some(true)).then(|| playlist(entry))
 }
 
 fn public_playlists(playlists: &Page<Playlist>) -> Value {

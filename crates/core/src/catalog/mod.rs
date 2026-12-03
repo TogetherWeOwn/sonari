@@ -458,10 +458,14 @@ pub fn playlist(playlist: &Playlist) -> Value {
     })
 }
 
+/// Visibility from both upstream flags: any `false` wins, so conflicting flags read as private.
 fn public(playlist: &Playlist) -> Option<bool> {
-    playlist
-        .is_public
-        .or_else(|| playlist.rights.as_ref()?.public)
+    let rights = playlist.rights.as_ref().and_then(|rights| rights.public);
+    match (playlist.is_public, rights) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (None, None) => None,
+    }
 }
 
 pub fn label(label: &Label) -> Value {
@@ -510,7 +514,7 @@ impl Resource {
                 Kind::Artist => search.artists.as_ref().map(|results| page(results, artist)),
                 Kind::Playlist => search.playlists.as_ref().map(|results| {
                     filter_page(results, |entry| {
-                        (public(entry) != Some(false)).then(|| playlist(entry))
+                        (public(entry) == Some(true)).then(|| playlist(entry))
                     })
                 }),
                 _ => None,
@@ -627,7 +631,9 @@ mod tests {
     fn search_omits_explicitly_private_playlists() {
         let input = r#"{"playlists": {"items": [
             {"id": 41, "name": "Public", "is_public": true},
-            {"id": 42, "name": "Private", "is_public": false}
+            {"id": 42, "name": "Private", "is_public": false},
+            {"id": 43, "name": "Unknown"},
+            {"id": 44, "name": "Conflicting", "is_public": true, "rights": {"public": false}}
         ]}}"#;
         let result = Resource::Search(Kind::Playlist)
             .normalize(input)
