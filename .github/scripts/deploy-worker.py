@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.parse
 
@@ -50,8 +51,32 @@ def request(base_url, path, key=None):
             return response.status, {}
 
 
+# Catalog views checked live on every deploy; each must answer 200 with a JSON object.
+CATALOG_PATHS = (
+    "/v1/search?q=miles+davis&type=story",
+    "/v1/search?q=miles+davis&type=popular",
+    "/v1/search?q=USSM19900543&type=isrc",
+    "/v1/search/count?q=miles+davis",
+    "/v1/albums/0886443927087",
+    "/v1/tracks/19512574",
+    "/v1/artists/36819",
+    "/v1/artists/36819/page",
+    "/v1/artists/36819/similar?limit=5",
+    "/v1/labels?limit=5",
+    "/v1/discover",
+    "/v1/discover/featured?limit=5",
+    "/v1/featured/types",
+    "/v1/playlists/featured?limit=5",
+    "/v1/playlists/tags",
+)
+
+
 def smoke(base_url, owner, sha):
-    status, health = request(base_url, "/health")
+    for attempt in range(6):
+        status, health = request(base_url, "/health")
+        if status != 404:
+            break
+        time.sleep(5)  # A new workers.dev route can take a few seconds to appear.
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
@@ -69,7 +94,14 @@ def smoke(base_url, owner, sha):
             f"{base_url} health=200 unknown_key=401 request_id={denied['request_id']} "
             f"catalog smoke failed (HTTP {status}, {failure})"
         )
+    results = []
+    for catalog_path in CATALOG_PATHS:
+        status, body = request(base_url, catalog_path, owner)
+        results.append(f"{catalog_path}={status}")
+        if status != 200 or not body or "error" in body:
+            raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, {body.get('error')})")
     print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401 request_id={denied['request_id']}")
+    print("catalog views: " + " ".join(results))
 
     session_path = "/v1/session/status"
     for key in (None, "deploy-smoke-unknown-key"):

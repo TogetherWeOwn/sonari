@@ -1,3 +1,4 @@
+pub mod meta;
 pub mod upstream;
 
 use std::sync::LazyLock;
@@ -180,12 +181,52 @@ fn cover(
 }
 
 fn cover_image(image: &Image) -> Value {
-    cover(
+    if let Some(square) = image.square.as_deref() {
+        return cover(
+            square.thumbnail.as_deref(),
+            square.thumbnail.as_deref(),
+            square.medium.as_deref(),
+            square.full.as_deref(),
+        );
+    }
+    if image.hash.is_some() {
+        return cover(
+            hashed(image, "small").as_deref(),
+            hashed(image, "small").as_deref(),
+            hashed(image, "large").as_deref(),
+            None,
+        );
+    }
+    let mut value = cover(
         image.small.as_deref(),
         image.thumbnail.as_deref(),
         image.large.as_deref(),
         image.max.as_deref().or(image.original.as_deref()),
-    )
+    );
+    if let Some(back) = image.back.as_deref().filter(|url| !url.is_empty()) {
+        value["back"] = back.into();
+    }
+    value
+}
+
+/// Artist portraits on the artist page come as `{hash, format}` instead of URLs.
+fn hashed(image: &Image, size: &str) -> Option<String> {
+    let hash = image.hash.as_deref()?;
+    let format = image.format.as_deref().unwrap_or("jpg");
+    let safe = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric());
+    (safe(hash) && safe(format))
+        .then(|| format!("https://static.qobuz.com/images/artists/covers/{size}/{hash}.{format}"))
+}
+
+fn artist_images(image: &Image) -> Value {
+    let url = |direct: &Option<String>, size| direct.clone().or_else(|| hashed(image, size));
+    json!({
+        "small": url(&image.small, "small"),
+        "medium": url(&image.medium, "medium"),
+        "large": url(&image.large, "large"),
+        "extralarge": image.extralarge,
+        "mega": image.mega,
+    })
 }
 
 fn playlist_cover(playlist: &Playlist) -> Option<Value> {
@@ -232,8 +273,20 @@ fn release_dates(dates: &Dates, fallback: Option<&Dates>) -> Value {
             .or_else(|| dates.release_date_stream.clone())
             .or_else(|| dates.release_date.clone())
     };
+    let original = |dates: &Dates| {
+        dates
+            .release_date_original
+            .clone()
+            .or_else(|| dates.dates.as_ref()?.original.clone())
+    };
+    let store = |dates: &Dates| {
+        store(dates).or_else(|| {
+            let short = dates.dates.as_ref()?;
+            short.download.clone().or_else(|| short.stream.clone())
+        })
+    };
     json!({
-        "original": dates.release_date_original.as_ref().or_else(|| fallback.and_then(|dates| dates.release_date_original.as_ref())),
+        "original": original(dates).or_else(|| fallback.and_then(original)),
         "store": store(dates).or_else(|| fallback.and_then(store)),
     })
 }
@@ -279,10 +332,38 @@ pub fn album(album: &Album) -> Value {
         "quality": quality(&album.quality, album.rights.as_ref(), album.audio_info.as_ref(), None),
         "cover": album.image.as_ref().map(cover_image),
         "goodies": goodies,
+        "awards": album.awards.iter().flatten().map(|award| json!({"name": award.name, "awarded_at": award_date(award.awarded_at.as_ref())})).collect::<Vec<_>>(),
         "tracks_count": album.tracks_count,
         "discs_count": album.media_count,
         "tracks": tracks,
     })
+}
+
+/// Award dates arrive as `YYYY-MM-DD` or as a Unix timestamp; always answer `YYYY-MM-DD`.
+fn award_date(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(date) => Some(date.clone()),
+        Value::Number(seconds) => {
+            // Civil-from-days (Howard Hinnant), valid for the proleptic Gregorian calendar.
+            let days = seconds.as_i64()?.div_euclid(86_400) + 719_468;
+            let era = days.div_euclid(146_097);
+            let day_of_era = days.rem_euclid(146_097);
+            let year_of_era =
+                (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+            let day_of_year =
+                day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+            let month_index = (5 * day_of_year + 2) / 153;
+            let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+            let month = if month_index < 10 {
+                month_index + 3
+            } else {
+                month_index - 9
+            };
+            let year = year_of_era + era * 400 + i64::from(month <= 2);
+            Some(format!("{year:04}-{month:02}-{day:02}"))
+        }
+        _ => None,
+    }
 }
 
 pub fn track(track: &Track) -> Value {
@@ -306,18 +387,28 @@ fn track_with_album(track: &Track, parent: Option<&Album>) -> Value {
         "composer": composer(&track.credits, &credits),
         "performers": credits,
         "isrc": track.isrc,
+        "work": track.work,
         "upc": album.and_then(|album| album.upc.as_ref()).map(ToString::to_string),
         "album": album.map(|album| json!({ "id": album.id.to_string(), "title": album.title })),
         "label": track.label.as_ref().or_else(|| album.and_then(|album| album.label.as_ref())).map(named),
         "copyright": track.copyright.as_ref().or_else(|| album.and_then(|album| album.copyright.as_ref())),
         "genre": track.genre.as_ref().or_else(|| album.and_then(|album| album.genre.as_ref())).map(named),
-        "track_number": track.track_number,
-        "disc_number": track.media_number,
+        "track_number": track.track_number.or_else(|| track.physical_support.as_ref()?.track_number),
+        "disc_number": track.media_number.or_else(|| track.physical_support.as_ref()?.media_number),
         "release_dates": release_dates(&track.dates, album.map(|album| &album.dates)),
         "duration": track.duration,
         "explicit": track.parental_warning,
         "quality": quality(&track.quality, track.rights.as_ref(), track.audio_info.as_ref(), album.map(|album| &album.quality)),
         "cover": track.image.as_ref().or_else(|| album.and_then(|album| album.image.as_ref())).map(cover_image),
+        "replaygain": replaygain(track),
+    })
+}
+
+fn replaygain(track: &Track) -> Value {
+    let sources = [track.audio_info.as_ref(), Some(&track.quality)];
+    json!({
+        "track_gain": sources.iter().flatten().find_map(|value| value.replaygain_track_gain),
+        "track_peak": sources.iter().flatten().find_map(|value| value.replaygain_track_peak),
     })
 }
 
@@ -327,6 +418,14 @@ pub fn artist(artist: &Artist) -> Value {
         "id": artist.id.to_string(),
         "name": artist.name,
         "cover": image.map(|image| cover_image(image.portrait.as_deref().unwrap_or(image))),
+        "images": image.map(|image| artist_images(image.portrait.as_deref().unwrap_or(image))),
+        "biography": artist.biography.as_ref().map(|bio| json!({
+            "summary": bio.summary,
+            "content": bio.content,
+            "source": bio.source,
+            "language": bio.language,
+        })),
+        "similar_artist_ids": artist.similar_artist_ids.as_ref().map(|ids| ids.iter().map(ToString::to_string).collect::<Vec<_>>()),
         "albums_count": artist.albums_count,
         "albums": artist.albums.as_ref().map(|albums| page(albums, album)),
     })
@@ -347,13 +446,20 @@ pub fn playlist(playlist: &Playlist) -> Value {
     json!({
         "id": playlist.id.to_string(),
         "title": playlist.name,
-        "is_public": playlist.is_public,
+        "is_public": public(playlist),
+        "owner": playlist.owner.as_ref().map(named),
         "description": playlist.description,
         "cover": cover,
         "duration": playlist.duration,
         "tracks_count": playlist.tracks_count,
         "tracks": playlist.tracks.as_ref().map(|tracks| page(tracks, track)),
     })
+}
+
+fn public(playlist: &Playlist) -> Option<bool> {
+    playlist
+        .is_public
+        .or_else(|| playlist.rights.as_ref()?.public)
 }
 
 pub fn label(label: &Label) -> Value {
@@ -384,6 +490,7 @@ pub enum Resource {
     ArtistReleases,
     Genres,
     Featured,
+    Meta(meta::Meta),
 }
 
 impl Resource {
@@ -401,7 +508,7 @@ impl Resource {
                 Kind::Artist => search.artists.as_ref().map(|results| page(results, artist)),
                 Kind::Playlist => search.playlists.as_ref().map(|results| {
                     filter_page(results, |entry| {
-                        (entry.is_public != Some(false)).then(|| playlist(entry))
+                        (public(entry) != Some(false)).then(|| playlist(entry))
                     })
                 }),
                 _ => None,
@@ -421,6 +528,7 @@ impl Resource {
             }),
             Self::Genres => from(body, |value: Genres| Some(page(&value.genres, genre))),
             Self::Featured => from(body, |value: Featured| Some(page(&value.albums, album))),
+            Self::Meta(view) => view.normalize(body),
         }
     }
 }
@@ -473,6 +581,39 @@ mod tests {
         assert_eq!(track["isrc"], "XYABC0100001");
         assert_eq!(track["quality"]["max_bit_depth"], 24);
         assert_eq!(track["release_dates"]["store"], "2022-01-01");
+    }
+
+    #[test]
+    fn track_keeps_replaygain_work_and_back_cover() {
+        let input = r#"{
+            "id": 5, "title": "Synthetic track", "work": "Suite No. 1",
+            "audio_info": {"replaygain_track_gain": -5.93, "replaygain_track_peak": 1},
+            "album": {"id": "a1", "title": "Record", "image": {"large": "https://images.example/r_600.jpg", "back": "https://images.example/r_back.jpg"}}
+        }"#;
+        let result = Resource::Entity(Kind::Track)
+            .normalize(input)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["work"], "Suite No. 1");
+        assert_eq!(
+            result["replaygain"],
+            json!({"track_gain": -5.93, "track_peak": 1.0})
+        );
+        assert_eq!(result["cover"]["back"], "https://images.example/r_back.jpg");
+    }
+
+    #[test]
+    fn award_dates_accept_strings_and_timestamps() {
+        assert_eq!(
+            award_date(Some(&json!(1730156400))).as_deref(),
+            Some("2024-10-28")
+        );
+        assert_eq!(award_date(Some(&json!(0))).as_deref(), Some("1970-01-01"));
+        assert_eq!(
+            award_date(Some(&json!("2026-12-01"))).as_deref(),
+            Some("2026-12-01")
+        );
+        assert_eq!(award_date(Some(&json!(true))), None);
     }
 
     #[test]

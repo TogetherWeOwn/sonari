@@ -1,4 +1,28 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NameValue {
+    Plain(String),
+    Display { display: String },
+}
+
+impl From<NameValue> for String {
+    fn from(value: NameValue) -> Self {
+        match value {
+            NameValue::Plain(name) | NameValue::Display { display: name } => name,
+        }
+    }
+}
+
+/// Upstream sends names either as a string or as `{"display": "..."}` (artist page).
+fn name<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    NameValue::deserialize(input).map(Into::into)
+}
+
+fn optional_name<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    Option::<NameValue>::deserialize(input).map(|name| name.map(Into::into))
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
@@ -30,6 +54,8 @@ pub struct Search {
     pub tracks: Option<Page<Track>>,
     pub artists: Option<Page<Artist>>,
     pub playlists: Option<Page<Playlist>>,
+    pub stories: Option<Page<Story>>,
+    pub most_popular: Option<Page<Popular>>,
 }
 
 #[derive(Deserialize)]
@@ -54,15 +80,24 @@ pub struct Genres {
 pub struct Image {
     pub small: Option<String>,
     pub thumbnail: Option<String>,
+    pub medium: Option<String>,
     pub large: Option<String>,
+    pub extralarge: Option<String>,
+    pub mega: Option<String>,
     pub original: Option<String>,
     pub max: Option<String>,
+    pub full: Option<String>,
+    pub back: Option<String>,
+    pub hash: Option<String>,
+    pub format: Option<String>,
     pub portrait: Option<Box<Image>>,
+    pub square: Option<Box<Image>>,
 }
 
 #[derive(Deserialize)]
 pub struct Named {
     pub id: Option<Id>,
+    #[serde(default, deserialize_with = "optional_name")]
     pub name: Option<String>,
 }
 
@@ -91,6 +126,8 @@ pub struct Quality {
     pub maximum_sampling_rate: Option<f64>,
     pub hires: Option<bool>,
     pub hires_streamable: Option<bool>,
+    pub replaygain_track_gain: Option<f64>,
+    pub replaygain_track_peak: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +145,22 @@ pub struct Dates {
     pub release_date_download: Option<String>,
     pub release_date_stream: Option<String>,
     pub release_date: Option<String>,
+    pub dates: Option<ShortDates>,
+}
+
+/// Nested release dates used by the artist page and discover containers.
+#[derive(Deserialize)]
+pub struct ShortDates {
+    pub original: Option<String>,
+    pub download: Option<String>,
+    pub stream: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Award {
+    pub name: Option<String>,
+    /// A date string in discover containers, a Unix timestamp in `album/get`.
+    pub awarded_at: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -137,7 +190,9 @@ pub struct Album {
     pub parental_warning: Option<bool>,
     pub image: Option<Image>,
     pub goodies: Option<Vec<Goodie>>,
+    pub awards: Option<Vec<Award>>,
     pub tracks: Option<Page<Track>>,
+    #[serde(alias = "track_count")]
     pub tracks_count: Option<u64>,
     pub media_count: Option<u64>,
 }
@@ -156,6 +211,8 @@ pub struct Track {
     pub rights: Option<Quality>,
     pub audio_info: Option<Quality>,
     pub isrc: Option<String>,
+    pub work: Option<String>,
+    pub physical_support: Option<PhysicalSupport>,
     pub label: Option<Named>,
     pub copyright: Option<String>,
     pub genre: Option<Named>,
@@ -168,20 +225,37 @@ pub struct Track {
 }
 
 #[derive(Deserialize)]
+pub struct PhysicalSupport {
+    pub media_number: Option<u64>,
+    pub track_number: Option<u64>,
+}
+
+#[derive(Deserialize)]
 pub struct Artist {
     pub id: Id,
+    #[serde(deserialize_with = "name")]
     pub name: String,
     pub image: Option<Image>,
     pub images: Option<Image>,
     pub albums: Option<Page<Album>>,
     pub albums_count: Option<u64>,
+    pub biography: Option<Biography>,
+    pub similar_artist_ids: Option<Vec<Id>>,
+}
+
+#[derive(Deserialize)]
+pub struct Biography {
+    pub summary: Option<String>,
+    pub content: Option<String>,
+    pub source: Option<String>,
+    pub language: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum PlaylistImage {
     Url(String),
-    Sizes(Image),
+    Sizes(Box<Image>),
 }
 
 #[derive(Deserialize)]
@@ -189,6 +263,8 @@ pub struct Playlist {
     pub id: Id,
     pub name: String,
     pub is_public: Option<bool>,
+    pub rights: Option<PlaylistRights>,
+    pub owner: Option<Named>,
     pub description: Option<String>,
     pub duration: Option<u64>,
     pub tracks_count: Option<u64>,
@@ -198,6 +274,11 @@ pub struct Playlist {
     pub images150: Option<Vec<String>>,
     pub images300: Option<Vec<String>>,
     pub images600: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct PlaylistRights {
+    pub public: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -217,4 +298,82 @@ pub struct Genre {
     pub parent_id: Option<Id>,
     pub image: Option<Image>,
     pub color: Option<String>,
+}
+
+/// `{has_more, items}` lists used by the artist page and discover containers.
+#[derive(Deserialize)]
+pub struct Listing<T> {
+    pub has_more: Option<bool>,
+    pub items: Option<Vec<T>>,
+}
+
+#[derive(Deserialize)]
+pub struct Story {
+    pub id: Id,
+    pub title: String,
+    pub description_short: Option<String>,
+    pub authors: Option<Vec<Named>>,
+    pub image: Option<String>,
+    pub display_date: Option<i64>,
+    pub section_slugs: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct Popular {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub content: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+pub struct ArtistPage {
+    #[serde(flatten)]
+    pub artist: Artist,
+    pub top_tracks: Option<Vec<Track>>,
+    pub last_release: Option<Album>,
+    pub releases: Option<Vec<ReleaseGroup>>,
+    pub similar_artists: Option<Listing<Artist>>,
+    pub tracks_appears_on: Option<Vec<Track>>,
+}
+
+#[derive(Deserialize)]
+pub struct ReleaseGroup {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(flatten)]
+    pub list: Listing<Album>,
+}
+
+#[derive(Deserialize)]
+pub struct Tag {
+    #[serde(alias = "featured_tag_id")]
+    pub id: Option<Id>,
+    pub slug: Option<String>,
+    pub name: Option<String>,
+    pub name_json: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct FeaturedType {
+    pub slug: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Container<T> {
+    pub data: Listing<T>,
+}
+
+#[derive(Deserialize)]
+pub struct DiscoverContainers {
+    pub new_releases: Option<Container<Album>>,
+    pub album_of_the_week: Option<Container<Album>>,
+    pub press_awards: Option<Container<Album>>,
+    pub ideal_discography: Option<Container<Album>>,
+    pub qobuzissims: Option<Container<Album>>,
+    pub most_streamed: Option<Container<Album>>,
+    pub playlists: Option<Container<Playlist>>,
+    pub playlists_tags: Option<Container<Tag>>,
 }
