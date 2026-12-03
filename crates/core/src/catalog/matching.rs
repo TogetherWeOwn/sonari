@@ -28,7 +28,7 @@ pub fn candidate(track: &Track, album: Option<&Album>) -> Value {
         "version": full["version"],
         "artists": full["artists"],
         "isrc": full["isrc"],
-        "upc": full["upc"],
+        "upc": full["upc"].as_str().map(canonical_upc),
         "disc_number": full["disc_number"],
         "track_number": full["track_number"],
         "duration": full["duration"],
@@ -53,20 +53,19 @@ impl Match {
                     .collect()
             }
             Self::Album => {
-                let album: Album = serde_json::from_str(body)?;
-                // The fetched release is the identity a UPC lookup asked for, even when a
-                // track embeds a shorter copy of its album.
-                let upc = album.upc.as_ref().map(ToString::to_string);
-                let parent = json!({ "id": album.id.to_string(), "title": album.title });
-                album
+                let mut album: Album = serde_json::from_str(body)?;
+                // The fetched release is the identity (UPC, title, quality fallback) a UPC
+                // lookup asked for, so drop any shorter album copy embedded in a track.
+                let mut tracks = album
                     .tracks
-                    .iter()
-                    .flat_map(|page| page.items.iter().flatten())
+                    .take()
+                    .and_then(|page| page.items)
+                    .unwrap_or_default();
+                tracks
+                    .iter_mut()
                     .map(|track| {
-                        let mut item = candidate(track, Some(&album));
-                        item["upc"] = json!(upc);
-                        item["album"] = parent.clone();
-                        item
+                        track.album = None;
+                        candidate(track, Some(&album))
                     })
                     .collect()
             }
@@ -102,6 +101,15 @@ fn credit_score(credit: &str, artist: &str) -> u8 {
             .is_some_and(|next| !next.is_alphanumeric())
     });
     u8::from(whole_name)
+}
+
+/// Restores the leading zeros of a numeric UPC so it reads as the 13-digit code `upc()` accepts.
+fn canonical_upc(value: &str) -> String {
+    if value.len() < 13 && !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        format!("{value:0>13}")
+    } else {
+        value.to_owned()
+    }
 }
 
 /// Whether two digit strings name the same product code. Upstream may send a UPC as a
@@ -171,11 +179,19 @@ mod tests {
 
     #[test]
     fn album_candidates_keep_the_fetched_release_identity() {
-        let body = r#"{"id": "al1", "title": "Record", "upc": "0012345678905",
+        let body = r#"{"id": "al1", "title": "Record", "upc": 12345678905,
+            "maximum_bit_depth": 24, "maximum_sampling_rate": 88.2, "hires_streamable": true,
             "tracks": {"items": [{"id": 1, "title": "One", "album": {"id": "al1", "title": "Record (short)"}}]}}"#;
         let result = Match::Album.normalize(body).unwrap().unwrap();
-        assert_eq!(result["items"][0]["upc"], "0012345678905");
-        assert_eq!(result["items"][0]["album"]["title"], "Record");
+        let item = &result["items"][0];
+        assert_eq!(item["upc"], "0012345678905");
+        assert_eq!(
+            upc(item["upc"].as_str().unwrap()).as_deref(),
+            Some("0012345678905")
+        );
+        assert_eq!(item["album"]["title"], "Record");
+        assert_eq!(item["quality"]["max_bit_depth"], 24);
+        assert_eq!(item["quality"]["hires_streamable"], true);
     }
 
     #[test]
