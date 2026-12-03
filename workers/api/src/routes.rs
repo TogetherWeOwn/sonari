@@ -19,6 +19,7 @@ pub enum Route<'a> {
     Resolve,
     SessionStatus,
     Meta(Endpoint<'a>),
+    Match,
     Unknown,
 }
 
@@ -35,6 +36,7 @@ impl<'a> Route<'a> {
             ["", "v1", "genres"] => Self::Genres,
             ["", "v1", "featured"] => Self::Featured,
             ["", "v1", "resolve"] => Self::Resolve,
+            ["", "v1", "match"] => Self::Match,
             ["", "v1", "session", "status"] => Self::SessionStatus,
             ["", "v1", "artists", id, "albums"] => Self::ArtistReleases(id),
             ["", "v1", "tracks", id, "file"] => Self::TrackFile(id),
@@ -67,6 +69,7 @@ impl<'a> Route<'a> {
             Self::Resolve => "/v1/resolve",
             Self::SessionStatus => "/v1/session/status",
             Self::Meta(endpoint) => endpoint.name(),
+            Self::Match => "/v1/match",
         }
     }
 
@@ -153,9 +156,11 @@ impl<'a> Route<'a> {
                 resolved = Some(reference);
                 call
             }
-            Self::Health | Self::SessionStatus | Self::TrackFile(_) | Self::Unknown => {
-                return Err(ApiError::NOT_FOUND)
-            }
+            Self::Health
+            | Self::SessionStatus
+            | Self::TrackFile(_)
+            | Self::Match
+            | Self::Unknown => return Err(ApiError::NOT_FOUND),
         };
         Ok((call, resolved))
     }
@@ -184,7 +189,7 @@ impl Query {
         self.0.get(key).map(String::as_str)
     }
 
-    fn number(&self, key: &str, default: u32) -> Result<u32, ApiError> {
+    pub fn number(&self, key: &str, default: u32) -> Result<u32, ApiError> {
         self.get(key)
             .map(|value| {
                 value

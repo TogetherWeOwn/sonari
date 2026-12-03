@@ -187,6 +187,24 @@ CATALOG_PATHS = (
     ("/v1/playlists/featured?limit=5", "items", list),
     ("/v1/playlists/tags", "items", list),
 )
+def matches(item, expected):
+    """`isrc_prefix` must start the candidate's ISRC; other keys compare exactly."""
+    for key, value in expected.items():
+        if key == "isrc_prefix":
+            if not str(item.get("isrc") or "").startswith(value):
+                return False
+        elif item.get(key) != value:
+            return False
+    return True
+
+
+# One live proof per /v1/match lookup type; each must return a candidate with these values.
+MATCH_PATHS = (
+    ("/v1/match?isrc=USQX91300101", {"isrc": "USQX91300101", "upc": "0886443927087"}),
+    ("/v1/match?upc=3618116394219", {"upc": "3618116394219", "track_id": "451640945", "disc_number": 1}),
+    # limit=1: the single candidate must be the original (Daft Punk's registrant code), not a cover.
+    ("/v1/match?artist=Daft+Punk&title=Get+Lucky&limit=1", {"title": "Get Lucky", "isrc_prefix": "USQX9"}),
+)
 ISRC_PATH, ISRC = "/v1/search?q=USSM19900543&type=isrc", "USSM19900543"
 
 
@@ -219,6 +237,17 @@ def smoke(base_url, owner, sha):
             value = value if exact else None
         if status != 200 or type(value) is not kind:
             raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, bad {field})")
+    for match_path, expected in MATCH_PATHS:
+        status, body = request(base_url, match_path, owner)
+        items = body.get("items") if isinstance(body, dict) else None
+        found = isinstance(items, list) and any(
+            isinstance(item, dict) and matches(item, expected) for item in items
+        )
+        if "limit=1" in match_path:
+            found = found and len(items) == 1
+        if status != 200 or not found:
+            raise SystemExit(f"{base_url} match smoke failed: {match_path} (HTTP {status})")
+        results.append(f"{match_path}={status}")
     print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401")
     print("catalog views: " + " ".join(results))
 

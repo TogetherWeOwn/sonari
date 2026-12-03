@@ -1,4 +1,5 @@
 mod credentials;
+mod matching;
 mod meta;
 mod routes;
 mod session;
@@ -162,6 +163,12 @@ async fn handle(
         let result = track_file::route(env, id, &url).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         return result;
+    }
+    if matches!(route, Route::Match) {
+        let started = now_ms();
+        let result = matching::find(env, &url).await;
+        log.upstream_ms = now_ms().saturating_sub(started);
+        return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
     }
     let (call, resolved) = route.call(&url)?;
     let cache = Cache::default();

@@ -1,3 +1,4 @@
+pub mod matching;
 pub mod meta;
 pub mod upstream;
 
@@ -497,6 +498,7 @@ pub enum Resource {
     Genres,
     Featured,
     Meta(meta::Meta),
+    Match(matching::Match),
 }
 
 impl Resource {
@@ -535,6 +537,7 @@ impl Resource {
             Self::Genres => from(body, |value: Genres| Some(page(&value.genres, genre))),
             Self::Featured => from(body, |value: Featured| Some(page(&value.albums, album))),
             Self::Meta(view) => view.normalize(body),
+            Self::Match(view) => view.normalize(body),
         }
     }
 }
