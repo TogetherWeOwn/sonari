@@ -115,15 +115,15 @@ def verify_production_routing(name, hostname):
         or [(domain.get("hostname"), domain.get("service")) for domain in domains if isinstance(domain, dict)]
         != [(hostname, name)]
         or len(domains) != 1
-        or domains[0].get("previews_enabled") is True
+        or domains[0].get("previews_enabled") is not False
     ):
         raise SystemExit("Production must have exactly its approved custom domain")
-    zone = domains[0].get("zone_id")
-    if not isinstance(zone, str) or not re.fullmatch(r"[a-f0-9]{32}", zone):
-        raise SystemExit("Production custom domain has no zone")
-    routes = cloudflare(f"/zones/{zone}/workers/routes")
-    if not isinstance(routes, list) or any(not isinstance(route, dict) or route.get("script") == name for route in routes):
-        raise SystemExit("Production Worker still has an ordinary zone route")
+    # Account-wide: any ordinary route in any zone that still targets the Worker.
+    routes = cloudflare(f"{account}/workers/scripts/{name}/routes")
+    if not isinstance(routes, list) or any(
+        not isinstance(route, dict) or route.get("pattern") != hostname for route in routes
+    ):
+        raise SystemExit("Production Worker still has an ordinary route")
     print(f"{hostname} is the only route to {name}; workers.dev=off previews=off")
 
 
