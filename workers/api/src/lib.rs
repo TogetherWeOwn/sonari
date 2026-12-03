@@ -349,23 +349,31 @@ async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, Ap
     }
 }
 
-/// Owner account views use the kept-alive session and replay once on a rejected token.
+/// Owner account views use the kept-alive session, replay once on a rejected
+/// token and recover rejected app credentials like the shared catalog path.
 async fn owner_catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
-    let credentials = credentials::read(env).await?;
     let outcome = session::with_session(env, async |session, _| {
         let token = Some(session.token.expose());
-        Ok(
-            match request_catalog(call, &credentials.app_id, token).await {
-                Ok(CatalogResponse::Success(body)) => Ok(body),
-                Ok(CatalogResponse::Failure(error))
-                    if error.code == "upstream_authentication_required" =>
-                {
-                    return Err(SessionError::Expired);
+        let attempt = async {
+            let credentials = credentials::read(env).await?;
+            match request_catalog(call, &credentials.app_id, token).await? {
+                CatalogResponse::RejectedCredentials => {
+                    let replacement = credentials::recover(env, &credentials).await?;
+                    request_catalog(call, &replacement.app_id, token).await
                 }
-                Ok(CatalogResponse::Failure(error)) | Err(error) => Err(error),
-                Ok(CatalogResponse::RejectedCredentials) => Err(ApiError::CREDENTIALS),
-            },
-        )
+                outcome => Ok(outcome),
+            }
+        };
+        Ok(match attempt.await {
+            Ok(CatalogResponse::Success(body)) => Ok(body),
+            Ok(CatalogResponse::Failure(error))
+                if error.code == "upstream_authentication_required" =>
+            {
+                return Err(SessionError::Expired);
+            }
+            Ok(CatalogResponse::Failure(error)) | Err(error) => Err(error),
+            Ok(CatalogResponse::RejectedCredentials) => Err(ApiError::CREDENTIALS),
+        })
     })
     .await;
     let body = outcome.map_err(ApiError::from)??;

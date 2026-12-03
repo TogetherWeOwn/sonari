@@ -279,7 +279,7 @@ impl Call {
 
     pub fn cache_key(&self, url: &Url) -> String {
         let mut key = url.clone();
-        key.set_path(&format!("/.catalog-cache/v2/{}", self.path));
+        key.set_path(&format!("/.catalog-cache/v3/{}", self.path));
         key.set_query(None);
         key.set_fragment(None);
         key.query_pairs_mut().extend_pairs(&self.args);
