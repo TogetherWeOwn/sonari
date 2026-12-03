@@ -116,8 +116,9 @@ def verify_production_routing(name, hostname):
     print(f"{hostname} attached to {name}; workers.dev=off previews=off")
 
 
-def health_check(base_url):
-    # A new custom domain can take a short while to issue its certificate.
+def health_check(base_url, sha):
+    # A new custom domain can take a while to issue its certificate, and the
+    # previous version can answer until the new one propagates.
     for attempt in range(12):
         if attempt:
             time.sleep(10)
@@ -127,13 +128,13 @@ def health_check(base_url):
             if attempt == 11:
                 raise SystemExit(f"Health smoke could not reach {base_url}") from None
             continue
-        if status == 200:
+        if status == 200 and health.get("ok") is True and health.get("commit") == sha:
             break
     return status, health
 
 
 def smoke(base_url, owner, sha):
-    status, health = health_check(base_url)
+    status, health = health_check(base_url, sha)
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
