@@ -77,10 +77,11 @@ impl<'a> Route<'a> {
     }
 
     pub fn requires_owner(self) -> bool {
-        matches!(
-            self,
-            Self::SessionStatus | Self::TrackFile(_) | Self::TrackDownload(_)
-        )
+        match self {
+            Self::SessionStatus | Self::TrackFile(_) | Self::TrackDownload(_) => true,
+            Self::Meta(endpoint) => endpoint.owner_only(),
+            _ => false,
+        }
     }
 
     pub fn call(self, url: &Url) -> Result<(Call, Option<CatalogRef>), ApiError> {
@@ -278,7 +279,7 @@ impl Call {
 
     pub fn cache_key(&self, url: &Url) -> String {
         let mut key = url.clone();
-        key.set_path(&format!("/.catalog-cache/v2/{}", self.path));
+        key.set_path(&format!("/.catalog-cache/v3/{}", self.path));
         key.set_query(None);
         key.set_fragment(None);
         key.query_pairs_mut().extend_pairs(&self.args);

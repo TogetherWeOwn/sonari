@@ -1,9 +1,13 @@
 //! Routes for the extra catalog views (artist page, label list, editorial discovery).
 
-use catalog_core::catalog::{meta::Meta, Resource};
+use catalog_core::catalog::{me::Me, meta::Meta, Resource};
 
 use crate::routes::{Call, Query};
 use crate::ApiError;
+
+/// Views that embed editorial playlists re-check visibility every 10 minutes,
+/// so a playlist turned private drops out of the shared cache quickly.
+const PLAYLIST_VIEW_TTL: u32 = 600;
 
 #[derive(Clone, Copy)]
 pub enum Endpoint<'a> {
@@ -16,6 +20,11 @@ pub enum Endpoint<'a> {
     FeaturedTypes,
     FeaturedPlaylists,
     PlaylistTags,
+    Me,
+    MeFavorites,
+    MeFavoriteIds,
+    MePlaylists,
+    MePurchases,
 }
 
 impl<'a> Endpoint<'a> {
@@ -30,6 +39,11 @@ impl<'a> Endpoint<'a> {
             ["", "v1", "featured", "types"] => Self::FeaturedTypes,
             ["", "v1", "playlists", "featured"] => Self::FeaturedPlaylists,
             ["", "v1", "playlists", "tags"] => Self::PlaylistTags,
+            ["", "v1", "me"] => Self::Me,
+            ["", "v1", "me", "favorites"] => Self::MeFavorites,
+            ["", "v1", "me", "favorites", "ids"] => Self::MeFavoriteIds,
+            ["", "v1", "me", "playlists"] => Self::MePlaylists,
+            ["", "v1", "me", "purchases"] => Self::MePurchases,
             _ => return None,
         })
     }
@@ -45,7 +59,24 @@ impl<'a> Endpoint<'a> {
             Self::FeaturedTypes => "/v1/featured/types",
             Self::FeaturedPlaylists => "/v1/playlists/featured",
             Self::PlaylistTags => "/v1/playlists/tags",
+            Self::Me => "/v1/me",
+            Self::MeFavorites => "/v1/me/favorites",
+            Self::MeFavoriteIds => "/v1/me/favorites/ids",
+            Self::MePlaylists => "/v1/me/playlists",
+            Self::MePurchases => "/v1/me/purchases",
         }
+    }
+
+    /// The owner's account data: answered only for the owner key and never cached.
+    pub fn owner_only(self) -> bool {
+        matches!(
+            self,
+            Self::Me
+                | Self::MeFavorites
+                | Self::MeFavoriteIds
+                | Self::MePlaylists
+                | Self::MePurchases
+        )
     }
 
     pub fn call(self, query: &Query) -> Result<Call, ApiError> {
@@ -72,9 +103,13 @@ impl<'a> Endpoint<'a> {
                 labels.page(query)?;
                 labels
             }
-            Self::Discover => call("discover/index", Meta::Discover, 21600),
+            Self::Discover => call("discover/index", Meta::Discover, PLAYLIST_VIEW_TTL),
             Self::DiscoverFeatured => {
-                let mut featured = call("catalog/getFeatured", Meta::CatalogFeatured, 21600);
+                let mut featured = call(
+                    "catalog/getFeatured",
+                    Meta::CatalogFeatured,
+                    PLAYLIST_VIEW_TTL,
+                );
                 if let Some(kind) = query.get("type") {
                     if !matches!(kind, "albums" | "artists" | "playlists") {
                         return Err(ApiError::bad("invalid_featured_type"));
@@ -86,7 +121,11 @@ impl<'a> Endpoint<'a> {
             }
             Self::FeaturedTypes => call("catalog/getFeaturedTypes", Meta::FeaturedTypes, 21600),
             Self::FeaturedPlaylists => {
-                let mut featured = call("playlist/getFeatured", Meta::FeaturedPlaylists, 21600);
+                let mut featured = call(
+                    "playlist/getFeatured",
+                    Meta::FeaturedPlaylists,
+                    PLAYLIST_VIEW_TTL,
+                );
                 let kind = query.get("type").unwrap_or("editor-picks");
                 if !matches!(kind, "editor-picks" | "last-created") {
                     return Err(ApiError::bad("invalid_featured_type"));
@@ -96,6 +135,36 @@ impl<'a> Endpoint<'a> {
                 featured
             }
             Self::PlaylistTags => call("playlist/getTags", Meta::PlaylistTags, 21600),
+            Self::Me => Call::new("user/get", Resource::Me(Me::Profile), 0),
+            Self::MeFavoriteIds => Call::new(
+                "favorite/getUserFavoriteIds",
+                Resource::Me(Me::FavoriteIds),
+                0,
+            ),
+            Self::MeFavorites | Self::MePlaylists | Self::MePurchases => {
+                let (path, view, kinds): (_, _, &[&str]) = match self {
+                    Self::MeFavorites => (
+                        "favorite/getUserFavorites",
+                        Me::Favorites,
+                        &["albums", "tracks", "artists"],
+                    ),
+                    Self::MePurchases => (
+                        "purchase/getUserPurchases",
+                        Me::Purchases,
+                        &["albums", "tracks"],
+                    ),
+                    _ => ("playlist/getUserPlaylists", Me::Playlists, &[]),
+                };
+                let mut library = Call::new(path, Resource::Me(view), 0);
+                if let Some(kind) = query.get("type") {
+                    if !kinds.contains(&kind) {
+                        return Err(ApiError::bad("invalid_library_type"));
+                    }
+                    library.arg("type", kind);
+                }
+                library.page(query)?;
+                library
+            }
         })
     }
 }
@@ -147,5 +216,8 @@ mod tests {
             Some(Endpoint::ArtistPage("36819"))
         ));
         assert!(Endpoint::from_parts(&["", "v1", "playlists", "123"]).is_none());
+        let me = Endpoint::from_parts(&["", "v1", "me", "favorites", "ids"]).unwrap();
+        assert!(me.owner_only());
+        assert!(!Endpoint::Discover.owner_only());
     }
 }

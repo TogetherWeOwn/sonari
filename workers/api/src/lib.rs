@@ -8,7 +8,7 @@ mod track_file;
 
 use std::fmt::Write as _;
 
-use catalog_core::{catalog::Resource, resolve::Kind};
+use catalog_core::{catalog::Resource, resolve::Kind, session::SessionError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -175,6 +175,13 @@ async fn handle(
         return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
     }
     let (call, resolved) = route.call(&url)?;
+    if route.requires_owner() {
+        // Owner account data never enters the shared cache.
+        let started = now_ms();
+        let result = owner_catalog(env, &call).await;
+        log.upstream_ms = now_ms().saturating_sub(started);
+        return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
+    }
     let cache = Cache::default();
     let key = call.cache_key(&url);
     let cached = match cache.get(&key, false).await {
@@ -340,6 +347,40 @@ async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, Ap
         CatalogResponse::Failure(error) => Err(error),
         CatalogResponse::RejectedCredentials => Err(ApiError::CREDENTIALS),
     }
+}
+
+/// Owner account views use the kept-alive session, replay once on a rejected
+/// token and recover rejected app credentials like the shared catalog path.
+async fn owner_catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
+    let outcome = session::with_session(env, async |session, _| {
+        let token = Some(session.token.expose());
+        let attempt = async {
+            let credentials = credentials::read(env).await?;
+            match request_catalog(call, &credentials.app_id, token).await? {
+                CatalogResponse::RejectedCredentials => {
+                    let replacement = credentials::recover(env, &credentials).await?;
+                    request_catalog(call, &replacement.app_id, token).await
+                }
+                outcome => Ok(outcome),
+            }
+        };
+        Ok(match attempt.await {
+            Ok(CatalogResponse::Success(body)) => Ok(body),
+            Ok(CatalogResponse::Failure(error))
+                if error.code == "upstream_authentication_required" =>
+            {
+                return Err(SessionError::Expired);
+            }
+            Ok(CatalogResponse::Failure(error)) | Err(error) => Err(error),
+            Ok(CatalogResponse::RejectedCredentials) => Err(ApiError::CREDENTIALS),
+        })
+    })
+    .await;
+    let body = outcome.map_err(ApiError::from)??;
+    call.resource
+        .normalize(&body)
+        .map_err(|_| ApiError::UPSTREAM)?
+        .ok_or(ApiError::UPSTREAM)
 }
 
 /// The owner's upstream sign-in; swap for the session accessor once it lands.
