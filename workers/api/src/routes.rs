@@ -14,6 +14,7 @@ pub enum Route<'a> {
     Entity(Kind, &'a str),
     ArtistReleases(&'a str),
     TrackFile(&'a str),
+    TrackDownload(&'a str),
     Genres,
     Featured,
     Resolve,
@@ -40,6 +41,7 @@ impl<'a> Route<'a> {
             ["", "v1", "session", "status"] => Self::SessionStatus,
             ["", "v1", "artists", id, "albums"] => Self::ArtistReleases(id),
             ["", "v1", "tracks", id, "file"] => Self::TrackFile(id),
+            ["", "v1", "tracks", id, "download"] => Self::TrackDownload(id),
             ["", "v1", collection, id] => match *collection {
                 "albums" => Self::Entity(Kind::Album, id),
                 "tracks" => Self::Entity(Kind::Track, id),
@@ -64,6 +66,7 @@ impl<'a> Route<'a> {
             Self::Entity(Kind::Genre, _) | Self::Unknown => "unmatched",
             Self::ArtistReleases(_) => "/v1/artists/:id/albums",
             Self::TrackFile(_) => "/v1/tracks/:id/file",
+            Self::TrackDownload(_) => "/v1/tracks/:id/download",
             Self::Genres => "/v1/genres",
             Self::Featured => "/v1/featured",
             Self::Resolve => "/v1/resolve",
@@ -74,7 +77,10 @@ impl<'a> Route<'a> {
     }
 
     pub fn requires_owner(self) -> bool {
-        matches!(self, Self::SessionStatus | Self::TrackFile(_))
+        matches!(
+            self,
+            Self::SessionStatus | Self::TrackFile(_) | Self::TrackDownload(_)
+        )
     }
 
     pub fn call(self, url: &Url) -> Result<(Call, Option<CatalogRef>), ApiError> {
@@ -160,6 +166,7 @@ impl<'a> Route<'a> {
             | Self::SessionStatus
             | Self::TrackFile(_)
             | Self::Match
+            | Self::TrackDownload(_)
             | Self::Unknown => return Err(ApiError::NOT_FOUND),
         };
         Ok((call, resolved))
@@ -217,7 +224,7 @@ impl Call {
         }
     }
 
-    fn entity(kind: Kind, id: &str, query: &Query) -> Result<Self, ApiError> {
+    pub(crate) fn entity(kind: Kind, id: &str, query: &Query) -> Result<Self, ApiError> {
         let (endpoint, key, extra, ttl) = match kind {
             Kind::Album => ("album/get", "album_id", None, 86400),
             Kind::Track => ("track/get", "track_id", None, 86400),

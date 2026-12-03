@@ -60,6 +60,7 @@ name = "catalog-api-worker"
 version = "0.1.0"
 dependencies = [
  "catalog-core",
+ "futures-util",
  "serde",
  "serde_json",
  "sha2",

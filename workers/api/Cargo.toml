@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 catalog-core = { path = "../../crates/core" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

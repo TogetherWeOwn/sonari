@@ -1,4 +1,5 @@
 mod credentials;
+mod download;
 mod matching;
 mod meta;
 mod routes;
@@ -158,6 +159,9 @@ async fn handle(
     let url = req
         .url()
         .map_err(|_| ApiError::bad("invalid_request_url"))?;
+    if let Route::TrackDownload(id) = route {
+        return download::route(env, id, &url, log).await;
+    }
     if let Route::TrackFile(id) = route {
         let started = now_ms();
         let result = track_file::route(env, id, &url).await;
@@ -289,12 +293,27 @@ struct UpstreamError {
 }
 
 enum CatalogResponse {
-    Success(Value),
+    Success(String),
     RejectedCredentials,
     Failure(ApiError),
 }
 
 async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
+    let body = upstream_body(env, call).await?;
+    let normalized = call
+        .resource
+        .normalize(&body)
+        .map_err(|_| ApiError::UPSTREAM)?
+        .ok_or(ApiError::UPSTREAM)?;
+    if matches!(call.resource, Resource::Entity(Kind::Playlist)) && normalized["is_public"] != true
+    {
+        return Err(ApiError::NOT_FOUND);
+    }
+    Ok(normalized)
+}
+
+/// Raw upstream JSON for `call`, recovering rejected app credentials once.
+async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, ApiError> {
     let token = user_token(env);
     let credentials = credentials::read(env).await?;
     let outcome = request_catalog(call, &credentials.app_id, token.as_deref()).await?;
@@ -306,7 +325,7 @@ async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError>
         outcome => outcome,
     };
     match outcome {
-        CatalogResponse::Success(value) => Ok(value),
+        CatalogResponse::Success(body) => Ok(body),
         CatalogResponse::Failure(error) => Err(error),
         CatalogResponse::RejectedCredentials => Err(ApiError::CREDENTIALS),
     }
@@ -342,17 +361,7 @@ async fn request_catalog(
     match status {
         200 => {
             let body = response.text().await.map_err(|_| ApiError::UPSTREAM)?;
-            let normalized = call
-                .resource
-                .normalize(&body)
-                .map_err(|_| ApiError::UPSTREAM)?
-                .ok_or(ApiError::UPSTREAM)?;
-            if matches!(call.resource, Resource::Entity(Kind::Playlist))
-                && normalized["is_public"] != true
-            {
-                return Ok(CatalogResponse::Failure(ApiError::NOT_FOUND));
-            }
-            Ok(CatalogResponse::Success(normalized))
+            Ok(CatalogResponse::Success(body))
         }
         400 | 401 => {
             let error = response
