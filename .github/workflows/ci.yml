@@ -128,4 +128,5 @@ jobs:
           UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
           CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
+          PRODUCTION_HOSTNAME: ${{ vars.PRODUCTION_HOSTNAME }}
         run: python3 .github/scripts/deploy-worker.py production

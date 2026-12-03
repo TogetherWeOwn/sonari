@@ -121,11 +121,22 @@ async fn handle(
     route: Route<'_>,
     log: &mut RequestLog,
 ) -> std::result::Result<Response, ApiError> {
+    // Only /health answers without a key, so unknown paths and methods reveal
+    // nothing about the API surface to anonymous callers.
+    let rate_key = if matches!(route, Route::Health) {
+        None
+    } else {
+        Some(authenticate(req, env, route.requires_owner())?)
+    };
     if matches!(route, Route::Unknown) {
         return Err(ApiError::NOT_FOUND);
     }
     if req.method() != Method::Get {
         return Err(ApiError::new(405, "method_not_allowed"));
+    }
+    // Only routed GETs spend the key's request budget.
+    if let Some(rate_key) = rate_key {
+        rate_limit(env, rate_key).await?;
     }
     if matches!(route, Route::Health) {
         let configured = env.var("APP_NAME").ok().map(|value| value.to_string());
@@ -137,7 +148,6 @@ async fn handle(
         .map_err(|_| ApiError::INTERNAL);
     }
 
-    authenticate(req, env, route.requires_owner()).await?;
     if matches!(route, Route::SessionStatus) {
         let started = now_ms();
         let status = session::status(env).await;
@@ -191,11 +201,11 @@ async fn handle(
     Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
 }
 
-async fn authenticate(
+fn authenticate(
     req: &Request,
     env: &Env,
     owner_only: bool,
-) -> std::result::Result<(), ApiError> {
+) -> std::result::Result<String, ApiError> {
     let unauthorized = if owner_only {
         ApiError::new(403, "forbidden")
     } else {
@@ -245,12 +255,15 @@ async fn authenticate(
     if !bool::from(accepted) {
         return Err(unauthorized);
     }
-    let rate_key = hash
+    Ok(hash
         .iter()
         .fold(String::with_capacity(64), |mut encoded, byte| {
             let _ = write!(&mut encoded, "{byte:02x}");
             encoded
-        });
+        }))
+}
+
+async fn rate_limit(env: &Env, rate_key: String) -> std::result::Result<(), ApiError> {
     let outcome = env
         .rate_limiter("REQUEST_LIMIT")
         .map_err(|_| ApiError::INTERNAL)?

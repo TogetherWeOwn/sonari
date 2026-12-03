@@ -1,7 +1,8 @@
 """Deploy the staged Worker package and smoke-test its version and auth."""
 
 from contextlib import closing
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,11 @@ import tempfile
 import time
 import tomllib
 import urllib.parse
+
+MAX_RESPONSE_BYTES = 1 << 20
+API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
+HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+REQUEST_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 
 def required(name):
@@ -29,6 +35,18 @@ def worker_config(stage):
     if stage:
         config.update(staging)
         config.pop("triggers")
+        if config.get("workers_dev") is not True or config.get("routes") != []:
+            raise SystemExit("Staging must serve only its workers.dev address")
+    else:
+        hostname = required("PRODUCTION_HOSTNAME")
+        if not HOSTNAME.fullmatch(hostname):
+            raise SystemExit("Invalid PRODUCTION_HOSTNAME")
+        if (
+            config.get("workers_dev") is not False
+            or config.get("preview_urls") is not False
+            or config.get("routes") != [{"pattern": hostname, "custom_domain": True}]
+        ):
+            raise SystemExit("Production must serve only its approved custom domain")
     config["main"] = str(root / config["main"])
     config["find_additional_modules"] = True
     kv_id = required("CREDENTIALS_KV_ID")
@@ -39,16 +57,116 @@ def worker_config(stage):
     return config
 
 
+class SmokeUnreachable(Exception):
+    pass
+
+
 def request(base_url, path, key=None):
     headers = {"Authorization": "Bearer " + key} if key is not None else {}
     host = urllib.parse.urlsplit(base_url).netloc
-    with closing(HTTPSConnection(host, timeout=30)) as connection:
-        connection.request("GET", path, headers=headers)
-        response = connection.getresponse()
+    try:
+        with closing(HTTPSConnection(host, timeout=30)) as connection:
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            status, body = response.status, response.read(MAX_RESPONSE_BYTES + 1)
+    except (OSError, HTTPException, ValueError):
+        # Never echo the exception: it can carry the request headers.
+        raise SmokeUnreachable from None
+    if len(body) > MAX_RESPONSE_BYTES:
+        return status, {}
+    try:
+        value = json.loads(body)
+    except (ValueError, UnicodeError):
+        return status, {}
+    return status, value if isinstance(value, dict) else {}
+
+
+def request_id(response):
+    value = response.get("request_id")
+    return value if isinstance(value, str) and REQUEST_ID.fullmatch(value) else None
+
+
+def cloudflare(path):
+    """GET a Cloudflare API path on a fixed HTTPS host; redirects are failures."""
+    label = path.split("?")[0]
+    headers = {"Authorization": "Bearer " + required("CLOUDFLARE_API_TOKEN")}
+    try:
+        with closing(HTTPSConnection("api.cloudflare.com", timeout=30)) as connection:
+            connection.request("GET", "/client/v4" + path, headers=headers)
+            response = connection.getresponse()
+            status, body = response.status, response.read(MAX_RESPONSE_BYTES + 1)
+        value = json.loads(body) if status == 200 and len(body) <= MAX_RESPONSE_BYTES else None
+    except (OSError, HTTPException, ValueError):
+        raise SystemExit(f"Cloudflare check failed for {label}") from None
+    if not isinstance(value, dict) or value.get("success") is not True:
+        raise SystemExit(f"Cloudflare check failed for {label} (HTTP {status})")
+    return value.get("result")
+
+
+def zone_id(hostname):
+    labels = hostname.split(".")
+    for start in range(len(labels) - 1):
+        zones = cloudflare("/zones?" + urllib.parse.urlencode({"name": ".".join(labels[start:])}))
+        if isinstance(zones, list) and len(zones) == 1 and isinstance(zones[0], dict):
+            zone = zones[0].get("id")
+            if isinstance(zone, str) and re.fullmatch(r"[a-f0-9]{32}", zone):
+                return zone
+    raise SystemExit("Production hostname has no zone")
+
+
+def check_ordinary_routes(name, hostname):
+    """Fail unless the Custom Domain alone serves the hostname and the Worker.
+
+    Wrangler does not remove ordinary routes when the config holds only a
+    Custom Domain, and an ordinary route on the hostname takes precedence
+    over the Custom Domain, so either would bypass it.
+    """
+    account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
+    own = cloudflare(f"{account}/workers/scripts/{name}/routes")
+    if own != []:
+        raise SystemExit("Production Worker has an ordinary route")
+    for route in cloudflare(f"/zones/{zone_id(hostname)}/workers/routes") or []:
+        pattern = route.get("pattern") if isinstance(route, dict) else None
+        host = pattern.split("/", 1)[0] if isinstance(pattern, str) else None
+        if host is None or fnmatch.fnmatchcase(hostname, host.lower()):
+            raise SystemExit("An ordinary route intercepts the production hostname")
+
+
+def verify_production_routing(name, hostname):
+    account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
+    subdomain = cloudflare(f"{account}/workers/scripts/{name}/subdomain")
+    if not isinstance(subdomain, dict) or subdomain.get("enabled") is not False or subdomain.get(
+        "previews_enabled"
+    ) is not False:
+        raise SystemExit("Production workers.dev or preview URLs are still enabled")
+    domains = cloudflare(f"{account}/workers/domains?" + urllib.parse.urlencode({"service": name}))
+    if (
+        not isinstance(domains, list)
+        or [(domain.get("hostname"), domain.get("service")) for domain in domains if isinstance(domain, dict)]
+        != [(hostname, name)]
+        or len(domains) != 1
+        or domains[0].get("previews_enabled") is not False
+    ):
+        raise SystemExit("Production must have exactly its approved custom domain")
+    check_ordinary_routes(name, hostname)
+    print(f"{hostname} is the only route to {name}; workers.dev=off previews=off")
+
+
+def health_check(base_url, sha):
+    # A new custom domain can take a while to issue its certificate, and the
+    # previous version can answer until the new one propagates.
+    for attempt in range(12):
+        if attempt:
+            time.sleep(10)
         try:
-            return response.status, json.load(response)
-        except (ValueError, UnicodeError):
-            return response.status, {}
+            status, health = request(base_url, "/health")
+        except SmokeUnreachable:
+            if attempt == 11:
+                raise SystemExit(f"Health smoke could not reach {base_url}") from None
+            continue
+        if status == 200 and health.get("ok") is True and health.get("commit") == sha:
+            break
+    return status, health
 
 
 # Catalog views checked live on every deploy; each must answer 200 with a JSON object.
@@ -73,16 +191,12 @@ ISRC_PATH, ISRC = "/v1/search?q=USSM19900543&type=isrc", "USSM19900543"
 
 
 def smoke(base_url, owner, sha):
-    for attempt in range(6):
-        status, health = request(base_url, "/health")
-        if status != 404:
-            break
-        time.sleep(5)  # A new workers.dev route can take a few seconds to appear.
+    status, health = health_check(base_url, sha)
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
     status, denied = request(base_url, path, "deploy-smoke-unknown-key")
-    if status != 401 or not denied.get("request_id") or denied.get("error") != "unauthorized":
+    if status != 401 or not request_id(denied) or denied.get("error") != "unauthorized":
         raise SystemExit(f"Unknown key smoke failed for {base_url} (HTTP {status})")
     status, catalog = request(base_url, path, owner)
     items = catalog.get("items")
@@ -107,6 +221,12 @@ def smoke(base_url, owner, sha):
             raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, bad {field})")
     print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401")
     print("catalog views: " + " ".join(results))
+
+    for path in ("/", "/docs", "/v1/search"):
+        status, denied = request(base_url, path)
+        if status != 401 or denied.get("error") != "unauthorized":
+            raise SystemExit(f"Anonymous {path} smoke failed (HTTP {status})")
+    print(f"{base_url} {sha} anonymous_routes=401")
 
     session_path = "/v1/session/status"
     for key in (None, "deploy-smoke-unknown-key"):
@@ -135,13 +255,20 @@ def main():
     if not re.fullmatch(r"[a-z0-9-]+", subdomain):
         raise SystemExit("Invalid WORKERS_DEV_SUBDOMAIN")
     secrets = {"OWNER_API_KEY": required("OWNER_API_KEY")}
+    if not API_KEY.fullmatch(secrets["OWNER_API_KEY"]):
+        raise SystemExit("OWNER_API_KEY must be 32-256 URL-safe characters")
     for name in ("API_KEYS", "UPSTREAM_USER_AUTH_TOKEN"):
         if value := os.environ.get(name):
             secrets[name] = value
     required("CLOUDFLARE_API_TOKEN")
     required("CLOUDFLARE_ACCOUNT_ID")
     sha = config["vars"]["DEPLOY_COMMIT"]
-    base_url = f"https://{config['name']}.{subdomain}.workers.dev"
+    workers_dev_url = f"https://{config['name']}.{subdomain}.workers.dev"
+    hostname = None if environment == "staging" else config["routes"][0]["pattern"]
+    base_url = f"https://{hostname}" if hostname else workers_dev_url
+    if hostname:
+        # A stale route would serve the new version before the readback runs.
+        check_ordinary_routes(config["name"], hostname)
     with tempfile.TemporaryDirectory() as temp:
         config_path = Path(temp, "wrangler.json")
         secrets_path = Path(temp, "secrets.json")
@@ -158,7 +285,12 @@ def main():
             check=True,
             env=deploy_env,
         )
-    smoke(base_url, secrets["OWNER_API_KEY"], sha)
+    if hostname:
+        verify_production_routing(config["name"], hostname)
+    try:
+        smoke(base_url, secrets["OWNER_API_KEY"], sha)
+    except SmokeUnreachable:
+        raise SystemExit(f"Smoke request to {base_url} failed") from None
 
 
 if __name__ == "__main__":
