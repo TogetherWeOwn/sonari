@@ -1,0 +1,158 @@
+//! Match candidates: the identifiers a caller needs to line a catalog track up with its own
+//! record (ISRC, album UPC, disc/track number, duration, available quality).
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::track_with_album;
+use super::upstream::{Album, Page, Track};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Match {
+    /// `track/search` results.
+    Tracks,
+    /// Every track of one `album/get` release.
+    Album,
+}
+
+#[derive(Deserialize)]
+struct TrackSearch {
+    tracks: Option<Page<Track>>,
+}
+
+pub fn candidate(track: &Track, album: Option<&Album>) -> Value {
+    let full = track_with_album(track, album);
+    json!({
+        "track_id": full["id"],
+        "title": full["title"],
+        "version": full["version"],
+        "artists": full["artists"],
+        "isrc": full["isrc"],
+        "upc": full["upc"],
+        "disc_number": full["disc_number"],
+        "track_number": full["track_number"],
+        "duration": full["duration"],
+        "album": full["album"],
+        "quality": full["quality"],
+    })
+}
+
+impl Match {
+    pub fn normalize(self, body: &str) -> serde_json::Result<Option<Value>> {
+        let items: Vec<Value> = match self {
+            Self::Tracks => {
+                let search: TrackSearch = serde_json::from_str(body)?;
+                let Some(tracks) = search.tracks else {
+                    return Ok(None);
+                };
+                tracks
+                    .items
+                    .iter()
+                    .flatten()
+                    .map(|track| candidate(track, None))
+                    .collect()
+            }
+            Self::Album => {
+                let album: Album = serde_json::from_str(body)?;
+                album
+                    .tracks
+                    .iter()
+                    .flat_map(|page| page.items.iter().flatten())
+                    .map(|track| candidate(track, Some(&album)))
+                    .collect()
+            }
+        };
+        Ok(Some(json!({ "items": items })))
+    }
+}
+
+/// Normalise a UPC/EAN/GTIN to the 13-digit form the store uses.
+pub fn upc(input: &str) -> Option<String> {
+    let digits = input.trim();
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    match digits.len() {
+        12 => Some(format!("0{digits}")),
+        13 => Some(digits.to_owned()),
+        14 if digits.starts_with('0') => Some(digits[1..].to_owned()),
+        _ => None,
+    }
+}
+
+/// Orders free-text candidates: exact title first, then those crediting the artist.
+pub fn rank(items: &mut [Value], artist: &str, title: &str) {
+    let fold = |text: &str| text.trim().to_lowercase();
+    let (artist, title) = (fold(artist), fold(title));
+    let score = |item: &Value| {
+        let exact_title = item["title"]
+            .as_str()
+            .is_some_and(|name| fold(name) == title);
+        let credited = item["artists"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|credit| {
+                credit["name"]
+                    .as_str()
+                    .is_some_and(|name| fold(name).contains(&artist))
+            });
+        u8::from(exact_title) * 2 + u8::from(credited)
+    };
+    items.sort_by_key(|item| std::cmp::Reverse(score(item)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn album_candidates_carry_upc_and_positions() {
+        let body = r#"{"id": "al1", "title": "Record", "upc": "0886443927087",
+            "maximum_bit_depth": 24, "maximum_sampling_rate": 88.2, "hires_streamable": true,
+            "tracks": {"items": [
+                {"id": 1, "title": "One", "isrc": "XYABC0100001", "media_number": 1, "track_number": 1, "duration": 200},
+                {"id": 2, "title": "Two", "isrc": "XYABC0100002", "media_number": 2, "track_number": 1, "duration": 300}
+            ]}}"#;
+        let result = Match::Album.normalize(body).unwrap().unwrap();
+        let second = &result["items"][1];
+        assert_eq!(second["track_id"], "2");
+        assert_eq!(second["upc"], "0886443927087");
+        assert_eq!(second["disc_number"], 2);
+        assert_eq!(second["duration"], 300);
+        assert_eq!(second["album"], json!({"id": "al1", "title": "Record"}));
+        assert_eq!(second["quality"]["max_bit_depth"], 24);
+        assert!(second.get("performers").is_none());
+    }
+
+    #[test]
+    fn track_candidates_use_the_embedded_album() {
+        let body = r#"{"tracks": {"items": [{"id": 9, "title": "Hit", "isrc": "USABC1300001",
+            "media_number": 1, "track_number": 8, "duration": 369, "maximum_bit_depth": 24,
+            "album": {"id": "a9", "title": "Album", "upc": "0886443973442"}}]}}"#;
+        let result = Match::Tracks.normalize(body).unwrap().unwrap();
+        assert_eq!(result["items"][0]["upc"], "0886443973442");
+        assert_eq!(result["items"][0]["track_number"], 8);
+    }
+
+    #[test]
+    fn upc_accepts_upc_a_ean_and_gtin14() {
+        assert_eq!(upc("886443927087").as_deref(), Some("0886443927087"));
+        assert_eq!(upc("3618116394219").as_deref(), Some("3618116394219"));
+        assert_eq!(upc("03618116394219").as_deref(), Some("3618116394219"));
+        assert_eq!(upc("13618116394219"), None);
+        assert_eq!(upc("36181163942x9"), None);
+    }
+
+    #[test]
+    fn rank_prefers_exact_title_then_artist() {
+        let mut items = vec![
+            json!({"title": "Get Lucky (Cover)", "artists": [{"name": "Other"}]}),
+            json!({"title": "Get Lucky", "artists": [{"name": "Someone"}]}),
+            json!({"title": "get lucky", "artists": [{"name": "Daft Punk feat. Guest"}]}),
+        ];
+        rank(&mut items, "daft punk", "Get Lucky");
+        assert_eq!(items[0]["artists"][0]["name"], "Daft Punk feat. Guest");
+        assert_eq!(items[1]["artists"][0]["name"], "Someone");
+    }
+}
