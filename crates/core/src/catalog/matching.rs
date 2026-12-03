@@ -54,11 +54,20 @@ impl Match {
             }
             Self::Album => {
                 let album: Album = serde_json::from_str(body)?;
+                // The fetched release is the identity a UPC lookup asked for, even when a
+                // track embeds a shorter copy of its album.
+                let upc = album.upc.as_ref().map(ToString::to_string);
+                let parent = json!({ "id": album.id.to_string(), "title": album.title });
                 album
                     .tracks
                     .iter()
                     .flat_map(|page| page.items.iter().flatten())
-                    .map(|track| candidate(track, Some(&album)))
+                    .map(|track| {
+                        let mut item = candidate(track, Some(&album));
+                        item["upc"] = json!(upc);
+                        item["album"] = parent.clone();
+                        item
+                    })
                     .collect()
             }
         };
@@ -93,6 +102,16 @@ fn credit_score(credit: &str, artist: &str) -> u8 {
             .is_some_and(|next| !next.is_alphanumeric())
     });
     u8::from(whole_name)
+}
+
+/// Whether two digit strings name the same product code. Upstream may send a UPC as a
+/// number, which drops its leading zeros.
+pub fn same_upc(upstream: &str, code: &str) -> bool {
+    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    !upstream.is_empty()
+        && digits(upstream)
+        && digits(code)
+        && upstream.trim_start_matches('0') == code.trim_start_matches('0')
 }
 
 /// Orders free-text candidates: exact title first, then by how well the artist is credited.
@@ -148,6 +167,24 @@ mod tests {
         let result = Match::Tracks.normalize(body).unwrap().unwrap();
         assert_eq!(result["items"][0]["upc"], "0886443973442");
         assert_eq!(result["items"][0]["track_number"], 8);
+    }
+
+    #[test]
+    fn album_candidates_keep_the_fetched_release_identity() {
+        let body = r#"{"id": "al1", "title": "Record", "upc": "0012345678905",
+            "tracks": {"items": [{"id": 1, "title": "One", "album": {"id": "al1", "title": "Record (short)"}}]}}"#;
+        let result = Match::Album.normalize(body).unwrap().unwrap();
+        assert_eq!(result["items"][0]["upc"], "0012345678905");
+        assert_eq!(result["items"][0]["album"]["title"], "Record");
+    }
+
+    #[test]
+    fn same_upc_ignores_dropped_leading_zeros() {
+        assert!(same_upc("12345678905", "0012345678905"));
+        assert!(same_upc("0886443927087", "0886443927087"));
+        assert!(!same_upc("12345678906", "0012345678905"));
+        assert!(!same_upc("", "0000000000000"));
+        assert!(!same_upc("12a", "0012"));
     }
 
     #[test]

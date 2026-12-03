@@ -1,6 +1,6 @@
 //! `GET /v1/match`: find catalog tracks by ISRC, by album UPC or by artist + title.
 
-use catalog_core::catalog::matching::{rank, upc, Match};
+use catalog_core::catalog::matching::{rank, same_upc, upc, Match};
 use catalog_core::catalog::Resource;
 use catalog_core::resolve::Kind;
 use serde_json::{json, Value};
@@ -76,7 +76,11 @@ async fn album_tracks(env: &Env, code: &str) -> Result<Vec<Value>, ApiError> {
     search.arg("limit", "10");
     let album_id = items(catalog(env, &search).await?)
         .into_iter()
-        .find(|album| album["upc"].as_str().and_then(upc).as_deref() == Some(code))
+        .find(|album| {
+            album["upc"]
+                .as_str()
+                .is_some_and(|value| same_upc(value, code))
+        })
         .and_then(|album| album["id"].as_str().map(str::to_owned));
     let Some(album_id) = album_id else {
         return Ok(Vec::new());
