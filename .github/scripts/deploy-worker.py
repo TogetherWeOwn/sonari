@@ -103,7 +103,7 @@ def cloudflare(path, missing_ok=False, missing_code=None):
             connection.request("GET", "/client/v4" + path, headers=headers)
             response = connection.getresponse()
             status, body = response.status, response.read(MAX_RESPONSE_BYTES + 1)
-    except (OSError, HTTPException):
+    except (OSError, HTTPException, ValueError):
         raise SystemExit(f"Cloudflare check failed for {label}") from None
     if missing_ok and status == 404:
         return None
