@@ -99,6 +99,8 @@ pub enum TagError {
     InvalidFlac,
     /// The stream ended before the audio started.
     Truncated,
+    /// The new tags do not fit a FLAC metadata block.
+    TagsTooLarge,
 }
 
 impl fmt::Display for TagError {
@@ -107,6 +109,7 @@ impl fmt::Display for TagError {
             Self::UnknownFormat => "unknown audio format",
             Self::InvalidFlac => "invalid FLAC metadata",
             Self::Truncated => "audio ended inside its header",
+            Self::TagsTooLarge => "tags too large for the file",
         })
     }
 }

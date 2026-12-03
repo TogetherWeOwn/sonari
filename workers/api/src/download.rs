@@ -5,7 +5,11 @@ use catalog_core::catalog::upstream::{Album, Track};
 use catalog_core::resolve::Kind;
 use catalog_core::tagger::{Format, Picture, Tagger, Tags, MAX_PICTURE_BYTES};
 use futures_util::{future, stream, Stream, StreamExt};
-use worker::{Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, Url};
+use worker::js_sys::Uint8Array;
+use worker::wasm_bindgen::JsCast;
+use worker::{
+    Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Url,
+};
 
 use crate::routes::{Call, Query};
 use crate::{now_ms, send_upstream, track_file, upstream_body, ApiError, RequestLog};
@@ -89,7 +93,7 @@ async fn cover(track: &Track) -> Option<Picture> {
         let Ok(request) = Request::new(url.as_str(), Method::Get) else {
             continue;
         };
-        let Ok(mut response) = send_upstream(request).await else {
+        let Ok(response) = send_upstream(request).await else {
             continue;
         };
         if response.status_code() != 200 {
@@ -105,7 +109,7 @@ async fn cover(track: &Track) -> Option<Picture> {
         if declared_length(&response).is_some_and(|length| length > MAX_PICTURE_BYTES as u64) {
             continue;
         }
-        let Ok(body) = response.stream() else {
+        let Ok(body) = body_stream(&response) else {
             continue;
         };
         if let Some(data) = read_capped(body, MAX_PICTURE_BYTES).await {
@@ -131,7 +135,7 @@ async fn open_file(
     let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_millis(
         FILE_HEADERS_TIMEOUT_MS
     )));
-    let mut response = match future::select(send, timeout).await {
+    let response = match future::select(send, timeout).await {
         future::Either::Left((Ok(response), _)) => response,
         _ => return Err(file_unavailable()),
     };
@@ -139,8 +143,26 @@ async fn open_file(
         return Err(file_unavailable());
     }
     let expected = declared_length(&response);
-    let body = response.stream().map_err(|_| file_unavailable())?;
+    let body = body_stream(&response).map_err(|_| file_unavailable())?;
     Ok(Box::pin(checked(body, expected)))
+}
+
+/// The response body as chunks. Unlike `Response::stream`, an aborted read stays an error
+/// instead of looking like the end of the body.
+fn body_stream(
+    response: &Response,
+) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
+    let ResponseBody::Stream(body) = response.body() else {
+        return Err(file_unavailable());
+    };
+    let raw: wasm_streams::readable::sys::ReadableStream = body.clone().unchecked_into();
+    let chunks = wasm_streams::ReadableStream::from_raw(raw)
+        .into_stream()
+        .map(|chunk| match chunk {
+            Ok(value) => Ok(Uint8Array::new(&value).to_vec()),
+            Err(_) => Err(worker::Error::RustError("file stream failed".into())),
+        });
+    Ok(Box::pin(chunks))
 }
 
 /// Body length the host promised, when the body is not content-encoded.
@@ -170,10 +192,11 @@ where
 {
     let mut data = Vec::new();
     while let Some(chunk) = body.next().await {
-        data.extend(chunk.ok()?);
-        if data.len() > cap {
+        let chunk = chunk.ok()?;
+        if chunk.len() > cap - data.len() {
             return None;
         }
+        data.extend(chunk);
     }
     (!data.is_empty()).then_some(data)
 }

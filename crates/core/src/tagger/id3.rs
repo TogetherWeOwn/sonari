@@ -105,7 +105,7 @@ impl Rewriter {
 
 /// MPEG audio Layer III frame header: sync, a valid version, bitrate and sample rate.
 pub(super) fn is_layer3_frame(header: &[u8]) -> bool {
-    let [first, second, third, ..] = header else {
+    let [first, second, third, fourth, ..] = header else {
         return false;
     };
     *first == 0xFF
@@ -114,6 +114,7 @@ pub(super) fn is_layer3_frame(header: &[u8]) -> bool {
         && second & 0x06 == 0x02
         && third & 0xF0 != 0xF0
         && third & 0x0C != 0x0C
+        && fourth & 0x03 != 0x02
 }
 
 /// Total length (header excluded) of the ID3v2 tag whose 10-byte header is `header`.

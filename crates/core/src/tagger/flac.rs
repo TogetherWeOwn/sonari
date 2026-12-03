@@ -11,6 +11,8 @@ const VORBIS_COMMENT: u8 = 4;
 const PICTURE: u8 = 6;
 const INVALID: u8 = 127;
 const STREAMINFO_LENGTH: usize = 34;
+/// Metadata block lengths are 24-bit.
+const MAX_BLOCK: usize = (1 << 24) - 1;
 /// Old vendor strings longer than this are dropped.
 const MAX_VENDOR: usize = 8 * 1024;
 /// Old comment fields kept across a retag (speaker assignment is part of the audio layout).
@@ -89,7 +91,7 @@ impl Rewriter {
                         out.extend_from_slice(b"fLaC");
                         out.push(STREAMINFO);
                         out.extend_from_slice(&block[1..]);
-                        self.end_block(last, &mut out);
+                        self.end_block(last, &mut out)?;
                     }
                 }
                 State::Header => {
@@ -114,7 +116,7 @@ impl Rewriter {
                                 State::Copy { remaining, last }
                             }
                         };
-                        self.end_block_if_done(&mut out);
+                        self.end_block_if_done(&mut out)?;
                     }
                 }
                 State::Copy { remaining, .. } => {
@@ -122,20 +124,20 @@ impl Rewriter {
                     out.extend_from_slice(&input[..step]);
                     *remaining -= step;
                     input = &input[step..];
-                    self.end_block_if_done(&mut out);
+                    self.end_block_if_done(&mut out)?;
                 }
                 State::Skip { remaining, .. } => {
                     let step = (*remaining).min(input.len());
                     *remaining -= step;
                     input = &input[step..];
-                    self.end_block_if_done(&mut out);
+                    self.end_block_if_done(&mut out)?;
                 }
                 State::Comment { remaining, .. } => {
                     let step = (*remaining).min(input.len());
                     self.old.push(&input[..step]);
                     *remaining -= step;
                     input = &input[step..];
-                    self.end_block_if_done(&mut out);
+                    self.end_block_if_done(&mut out)?;
                 }
                 State::Audio => {
                     out.extend_from_slice(input);
@@ -153,25 +155,26 @@ impl Rewriter {
         }
     }
 
-    fn end_block_if_done(&mut self, out: &mut Vec<u8>) {
+    fn end_block_if_done(&mut self, out: &mut Vec<u8>) -> Result<(), TagError> {
         match self.state {
             State::Copy { remaining: 0, last }
             | State::Skip { remaining: 0, last }
             | State::Comment { remaining: 0, last } => self.end_block(last, out),
-            _ => {}
+            _ => Ok(()),
         }
     }
 
-    fn end_block(&mut self, last: bool, out: &mut Vec<u8>) {
+    fn end_block(&mut self, last: bool, out: &mut Vec<u8>) -> Result<(), TagError> {
         if last {
-            self.write_tags(out);
+            self.write_tags(out)?;
             self.state = State::Audio;
         } else {
             self.state = State::Header;
         }
+        Ok(())
     }
 
-    fn write_tags(&mut self, out: &mut Vec<u8>) {
+    fn write_tags(&mut self, out: &mut Vec<u8>) -> Result<(), TagError> {
         let old = std::mem::take(&mut self.old);
         let mut comment = Vec::new();
         put_le(&mut comment, old.vendor.as_deref().unwrap_or_default());
@@ -181,6 +184,9 @@ impl Rewriter {
         comment.extend_from_slice(&self.comment[4..]);
         for field in &old.kept {
             put_le(&mut comment, field);
+        }
+        if comment.len() > MAX_BLOCK {
+            return Err(TagError::TagsTooLarge);
         }
         let mut blocks = vec![(VORBIS_COMMENT, comment)];
         if let Some(picture) = self.picture.take() {
@@ -193,6 +199,7 @@ impl Rewriter {
             out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
             out.extend(body);
         }
+        Ok(())
     }
 }
 
@@ -204,11 +211,13 @@ fn valid_streaminfo(block: &[u8]) -> bool {
     let max_block = u16::from_be_bytes([body[2], body[3]]);
     let sample_rate =
         u32::from(body[10]) << 12 | u32::from(body[11]) << 4 | u32::from(body[12]) >> 4;
+    let bits_per_sample = ((body[12] & 0x01) << 4 | body[13] >> 4) + 1;
     block[0] & 0x7F == STREAMINFO
         && length == STREAMINFO_LENGTH
         && min_block >= 16
         && max_block >= min_block
         && sample_rate > 0
+        && (4..=32).contains(&bits_per_sample)
 }
 
 /// Reads an old VORBIS_COMMENT block incrementally, keeping only the vendor string and the
@@ -300,7 +309,7 @@ impl OldComment {
                         value.len() >= prefix.len()
                             && value[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
                     });
-                if keep {
+                if keep && self.kept.is_empty() {
                     self.kept.push(value);
                 }
                 self.fields_left -= 1;

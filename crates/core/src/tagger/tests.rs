@@ -422,3 +422,38 @@ fn rejects_streams_that_are_not_flac_or_layer_3() {
         Err(TagError::InvalidFlac)
     );
 }
+
+#[test]
+fn keeps_one_channel_mask_and_refuses_oversized_tags() {
+    let mask: &[u8] = b"WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x8";
+    let old = vorbis_comment(b"v", &[mask, mask, mask]);
+    let out = tag_bytes(tags(), &flac_with(&[(4, old)], b"\xFF\xF8audio")).unwrap();
+    let fields = comments(&flac_blocks(&out)[1].1).1;
+    assert_eq!(
+        fields
+            .iter()
+            .filter(|field| field.as_bytes() == mask)
+            .count(),
+        1
+    );
+
+    let huge = Tags {
+        title: Some("x".repeat(1 << 24)),
+        ..Tags::default()
+    };
+    assert_eq!(tag_bytes(huge, INPUT_FLAC), Err(TagError::TagsTooLarge));
+}
+
+#[test]
+fn rejects_invalid_sample_depth_and_reserved_mpeg_emphasis() {
+    let mut one_bit = INPUT_FLAC.to_vec();
+    // Bits per sample - 1 spans the last bit of byte 12 and the top nibble of byte 13.
+    one_bit[8 + 12] &= 0xFE;
+    one_bit[8 + 13] &= 0x0F;
+    assert_eq!(tag_bytes(tags(), &one_bit), Err(TagError::InvalidFlac));
+
+    let mut reserved = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+    reserved.extend([0xFF, 0xFB, 0x90, 0x02]);
+    reserved.extend([0; 400]);
+    assert_eq!(tag_bytes(tags(), &reserved), Err(TagError::UnknownFormat));
+}
