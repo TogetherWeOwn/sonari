@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from http.client import HTTPException, HTTPSConnection
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -102,6 +103,35 @@ def cloudflare(path):
     return value.get("result")
 
 
+def zone_id(hostname):
+    labels = hostname.split(".")
+    for start in range(len(labels) - 1):
+        zones = cloudflare("/zones?" + urllib.parse.urlencode({"name": ".".join(labels[start:])}))
+        if isinstance(zones, list) and len(zones) == 1 and isinstance(zones[0], dict):
+            zone = zones[0].get("id")
+            if isinstance(zone, str) and re.fullmatch(r"[a-f0-9]{32}", zone):
+                return zone
+    raise SystemExit("Production hostname has no zone")
+
+
+def check_ordinary_routes(name, hostname):
+    """Fail unless the Custom Domain alone serves the hostname and the Worker.
+
+    Wrangler does not remove ordinary routes when the config holds only a
+    Custom Domain, and an ordinary route on the hostname takes precedence
+    over the Custom Domain, so either would bypass it.
+    """
+    account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
+    own = cloudflare(f"{account}/workers/scripts/{name}/routes")
+    if own != []:
+        raise SystemExit("Production Worker has an ordinary route")
+    for route in cloudflare(f"/zones/{zone_id(hostname)}/workers/routes") or []:
+        pattern = route.get("pattern") if isinstance(route, dict) else None
+        host = pattern.split("/", 1)[0] if isinstance(pattern, str) else None
+        if host is None or fnmatch.fnmatchcase(hostname, host.lower()):
+            raise SystemExit("An ordinary route intercepts the production hostname")
+
+
 def verify_production_routing(name, hostname):
     account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
     subdomain = cloudflare(f"{account}/workers/scripts/{name}/subdomain")
@@ -118,12 +148,7 @@ def verify_production_routing(name, hostname):
         or domains[0].get("previews_enabled") is not False
     ):
         raise SystemExit("Production must have exactly its approved custom domain")
-    # Account-wide: any ordinary route in any zone that still targets the Worker.
-    routes = cloudflare(f"{account}/workers/scripts/{name}/routes")
-    if not isinstance(routes, list) or any(
-        not isinstance(route, dict) or route.get("pattern") != hostname for route in routes
-    ):
-        raise SystemExit("Production Worker still has an ordinary route")
+    check_ordinary_routes(name, hostname)
     print(f"{hostname} is the only route to {name}; workers.dev=off previews=off")
 
 
@@ -241,6 +266,9 @@ def main():
     workers_dev_url = f"https://{config['name']}.{subdomain}.workers.dev"
     hostname = None if environment == "staging" else config["routes"][0]["pattern"]
     base_url = f"https://{hostname}" if hostname else workers_dev_url
+    if hostname:
+        # A stale route would serve the new version before the readback runs.
+        check_ordinary_routes(config["name"], hostname)
     with tempfile.TemporaryDirectory() as temp:
         config_path = Path(temp, "wrangler.json")
         secrets_path = Path(temp, "secrets.json")
