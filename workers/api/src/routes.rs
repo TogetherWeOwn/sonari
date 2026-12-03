@@ -15,6 +15,7 @@ pub enum Route<'a> {
     Genres,
     Featured,
     Resolve,
+    SessionStatus,
     Unknown,
 }
 
@@ -28,6 +29,7 @@ impl<'a> Route<'a> {
             ["", "v1", "genres"] => Self::Genres,
             ["", "v1", "featured"] => Self::Featured,
             ["", "v1", "resolve"] => Self::Resolve,
+            ["", "v1", "session", "status"] => Self::SessionStatus,
             ["", "v1", "artists", id, "albums"] => Self::ArtistReleases(id),
             ["", "v1", collection, id] => match *collection {
                 "albums" => Self::Entity(Kind::Album, id),
@@ -55,7 +57,12 @@ impl<'a> Route<'a> {
             Self::Genres => "/v1/genres",
             Self::Featured => "/v1/featured",
             Self::Resolve => "/v1/resolve",
+            Self::SessionStatus => "/v1/session/status",
         }
+    }
+
+    pub fn requires_owner(self) -> bool {
+        matches!(self, Self::SessionStatus)
     }
 
     pub fn call(self, url: &Url) -> Result<(Call, Option<CatalogRef>), ApiError> {
@@ -112,7 +119,7 @@ impl<'a> Route<'a> {
                 resolved = Some(reference);
                 call
             }
-            Self::Health | Self::Unknown => return Err(ApiError::NOT_FOUND),
+            Self::Health | Self::SessionStatus | Self::Unknown => return Err(ApiError::NOT_FOUND),
         };
         Ok((call, resolved))
     }
