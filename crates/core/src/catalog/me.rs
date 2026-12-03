@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
 
 use super::upstream::{Album, Artist, Id, Page, Playlist, Track};
 use super::{album, artist, page, playlist, track};
@@ -25,7 +25,8 @@ struct Profile {
     display_name: Option<String>,
     country_code: Option<String>,
     language_code: Option<String>,
-    subscription: Option<Map<String, Value>>,
+    #[serde(default, deserialize_with = "lenient")]
+    subscription: Option<Subscription>,
     credential: Option<Credential>,
     store_features: Option<BTreeMap<String, Value>>,
 }
@@ -34,7 +35,54 @@ struct Profile {
 struct Credential {
     label: Option<String>,
     description: Option<String>,
-    parameters: Option<Map<String, Value>>,
+    #[serde(default, deserialize_with = "lenient")]
+    parameters: Option<Parameters>,
+}
+
+/// Each field keeps its expected type; a value of any other type becomes null.
+#[derive(Deserialize, Serialize)]
+struct Subscription {
+    #[serde(default, deserialize_with = "lenient")]
+    offer: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    periodicity: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    start_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    end_date: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    is_canceled: Option<bool>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Parameters {
+    #[serde(default, deserialize_with = "lenient")]
+    lossy_streaming: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    lossless_streaming: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    hires_streaming: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    hires_purchases_streaming: Option<bool>,
+    #[serde(default, deserialize_with = "lenient")]
+    offline_streaming: Option<bool>,
+    #[serde(default, deserialize_with = "format_groups")]
+    included_format_group_ids: Option<Vec<u64>>,
+}
+
+/// Reads `T`, or null when upstream sends another type.
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
+}
+
+/// Format group ids are small integers; anything else is dropped.
+fn format_groups<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u64>>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Array(ids) => Some(ids.iter().filter_map(Value::as_u64).collect()),
+        _ => None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -47,29 +95,6 @@ struct Library {
 #[derive(Deserialize)]
 struct Playlists {
     playlists: Page<Playlist>,
-}
-
-/// Copies only the listed keys, and only when they hold a scalar, so a nested
-/// object or array can never carry unexpected data out.
-fn pick(source: Option<&Map<String, Value>>, keys: &[&str]) -> Value {
-    let Some(source) = source else {
-        return Value::Null;
-    };
-    let picked: Map<_, _> = keys
-        .iter()
-        .filter_map(|key| {
-            let value = source.get(*key)?;
-            matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
-                .then(|| (key.to_string(), value.clone()))
-        })
-        .collect();
-    Value::Object(picked)
-}
-
-/// Format group ids are small integers; anything else is dropped.
-fn format_groups(source: Option<&Map<String, Value>>) -> Option<Vec<u64>> {
-    let ids = source?.get("included_format_group_ids")?.as_array()?;
-    Some(ids.iter().filter_map(Value::as_u64).collect())
 }
 
 /// Store flags the API reports; other upstream keys are dropped.
@@ -110,18 +135,11 @@ impl Me {
                     "display_name": user.display_name,
                     "country_code": user.country_code,
                     "language_code": user.language_code,
-                    "subscription": pick(user.subscription.as_ref(), &["offer", "periodicity", "start_date", "end_date", "is_canceled"]),
+                    "subscription": user.subscription,
                     "plan": credential.map(|credential| json!({
                         "label": credential.label,
                         "description": credential.description,
-                        "features": credential.parameters.as_ref().map(|parameters| {
-                            let mut features = pick(Some(parameters), &[
-                                "lossy_streaming", "lossless_streaming", "hires_streaming",
-                                "hires_purchases_streaming", "offline_streaming",
-                            ]);
-                            features["included_format_group_ids"] = json!(format_groups(Some(parameters)));
-                            features
-                        }),
+                        "features": credential.parameters,
                     })),
                     "store_features": user.store_features.map(|features| {
                         features
@@ -189,9 +207,9 @@ mod tests {
             "id": 42, "publicId": "pub", "email": "owner@example.test", "login": "owner-login",
             "display_name": "Owner", "country_code": "US", "language_code": "en",
             "birthdate": "1990-01-01", "zipcode": "99999", "avatar": "https://avatar.example/owner.png",
-            "subscription": {"offer": "studio", "periodicity": {"email": "owner@example.test"}, "end_date": "2027-01-01", "household_size_max": 1},
+            "subscription": {"offer": "studio", "periodicity": {"email": "owner@example.test"}, "end_date": "2027-01-01", "is_canceled": "owner-login", "household_size_max": 1},
             "credential": {"id": 1, "label": "Studio", "description": "Studio plan",
-                "parameters": {"hires_streaming": true, "lossy_streaming": ["owner-login"],
+                "parameters": {"hires_streaming": true, "lossy_streaming": ["owner-login"], "lossless_streaming": "owner@example.test",
                     "included_format_group_ids": [1, 2, "owner-login", {"login": "owner-login"}, 4], "color_scheme": {"logo": "x"}}},
             "store_features": {"download": true, "streaming": true, "opt_in": "owner@example.test", "owner-login": true}
         }"#;
@@ -203,9 +221,11 @@ mod tests {
         assert_eq!(profile["id"], "42");
         assert_eq!(profile["subscription"]["offer"], "studio");
         assert!(profile["subscription"].get("household_size_max").is_none());
-        assert!(profile["subscription"].get("periodicity").is_none());
+        assert!(profile["subscription"]["periodicity"].is_null());
+        assert!(profile["subscription"]["is_canceled"].is_null());
         assert_eq!(profile["plan"]["features"]["hires_streaming"], true);
-        assert!(profile["plan"]["features"].get("lossy_streaming").is_none());
+        assert!(profile["plan"]["features"]["lossy_streaming"].is_null());
+        assert!(profile["plan"]["features"]["lossless_streaming"].is_null());
         assert_eq!(
             profile["plan"]["features"]["included_format_group_ids"],
             json!([1, 2, 4])

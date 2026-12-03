@@ -240,6 +240,8 @@ def smoke(base_url, owner, sha):
         if catalog_path == ISRC_PATH and isinstance(value, list):
             exact = value and all(isinstance(item, dict) and item.get("isrc") == ISRC for item in value)
             value = value if exact else None
+        if status != 200 and isinstance(body, dict) and body.get("error") == "session_expired":
+            raise SystemExit("Qobuz sign-in expired")
         if status != 200 or type(value) is not kind:
             raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, bad {field})")
     for match_path, expected in MATCH_PATHS:
