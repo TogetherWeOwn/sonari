@@ -57,7 +57,7 @@ CATALOG_PATHS = (
     ("/v1/search?q=miles+davis&type=popular", "items", list),
     ("/v1/search?q=USSM19900543&type=isrc", "items", list),
     ("/v1/search/count?q=miles+davis", "albums", int),
-    ("/v1/albums/0886443927087", "tracks", dict),
+    ("/v1/albums/0886443927087", "awards", list),
     ("/v1/tracks/19512574", "replaygain", dict),
     ("/v1/artists/36819", "biography", dict),
     ("/v1/artists/36819/page", "top_tracks", list),
