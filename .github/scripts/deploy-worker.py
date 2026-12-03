@@ -53,21 +53,21 @@ def request(base_url, path, key=None):
 
 # Catalog views checked live on every deploy; each must answer 200 with a JSON object.
 CATALOG_PATHS = (
-    "/v1/search?q=miles+davis&type=story",
-    "/v1/search?q=miles+davis&type=popular",
-    "/v1/search?q=USSM19900543&type=isrc",
-    "/v1/search/count?q=miles+davis",
-    "/v1/albums/0886443927087",
-    "/v1/tracks/19512574",
-    "/v1/artists/36819",
-    "/v1/artists/36819/page",
-    "/v1/artists/36819/similar?limit=5",
-    "/v1/labels?limit=5",
-    "/v1/discover",
-    "/v1/discover/featured?limit=5",
-    "/v1/featured/types",
-    "/v1/playlists/featured?limit=5",
-    "/v1/playlists/tags",
+    ("/v1/search?q=miles+davis&type=story", "items"),
+    ("/v1/search?q=miles+davis&type=popular", "items"),
+    ("/v1/search?q=USSM19900543&type=isrc", "items"),
+    ("/v1/search/count?q=miles+davis", "albums"),
+    ("/v1/albums/0886443927087", "tracks"),
+    ("/v1/tracks/19512574", "replaygain"),
+    ("/v1/artists/36819", "biography"),
+    ("/v1/artists/36819/page", "top_tracks"),
+    ("/v1/artists/36819/similar?limit=5", "items"),
+    ("/v1/labels?limit=5", "items"),
+    ("/v1/discover", "new_releases"),
+    ("/v1/discover/featured?limit=5", "albums"),
+    ("/v1/featured/types", "items"),
+    ("/v1/playlists/featured?limit=5", "items"),
+    ("/v1/playlists/tags", "items"),
 )
 
 
@@ -95,11 +95,12 @@ def smoke(base_url, owner, sha):
             f"catalog smoke failed (HTTP {status}, {failure})"
         )
     results = []
-    for catalog_path in CATALOG_PATHS:
+    for catalog_path, field in CATALOG_PATHS:
         status, body = request(base_url, catalog_path, owner)
         results.append(f"{catalog_path}={status}")
-        if status != 200 or not body or "error" in body:
-            raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, {body.get('error')})")
+        # Fixed diagnostics only: response content never reaches the CI log.
+        if status != 200 or not isinstance(body, dict) or field not in body:
+            raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, missing {field})")
     print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401 request_id={denied['request_id']}")
     print("catalog views: " + " ".join(results))
 

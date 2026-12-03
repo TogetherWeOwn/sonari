@@ -70,6 +70,9 @@ struct Tags {
     tags: Vec<Tag>,
 }
 
+/// Public catalog collections whose totals `/v1/search/count` may report.
+const COUNTED: [&str; 4] = ["albums", "tracks", "artists", "playlists"];
+
 impl Meta {
     /// Distinguishes views that share one upstream call in the cache key.
     pub fn name(self) -> &'static str {
@@ -107,6 +110,7 @@ impl Meta {
             Self::Count => from(body, |value: BTreeMap<String, Total>| {
                 let totals: BTreeMap<_, _> = value
                     .into_iter()
+                    .filter(|(kind, _)| COUNTED.contains(&kind.as_str()))
                     .map(|(kind, count)| (kind, count.total))
                     .collect();
                 Some(json!(totals))
@@ -140,10 +144,15 @@ impl Meta {
     }
 }
 
+/// Editorial views are cached for every key, so a playlist must be explicitly public.
+fn listed(entry: &Playlist) -> Option<Value> {
+    (public(entry) == Some(true)
+        && entry.rights.as_ref().and_then(|rights| rights.public) != Some(false))
+    .then(|| playlist(entry))
+}
+
 fn public_playlists(playlists: &Page<Playlist>) -> Value {
-    filter_page(playlists, |entry| {
-        (public(entry) != Some(false)).then(|| playlist(entry))
-    })
+    filter_page(playlists, listed)
 }
 
 fn story(story: &Story) -> Value {
@@ -238,9 +247,7 @@ fn discover(containers: &DiscoverContainers) -> Value {
         "ideal_discography": albums(&containers.ideal_discography),
         "qobuzissimes": albums(&containers.qobuzissims),
         "most_streamed": albums(&containers.most_streamed),
-        "playlists": containers.playlists.as_ref().map(|container| listing(&container.data, |entry| {
-            (public(entry) != Some(false)).then(|| playlist(entry))
-        })),
+        "playlists": containers.playlists.as_ref().map(|container| listing(&container.data, listed)),
         "playlist_tags": containers.playlists_tags.as_ref().map(|container| listing(&container.data, |entry| Some(tag(entry)))),
     })
 }
@@ -277,7 +284,7 @@ mod tests {
     #[test]
     fn count_returns_totals_per_collection() {
         let result = Meta::Count
-            .normalize(r#"{"albums":{"total":1000},"artists":{"total":189}}"#)
+            .normalize(r#"{"albums":{"total":1000},"artists":{"total":189},"saved":{"total":3}}"#)
             .unwrap()
             .unwrap();
         assert_eq!(result, json!({"albums": 1000, "artists": 189}));
@@ -333,7 +340,9 @@ mod tests {
                 "awards": [{"id": 1, "name": "Editor's Choice", "awarded_at": "2026-12-01"}]}]}},
             "playlists": {"id": "playlists", "data": {"has_more": false, "items": [
                 {"id": 1, "name": "Open", "rights": {"public": true}, "image": {"square": {"thumbnail": "t", "medium": "m", "full": "f"}}},
-                {"id": 2, "name": "Closed", "rights": {"public": false}}
+                {"id": 2, "name": "Closed", "rights": {"public": false}},
+                {"id": 3, "name": "Unknown"},
+                {"id": 4, "name": "Conflicting", "is_public": true, "rights": {"public": false}}
             ]}},
             "playlists_tags": {"id": "playlistsTags", "data": {"has_more": false, "items": [{"id": 51, "slug": "hi-res", "name": "Hi-Res"}]}}
         }}"#;
