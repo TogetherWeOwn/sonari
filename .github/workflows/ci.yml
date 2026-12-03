@@ -81,6 +81,10 @@ jobs:
           OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
           API_KEYS: ${{ secrets.API_KEYS }}
           UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
+          QOBUZ_USER_AUTH_TOKEN: ${{ secrets.QOBUZ_USER_AUTH_TOKEN }}
+          QOBUZ_APP_ID: ${{ secrets.QOBUZ_APP_ID }}
+          QOBUZ_APP_SECRET: ${{ secrets.QOBUZ_APP_SECRET }}
+          KEY_POLICIES: ${{ secrets.KEY_POLICIES }}
           CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
         run: python3 .github/scripts/deploy-worker.py staging
@@ -126,6 +130,10 @@ jobs:
           OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
           API_KEYS: ${{ secrets.API_KEYS }}
           UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
+          QOBUZ_USER_AUTH_TOKEN: ${{ secrets.QOBUZ_USER_AUTH_TOKEN }}
+          QOBUZ_APP_ID: ${{ secrets.QOBUZ_APP_ID }}
+          QOBUZ_APP_SECRET: ${{ secrets.QOBUZ_APP_SECRET }}
+          KEY_POLICIES: ${{ secrets.KEY_POLICIES }}
           CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
           PRODUCTION_HOSTNAME: ${{ vars.PRODUCTION_HOSTNAME }}

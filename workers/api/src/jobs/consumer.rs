@@ -1,0 +1,446 @@
+//! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
+
+use catalog_core::jobs::{callback_signature, object_key, Outcome, Policies, R2Usage, StoredFile};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use worker::{
+    console_log, AbortSignal, Env, Fetch, Headers, Message, MessageBatch, MessageExt, Method,
+    QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect,
+};
+
+use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, Notify};
+use super::source::{SourceError, TaggedSource, TrackRequest, TrackSource};
+use super::storage;
+use crate::now_ms;
+
+/// Queue `max_retries`; a track still waiting for a slot near this gives up instead of
+/// silently dropping (which would leave its job open).
+const QUEUE_MAX_RETRIES: u32 = 100;
+const ASSET_ATTEMPTS: u32 = 3;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub(crate) enum Task {
+    Track { job: String, track: usize },
+    Assets { job: String },
+    Callback { job: String },
+}
+
+enum Next {
+    Ack,
+    Retry(u32),
+}
+
+pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
+    let messages = match batch.messages() {
+        Ok(messages) => messages,
+        Err(_) => {
+            console_log!("{}", json!({"event": "job_message_invalid"}));
+            batch.ack_all();
+            return;
+        }
+    };
+    for message in messages {
+        match handle(&message, env).await {
+            Next::Ack => message.ack(),
+            Next::Retry(delay) => message.retry_with_options(
+                &QueueRetryOptionsBuilder::new()
+                    .with_delay_seconds(delay)
+                    .build(),
+            ),
+        }
+    }
+}
+
+async fn handle(message: &Message<Task>, env: &Env) -> Next {
+    let attempts = message.attempts();
+    match message.body() {
+        Task::Track { job, track } => run_track(env, &TaggedSource, job, *track, attempts).await,
+        Task::Assets { job } => run_assets(env, job, attempts).await,
+        Task::Callback { job } => deliver_callback(env, job).await,
+    }
+}
+
+pub(crate) fn max_concurrency(env: &Env) -> u32 {
+    env.var("QOBUZ_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.to_string().trim().parse().ok())
+        .unwrap_or(4u32)
+        .clamp(1, 16)
+}
+
+async fn run_track(
+    env: &Env,
+    source: &impl TrackSource,
+    id: &str,
+    index: usize,
+    attempts: u32,
+) -> Next {
+    let acquired: Acquired = match ledger::call(
+        env,
+        &Command::Acquire {
+            id: id.to_owned(),
+            track: index,
+            max_concurrency: max_concurrency(env),
+        },
+    )
+    .await
+    {
+        Ok(acquired) => acquired,
+        Err(_) => return Next::Retry(30),
+    };
+    if acquired.skip {
+        return Next::Ack;
+    }
+    let (Some(token), Some(job)) = (acquired.token, acquired.job) else {
+        if attempts + 2 >= QUEUE_MAX_RETRIES {
+            // The ledger only fails the track if no other delivery is transferring it.
+            let completion: Result<catalog_core::jobs::Completion, _> = ledger::call(
+                env,
+                &Command::GiveUp {
+                    id: id.to_owned(),
+                    track: index,
+                    error: "concurrency_wait_exhausted".into(),
+                },
+            )
+            .await;
+            return match completion {
+                Ok(completion) => {
+                    if completion.notify {
+                        enqueue_callback(env, id).await;
+                    }
+                    Next::Ack
+                }
+                Err(_) => Next::Retry(60),
+            };
+        }
+        // Wait for a slot, backing off as the wait grows.
+        return Next::Retry((10 * attempts).clamp(10, 300));
+    };
+    let Some(task) = job.tracks.get(index) else {
+        return Next::Ack;
+    };
+    let started = now_ms();
+    let mut usage = R2Usage::default();
+    let result = async {
+        let bucket = env
+            .bucket("DOWNLOADS")
+            .map_err(|_| SourceError::retryable("storage_unavailable"))?;
+        let track = source
+            .open(
+                env,
+                TrackRequest {
+                    track_id: &task.track_id,
+                    quality: job.quality,
+                },
+            )
+            .await?;
+        let name = format!("{}.{}", task.stem, track.format.extension());
+        let content_type = track.format.mime();
+        let format_id = track.format_id;
+        let bytes = storage::upload(
+            &bucket,
+            &object_key(&job.id, &name),
+            content_type,
+            track.body,
+            &mut usage,
+        )
+        .await?;
+        Ok::<_, SourceError>(StoredFile {
+            name,
+            bytes,
+            content_type: content_type.to_owned(),
+            format_id: Some(format_id),
+        })
+    }
+    .await;
+    let (outcome, bytes, error) = match result {
+        Ok(file) => {
+            let bytes = file.bytes;
+            (Outcome::Stored(file), bytes, None)
+        }
+        Err(error) => (
+            Outcome::Failed {
+                error: error.code.clone(),
+                retryable: error.retryable,
+            },
+            0,
+            Some(error.code),
+        ),
+    };
+    console_log!(
+        "{}",
+        json!({
+            "event": "job_track",
+            "key": job.key,
+            "job": job.id,
+            "track": index,
+            "ms": now_ms().saturating_sub(started),
+            "bytes": bytes,
+            "error": error,
+        })
+    );
+    finish_track(env, id, index, token, outcome, usage).await
+}
+
+async fn finish_track(
+    env: &Env,
+    id: &str,
+    index: usize,
+    token: u64,
+    outcome: Outcome,
+    usage: R2Usage,
+) -> Next {
+    let completion: catalog_core::jobs::Completion = match ledger::call(
+        env,
+        &Command::Complete {
+            id: id.to_owned(),
+            track: index,
+            token,
+            outcome,
+            usage,
+        },
+    )
+    .await
+    {
+        Ok(completion) => completion,
+        // The lease expires and the redelivered message runs the track again.
+        Err(_) => return Next::Retry(60),
+    };
+    if completion.notify {
+        enqueue_callback(env, id).await;
+    }
+    if completion.retry {
+        Next::Retry(30)
+    } else {
+        Next::Ack
+    }
+}
+
+async fn enqueue_callback(env: &Env, id: &str) {
+    let sent = match env.queue("JOBS") {
+        Ok(queue) => queue
+            .send(Task::Callback { job: id.to_owned() })
+            .await
+            .is_ok(),
+        Err(_) => false,
+    };
+    if !sent {
+        console_log!(
+            "{}",
+            json!({"event": "job_callback_enqueue_failed", "job": id})
+        );
+    }
+}
+
+async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
+    let job: Option<catalog_core::jobs::Job> = match ledger::call(
+        env,
+        &Command::Get {
+            id: id.to_owned(),
+            key_sha256: None,
+        },
+    )
+    .await
+    {
+        Ok(job) => job,
+        Err(_) => return Next::Retry(30),
+    };
+    let Some(job) = job else {
+        return Next::Ack;
+    };
+    let Ok(bucket) = env.bucket("DOWNLOADS") else {
+        return Next::Retry(60);
+    };
+    let mut usage = R2Usage::default();
+    let mut results = Vec::with_capacity(job.assets.len());
+    let mut retry = false;
+    for asset in &job.assets {
+        if asset.state.terminal() {
+            results.push(Err("already_recorded".to_owned()));
+            continue;
+        }
+        let content_type = match asset.kind {
+            catalog_core::jobs::AssetKind::Cover => "image/jpeg",
+            catalog_core::jobs::AssetKind::Booklet => "application/pdf",
+        };
+        let result = match fetch_public(&asset.source).await {
+            Ok(body) => storage::upload(
+                &bucket,
+                &object_key(&job.id, &asset.name),
+                content_type,
+                body,
+                &mut usage,
+            )
+            .await
+            .map(|bytes| StoredFile {
+                name: asset.name.clone(),
+                bytes,
+                content_type: content_type.to_owned(),
+                format_id: None,
+            }),
+            Err(error) => Err(error),
+        };
+        retry |= matches!(&result, Err(error) if error.retryable);
+        results.push(result.map_err(|error| error.code));
+    }
+    if retry && attempts < ASSET_ATTEMPTS {
+        // Stored objects are overwritten on the next attempt; nothing is recorded yet.
+        let _ = ledger::call::<serde_json::Value>(env, &Command::Usage { usage }).await;
+        return Next::Retry(30);
+    }
+    match ledger::call::<Notify>(
+        env,
+        &Command::Assets {
+            id: id.to_owned(),
+            results,
+            usage,
+        },
+    )
+    .await
+    {
+        Ok(Notify { notify }) => {
+            if notify {
+                enqueue_callback(env, id).await;
+            }
+            Next::Ack
+        }
+        Err(_) => Next::Retry(30),
+    }
+}
+
+/// Fetch a public cover or booklet from the store's image CDN.
+async fn fetch_public(url: &str) -> Result<super::source::Chunks, SourceError> {
+    if !url.starts_with("https://") {
+        return Err(SourceError::fatal("asset_url_invalid"));
+    }
+    let mut init = RequestInit::new();
+    init.with_redirect(RequestRedirect::Follow);
+    let request =
+        Request::new_with_init(url, &init).map_err(|_| SourceError::fatal("asset_url_invalid"))?;
+    let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(120_000));
+    let response = Fetch::Request(request)
+        .send_with_signal(&signal)
+        .await
+        .map_err(|_| SourceError::retryable("asset_fetch_failed"))?;
+    match response.status_code() {
+        200 => {}
+        404 | 410 => return Err(SourceError::fatal("asset_not_found")),
+        _ => return Err(SourceError::retryable("asset_fetch_failed")),
+    }
+    // An aborted read must fail the upload, never commit a truncated object.
+    let stream = crate::download::whole_body(&response)
+        .ok_or_else(|| SourceError::retryable("asset_fetch_failed"))?;
+    Ok(stream
+        .map(|chunk| chunk.map_err(|_| SourceError::retryable("asset_fetch_failed")))
+        .boxed_local())
+}
+
+async fn deliver_callback(env: &Env, id: &str) -> Next {
+    // Claim the attempt first so duplicate deliveries never both send.
+    let claimed: Claimed =
+        match ledger::call(env, &Command::ClaimCallback { id: id.to_owned() }).await {
+            Ok(claimed) => claimed,
+            Err(_) => return Next::Retry(60),
+        };
+    let (Some(job), Some(token)) = (claimed.job, claimed.token) else {
+        return match claimed.retry_after {
+            Some(delay) => Next::Retry(delay),
+            None => Next::Ack,
+        };
+    };
+    let policies = env
+        .secret("KEY_POLICIES")
+        .ok()
+        .map(|value| value.to_string());
+    let policy = Policies::parse(policies.as_deref()).map(|policies| policies.policy(&job.key));
+    let url = job.callback_url.clone().unwrap_or_default();
+    let sent_at = now_ms() / 1_000;
+    // Allowlist, signing key and the creating credential are re-checked at send time, so
+    // removing a URL, or revoking or replacing the key, stops its callbacks.
+    let active = crate::credential_active(env, &job.key, &job.key_sha256);
+    let status = match policy
+        .as_ref()
+        .ok()
+        .filter(|_| active)
+        .and_then(|policy| policy.callback_key(&url))
+    {
+        None => Some(403),
+        Some(signing_key) => {
+            let body = json!({
+                "event": "job.finished",
+                "job": job.summary(),
+                "sent_at": sent_at,
+                "attempt": job.callback.attempts + 1,
+            })
+            .to_string();
+            post_callback(&url, signing_key, &body, sent_at).await
+        }
+    };
+    console_log!(
+        "{}",
+        json!({"event": "job_callback", "key": job.key, "job": job.id, "status": status, "attempt": job.callback.attempts + 1})
+    );
+    match ledger::call::<CallbackReply>(
+        env,
+        &Command::Callback {
+            id: id.to_owned(),
+            token,
+            status,
+        },
+    )
+    .await
+    {
+        Ok(CallbackReply {
+            retry_after: Some(delay),
+        }) => Next::Retry(delay),
+        Ok(_) => Next::Ack,
+        Err(_) => Next::Retry(60),
+    }
+}
+
+async fn post_callback(url: &str, signing_key: &str, body: &str, sent_at: u64) -> Option<u16> {
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json").ok()?;
+    headers
+        .set(
+            "X-Signature",
+            &callback_signature(signing_key, body.as_bytes()),
+        )
+        .ok()?;
+    headers
+        .set("X-Signature-Timestamp", &sent_at.to_string())
+        .ok()?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(body.into()))
+        .with_redirect(RequestRedirect::Manual);
+    let request = Request::new_with_init(url, &init).ok()?;
+    let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(15_000));
+    let response = Fetch::Request(request)
+        .send_with_signal(&signal)
+        .await
+        .ok()?;
+    Some(response.status_code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Task;
+
+    #[test]
+    fn queue_messages_have_a_stable_shape() {
+        let track = Task::Track {
+            job: "j".into(),
+            track: 3,
+        };
+        let encoded = serde_json::to_value(&track).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"kind": "track", "job": "j", "track": 3})
+        );
+        assert_eq!(serde_json::from_value::<Task>(encoded).unwrap(), track);
+    }
+}

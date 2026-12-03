@@ -1,0 +1,491 @@
+//! One Durable Object instance holds every job, the per-key in-flight index, the account-wide
+//! transfer leases, pending callbacks and daily R2 counters. Each command runs inside the
+//! object's input gate (storage only, no outbound fetch) and writes the job and the shared index
+//! in one `put` batch, so a reset can never leave them half-updated. An alarm reconciles jobs
+//! whose queue messages were lost.
+
+use catalog_core::jobs::{
+    utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, Meta, Outcome, R2Usage,
+    StoredFile,
+};
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use worker::{
+    console_log, durable_object, js_sys, wasm_bindgen::JsValue, DurableObject, Env, ListOptions,
+    Method, Request, RequestInit, Response, Result, State, Storage,
+};
+
+use super::consumer::Task;
+use crate::{now_ms, ApiError};
+
+const META: &str = "meta";
+const OBJECT: &str = "ledger";
+/// Job records stay readable as long as their R2 objects live.
+const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+/// Reconciliation cadence while any job or callback is open.
+const ALARM_MS: u64 = 10 * 60 * 1_000;
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum Command {
+    Create {
+        job: Box<Job>,
+        max_jobs_in_flight: u32,
+    },
+    Get {
+        id: String,
+        /// SHA-256 (hex) of the reading credential; `None` for internal reads.
+        key_sha256: Option<String>,
+    },
+    Acquire {
+        id: String,
+        track: usize,
+        max_concurrency: u32,
+    },
+    Complete {
+        id: String,
+        track: usize,
+        token: u64,
+        outcome: Outcome,
+        usage: R2Usage,
+    },
+    GiveUp {
+        id: String,
+        track: usize,
+        error: String,
+    },
+    Assets {
+        id: String,
+        results: Vec<std::result::Result<StoredFile, String>>,
+        usage: R2Usage,
+    },
+    Abandon {
+        id: String,
+        error: String,
+    },
+    ClaimCallback {
+        id: String,
+    },
+    Callback {
+        id: String,
+        token: u64,
+        status: Option<u16>,
+    },
+    Usage {
+        usage: R2Usage,
+    },
+    /// Take an account-wide transfer slot for a direct download.
+    Slot {
+        max_concurrency: u32,
+    },
+    /// Free a direct download slot.
+    Release {
+        token: u64,
+    },
+    Report {
+        day: String,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Created {
+    pub admitted: bool,
+    pub in_flight: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Acquired {
+    /// Present when this delivery holds the slot.
+    pub token: Option<u64>,
+    pub skip: bool,
+    pub job: Option<Job>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Notify {
+    pub notify: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Claimed {
+    /// Send now with this job snapshot and claim token.
+    pub job: Option<Job>,
+    pub token: Option<u64>,
+    /// Otherwise look again after this many seconds; `None` means nothing is left to send.
+    pub retry_after: Option<u32>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CallbackReply {
+    pub retry_after: Option<u32>,
+}
+
+/// Send one command to the ledger object.
+pub(crate) async fn call<T: DeserializeOwned>(
+    env: &Env,
+    command: &Command,
+) -> std::result::Result<T, ApiError> {
+    let unavailable = || ApiError::new(503, "job_ledger_unavailable");
+    let stub = env
+        .durable_object("JOB_LEDGER")
+        .and_then(|namespace| namespace.id_from_name(OBJECT)?.get_stub())
+        .map_err(|_| unavailable())?;
+    let body = serde_json::to_string(command).map_err(|_| ApiError::INTERNAL)?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post).with_body(Some(body.into()));
+    let request = Request::new_with_init("https://ledger.internal/command", &init)
+        .map_err(|_| ApiError::INTERNAL)?;
+    let mut response = stub
+        .fetch_with_request(request)
+        .await
+        .map_err(|_| unavailable())?;
+    if response.status_code() != 200 {
+        return Err(unavailable());
+    }
+    response.json().await.map_err(|_| unavailable())
+}
+
+#[durable_object]
+pub struct JobLedger {
+    state: State,
+    env: Env,
+}
+
+impl DurableObject for JobLedger {
+    fn new(state: State, env: Env) -> Self {
+        Self { state, env }
+    }
+
+    async fn fetch(&self, mut req: Request) -> Result<Response> {
+        let command: Command = req.json().await?;
+        let storage = self.state.storage();
+        let now = now_ms();
+        match command {
+            Command::Create {
+                job,
+                max_jobs_in_flight,
+            } => {
+                let mut meta = meta(&storage).await?;
+                let created = match meta.admit(&job, max_jobs_in_flight, now) {
+                    Admission::Admitted => {
+                        // Schedule recovery before the job exists, so an admitted job can
+                        // never be left without a reconciliation alarm.
+                        arm(&storage, now).await?;
+                        save(&storage, &job, &meta).await?;
+                        Created {
+                            admitted: true,
+                            in_flight: 0,
+                        }
+                    }
+                    Admission::Busy { in_flight } => {
+                        storage.put(META, &meta).await?;
+                        Created {
+                            admitted: false,
+                            in_flight,
+                        }
+                    }
+                };
+                Response::from_json(&created)
+            }
+            Command::Get { id, key_sha256 } => {
+                let job = load(&storage, &id).await?.filter(|job| {
+                    key_sha256
+                        .as_ref()
+                        .is_none_or(|key| !job.key_sha256.is_empty() && &job.key_sha256 == key)
+                });
+                Response::from_json(&job)
+            }
+            Command::Acquire {
+                id,
+                track,
+                max_concurrency,
+            } => {
+                let Some(mut job) = load(&storage, &id).await? else {
+                    return Response::from_json(&Acquired {
+                        token: None,
+                        skip: true,
+                        job: None,
+                    });
+                };
+                let mut meta = meta(&storage).await?;
+                let acquired = meta.acquire(&mut job, track, max_concurrency, now);
+                let token = match acquired {
+                    Acquire::Go { token } => {
+                        save(&storage, &job, &meta).await?;
+                        Some(token)
+                    }
+                    Acquire::Wait | Acquire::Skip => None,
+                };
+                Response::from_json(&Acquired {
+                    token,
+                    skip: acquired == Acquire::Skip,
+                    job: token.map(|_| job),
+                })
+            }
+            Command::Complete {
+                id,
+                track,
+                token,
+                outcome,
+                usage,
+            } => {
+                add_usage(&storage, usage, now).await?;
+                let completion = update(&storage, &id, Completion::default(), |meta, job| {
+                    meta.complete(job, track, token, outcome, now)
+                })
+                .await?;
+                Response::from_json(&completion)
+            }
+            Command::GiveUp { id, track, error } => {
+                let completion = update(&storage, &id, Completion::default(), |meta, job| {
+                    meta.give_up(job, track, &error, now)
+                })
+                .await?;
+                Response::from_json(&completion)
+            }
+            Command::Assets { id, results, usage } => {
+                add_usage(&storage, usage, now).await?;
+                let notify = update(&storage, &id, false, |meta, job| {
+                    meta.complete_assets(job, results, now)
+                })
+                .await?;
+                Response::from_json(&Notify { notify })
+            }
+            Command::Abandon { id, error } => {
+                let notify = update(&storage, &id, false, |meta, job| {
+                    meta.abandon(job, &error, now)
+                })
+                .await?;
+                Response::from_json(&Notify { notify })
+            }
+            Command::ClaimCallback { id } => {
+                let nothing = Claimed {
+                    job: None,
+                    token: None,
+                    retry_after: None,
+                };
+                let claimed = update(&storage, &id, nothing, |meta, job| {
+                    match meta.claim_callback(job, now) {
+                        Claim::Go { token } => Claimed {
+                            job: Some(job.clone()),
+                            token: Some(token),
+                            retry_after: None,
+                        },
+                        Claim::Later(seconds) => Claimed {
+                            job: None,
+                            token: None,
+                            retry_after: Some(seconds),
+                        },
+                        Claim::Drop => Claimed {
+                            job: None,
+                            token: None,
+                            retry_after: None,
+                        },
+                    }
+                })
+                .await?;
+                Response::from_json(&claimed)
+            }
+            Command::Callback { id, token, status } => {
+                let next = update(&storage, &id, CallbackNext::Stop, |meta, job| {
+                    meta.record_callback(job, token, status, now)
+                })
+                .await?;
+                Response::from_json(&CallbackReply {
+                    retry_after: match next {
+                        CallbackNext::Retry { delay_seconds } => Some(delay_seconds),
+                        CallbackNext::Stop => None,
+                    },
+                })
+            }
+            Command::Slot { max_concurrency } => {
+                let mut meta = meta(&storage).await?;
+                let token = meta.acquire_direct(max_concurrency, now);
+                if token.is_some() {
+                    storage.put(META, &meta).await?;
+                }
+                Response::from_json(&json!({ "token": token }))
+            }
+            Command::Release { token } => {
+                let mut meta = meta(&storage).await?;
+                meta.release_direct(token);
+                storage.put(META, &meta).await?;
+                Response::from_json(&json!({}))
+            }
+            Command::Usage { usage } => {
+                add_usage(&storage, usage, now).await?;
+                Response::from_json(&json!({}))
+            }
+            Command::Report { day } => {
+                let usage: R2Usage = storage.get(&usage_key(&day)).await?.unwrap_or_default();
+                prune(&storage, now).await?;
+                Response::from_json(&usage)
+            }
+        }
+    }
+
+    /// Resend work lost to dropped or never-sent queue messages, and fail jobs that stalled.
+    async fn alarm(&self) -> Result<Response> {
+        let storage = self.state.storage();
+        let now = now_ms();
+        let mut meta = meta(&storage).await?;
+        let mut tasks = Vec::new();
+        for id in meta.watched() {
+            let Some(mut job) = load(&storage, &id).await? else {
+                meta.callbacks.retain(|pending| pending != &id);
+                for open in meta.active.values_mut() {
+                    open.retain(|open| open.id != id);
+                }
+                continue;
+            };
+            let plan = meta.reconcile(&mut job, now);
+            save(&storage, &job, &meta).await?;
+            tasks.extend(plan.tracks.into_iter().map(|track| Task::Track {
+                job: id.clone(),
+                track,
+            }));
+            if plan.assets {
+                tasks.push(Task::Assets { job: id.clone() });
+            }
+            if plan.callback {
+                tasks.push(Task::Callback { job: id.clone() });
+            }
+        }
+        meta.active.retain(|_, open| !open.is_empty());
+        storage.put(META, &meta).await?;
+        if !tasks.is_empty() {
+            let sent = super::send(&self.env, &tasks).await.is_ok();
+            console_log!(
+                "{}",
+                json!({"event": "job_reconcile", "messages": tasks.len(), "sent": sent})
+            );
+        }
+        if !meta.watched().is_empty() {
+            storage.set_alarm(ALARM_DELAY).await?;
+        }
+        Response::empty()
+    }
+}
+
+/// Load a job and the shared index, apply one state change and store both atomically.
+async fn update<T>(
+    storage: &Storage,
+    id: &str,
+    missing: T,
+    change: impl FnOnce(&mut Meta, &mut Job) -> T,
+) -> Result<T> {
+    let Some(mut job) = load(storage, id).await? else {
+        return Ok(missing);
+    };
+    let mut meta = meta(storage).await?;
+    let result = change(&mut meta, &mut job);
+    if !meta.watched().is_empty() {
+        arm(storage, now_ms()).await?;
+    }
+    save(storage, &job, &meta).await?;
+    Ok(result)
+}
+
+async fn meta(storage: &Storage) -> Result<Meta> {
+    Ok(storage.get(META).await?.unwrap_or_default())
+}
+
+async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
+    storage.get(&job_key(id)).await
+}
+
+/// Write a job and the shared index in one batch (all or nothing).
+async fn save(storage: &Storage, job: &Job, meta: &Meta) -> Result<()> {
+    let batch = js_sys::Object::new();
+    for (key, value) in [
+        (job_key(&job.id), serde_wasm_bindgen::to_value(job)?),
+        (META.to_owned(), serde_wasm_bindgen::to_value(meta)?),
+    ] {
+        js_sys::Reflect::set(&batch, &JsValue::from_str(&key), &value)?;
+    }
+    storage.put_multiple_raw(batch).await
+}
+
+/// Make sure a reconciliation alarm is due within one cadence. A missing alarm, or one set
+/// later than that, is (re)scheduled.
+async fn arm(storage: &Storage, now: u64) -> Result<()> {
+    let due = storage.get_alarm().await?;
+    if needs_alarm(due, now) {
+        storage.set_alarm(ALARM_DELAY).await?;
+    }
+    Ok(())
+}
+
+/// `set_alarm` treats numbers and durations as offsets from now, so the cadence is a duration.
+const ALARM_DELAY: Duration = Duration::from_millis(ALARM_MS);
+
+fn needs_alarm(due_ms: Option<i64>, now: u64) -> bool {
+    let latest = i64::try_from(now.saturating_add(ALARM_MS)).unwrap_or(i64::MAX);
+    due_ms.is_none_or(|due| due > latest)
+}
+
+async fn add_usage(storage: &Storage, usage: R2Usage, now: u64) -> Result<()> {
+    if usage.is_empty() {
+        return Ok(());
+    }
+    let key = usage_key(&utc_day(now));
+    let mut total: R2Usage = storage.get(&key).await?.unwrap_or_default();
+    total.add(usage);
+    storage.put(&key, total).await
+}
+
+/// Drop job records and day counters past retention.
+async fn prune(storage: &Storage, now: u64) -> Result<()> {
+    let cutoff = now.saturating_sub(RETENTION_MS);
+    for key in keys(storage, "job:").await? {
+        let job: Option<Job> = storage.get(&key).await?;
+        if job.is_none_or(|job| job.created_at < cutoff) {
+            storage.delete(&key).await?;
+        }
+    }
+    let oldest = usage_key(&utc_day(cutoff));
+    for key in keys(storage, "usage:").await? {
+        if key < oldest {
+            storage.delete(&key).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn keys(storage: &Storage, prefix: &str) -> Result<Vec<String>> {
+    let map = storage
+        .list_with_options(ListOptions::new().prefix(prefix))
+        .await?;
+    Ok(map
+        .keys()
+        .into_iter()
+        .filter_map(|key| key.ok()?.as_string())
+        .collect())
+}
+
+fn job_key(id: &str) -> String {
+    format!("job:{id}")
+}
+
+fn usage_key(day: &str) -> String {
+    format!("usage:{day}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alarms_are_rearmed_when_missing_or_beyond_one_cadence() {
+        let now = 1_000_000;
+        assert!(needs_alarm(None, now));
+        assert!(!needs_alarm(Some(1_000_000 + 60_000), now));
+        assert!(!needs_alarm(Some(1_000_000 + ALARM_MS as i64), now));
+        // An absolute deadline mistakenly used as an offset lands decades out.
+        assert!(needs_alarm(Some(2 * 1_000_000 + ALARM_MS as i64), now));
+        assert_eq!(ALARM_DELAY.as_millis(), u128::from(ALARM_MS));
+    }
+}

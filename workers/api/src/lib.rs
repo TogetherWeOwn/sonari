@@ -1,5 +1,6 @@
 mod credentials;
 mod download;
+mod jobs;
 mod matching;
 mod meta;
 mod routes;
@@ -8,15 +9,43 @@ mod track_file;
 
 use std::fmt::Write as _;
 
+use catalog_core::jobs::Policies;
 use catalog_core::{catalog::Resource, resolve::Kind, session::SessionError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use worker::wasm_bindgen::JsCast;
 use worker::*;
 
-use crate::routes::{Call, Route};
+use crate::routes::{Access, Call, Route};
+
+/// An authenticated key. The raw key is kept only to sign and verify its own file links.
+pub(crate) struct Caller {
+    pub label: String,
+    hash: [u8; 32],
+    key: String,
+}
+
+impl Caller {
+    /// Rate-limit bucket: hex SHA-256 of the key.
+    fn rate_key(&self) -> String {
+        self.hash
+            .iter()
+            .fold(String::with_capacity(64), |mut encoded, byte| {
+                let _ = write!(&mut encoded, "{byte:02x}");
+                encoded
+            })
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Hex SHA-256 of the key: the durable identity jobs are bound to.
+    pub(crate) fn key_sha256(&self) -> String {
+        self.rate_key()
+    }
+}
 
 #[derive(Clone)]
 struct ApiError {
@@ -67,6 +96,9 @@ impl ApiError {
 struct RequestLog {
     upstream_ms: u64,
     cache_hit: bool,
+    /// Audit trail: which configured key called (label only, never the key) and which job.
+    key: Option<String>,
+    job: Option<String>,
 }
 
 impl RequestLog {
@@ -84,6 +116,8 @@ impl RequestLog {
             "cache_hit": self.cache_hit,
             "request_id": request_id,
             "error": error,
+            "key": self.key,
+            "job": self.job,
         })
     }
 }
@@ -99,6 +133,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         Ok(response) => (response, None),
         Err(error) => (error.response(&request_id)?, Some(error.code)),
     };
+    if response.status_code() == 405 {
+        response.headers_mut().set("Allow", route.method())?;
+    }
     response
         .headers_mut()
         .set("Cache-Control", "private, no-store")?;
@@ -111,9 +148,16 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
 }
 
 #[event(scheduled)]
-async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     session::hourly(&env).await;
     credentials::hourly(&env).await;
+    jobs::daily_report(&env, event.schedule() as u64).await;
+}
+
+#[event(queue)]
+async fn queue(batch: MessageBatch<jobs::Task>, env: Env, _ctx: Context) -> Result<()> {
+    jobs::queue(batch, &env).await;
+    Ok(())
 }
 
 async fn handle(
@@ -125,20 +169,25 @@ async fn handle(
 ) -> std::result::Result<Response, ApiError> {
     // Only /health answers without a key, so unknown paths and methods reveal
     // nothing about the API surface to anonymous callers.
-    let rate_key = if matches!(route, Route::Health) {
+    let caller = if matches!(route, Route::Health) {
         None
     } else {
-        Some(authenticate(req, env, route.requires_owner())?)
+        Some(authenticate(req, env, route.access())?)
     };
     if matches!(route, Route::Unknown) {
         return Err(ApiError::NOT_FOUND);
     }
-    if req.method() != Method::Get {
+    let allowed = if route.method() == "POST" {
+        Method::Post
+    } else {
+        Method::Get
+    };
+    if req.method() != allowed {
         return Err(ApiError::new(405, "method_not_allowed"));
     }
-    // Only routed GETs spend the key's request budget.
-    if let Some(rate_key) = rate_key {
-        rate_limit(env, rate_key).await?;
+    // Only routed requests spend the key's request budget.
+    if let Some(caller) = &caller {
+        rate_limit(env, caller.rate_key()).await?;
     }
     if matches!(route, Route::Health) {
         let configured = env.var("APP_NAME").ok().map(|value| value.to_string());
@@ -150,6 +199,19 @@ async fn handle(
         .map_err(|_| ApiError::INTERNAL);
     }
 
+    if let Some(caller) = &caller {
+        log.key = Some(caller.label.clone());
+        if let Route::Job(id) | Route::JobFiles(id) | Route::JobFile(id, _) = route {
+            log.job = Some(id.chars().take(36).collect());
+        }
+        match route {
+            Route::Jobs => return jobs::create(req, env, caller, log).await,
+            Route::Job(id) => return jobs::status(env, id, caller).await,
+            Route::JobFiles(id) => return jobs::files(req, env, id, caller).await,
+            Route::JobFile(id, name) => return jobs::file(req, env, ctx, id, name, caller).await,
+            _ => {}
+        }
+    }
     if matches!(route, Route::SessionStatus) {
         let started = now_ms();
         let status = session::status(env).await;
@@ -159,13 +221,17 @@ async fn handle(
     let url = req
         .url()
         .map_err(|_| ApiError::bad("invalid_request_url"))?;
+    // Direct transfers share the account-wide cap with job transfers.
     if let Route::TrackDownload(id) = route {
-        return download::route(env, id, &url, log).await;
+        let slot = jobs::TransferSlot::acquire(env).await?;
+        return download::route(env, id, &url, log, slot).await;
     }
     if let Route::TrackFile(id) = route {
+        let slot = jobs::TransferSlot::acquire(env).await?;
         let started = now_ms();
         let result = track_file::route(env, id, &url).await;
         log.upstream_ms = now_ms().saturating_sub(started);
+        slot.release().await;
         return result;
     }
     if matches!(route, Route::Match) {
@@ -175,7 +241,7 @@ async fn handle(
         return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
     }
     let (call, resolved) = route.call(&url)?;
-    if route.requires_owner() {
+    if route.access() == Access::Owner {
         // Owner account data never enters the shared cache.
         let started = now_ms();
         let result = owner_catalog(env, &call).await;
@@ -219,40 +285,38 @@ async fn handle(
     Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
 }
 
-fn authenticate(
-    req: &Request,
-    env: &Env,
-    owner_only: bool,
-) -> std::result::Result<String, ApiError> {
+fn authenticate(req: &Request, env: &Env, access: Access) -> std::result::Result<Caller, ApiError> {
     let header = req.headers().get("Authorization").ok().flatten();
     let owner = env
         .secret("OWNER_API_KEY")
         .map_err(|_| ApiError::INTERNAL)?
         .to_string();
-    let readers = if owner_only {
-        String::new()
-    } else {
-        env.secret("API_KEYS")
-            .ok()
-            .map(|value| value.to_string())
-            .unwrap_or_default()
-    };
-    authorize(header.as_deref(), &owner, &readers, owner_only)
+    let readers = env
+        .secret("API_KEYS")
+        .ok()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    authorize(
+        header.as_deref(),
+        &owner,
+        &readers,
+        &jobs::policies(env)?,
+        access,
+    )
 }
 
-/// Checks an `Authorization` header against the owner key and, unless `owner_only`, the
-/// read-only `readers` list (JSON array or comma/newline separated). Returns the key's
-/// hex SHA-256, used as its rate-limit key.
+/// Checks an `Authorization` header against the owner key, service keys in `policies` and the
+/// read-only `readers` list (JSON array or comma/newline separated), then the route's access.
 fn authorize(
     header: Option<&str>,
     owner: &str,
     readers: &str,
-    owner_only: bool,
-) -> std::result::Result<String, ApiError> {
-    let unauthorized = if owner_only {
-        ApiError::new(403, "forbidden")
-    } else {
-        ApiError::new(401, "unauthorized")
+    policies: &Policies,
+    access: Access,
+) -> std::result::Result<Caller, ApiError> {
+    let unauthorized = match access {
+        Access::Catalog => ApiError::new(401, "unauthorized"),
+        Access::Owner | Access::Download => ApiError::new(403, "forbidden"),
     };
     let header = header.ok_or_else(|| unauthorized.clone())?;
     let mut parts = header.split_ascii_whitespace();
@@ -265,31 +329,71 @@ fn authorize(
     if owner.is_empty() {
         return Err(ApiError::INTERNAL);
     }
-    let hash = Sha256::digest(key.as_bytes());
-    let mut accepted = hash.ct_eq(&Sha256::digest(owner.as_bytes()));
-    if !owner_only {
-        let readers = readers.trim();
-        let keys: Vec<String> = if readers.starts_with('[') {
-            serde_json::from_str(readers).map_err(|_| ApiError::INTERNAL)?
+    let hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+    let label = grant(&hash, owner, readers, policies, access).map_err(|error| {
+        if error.status == 500 {
+            error
         } else {
-            readers
-                .split([',', '\n'])
-                .map(|key| key.trim().to_owned())
-                .collect()
-        };
-        for key in keys.iter().filter(|key| !key.is_empty()) {
-            accepted |= hash.ct_eq(&Sha256::digest(key.as_bytes()));
+            unauthorized
         }
-    }
-    if !bool::from(accepted) {
-        return Err(unauthorized);
-    }
-    Ok(hash
+    })?;
+    Ok(Caller {
+        label,
+        hash,
+        key: key.to_owned(),
+    })
+}
+
+/// Label the credential with SHA-256 `hash` holds for `access`, or a denial.
+fn grant(
+    hash: &[u8; 32],
+    owner: &str,
+    readers: &str,
+    policies: &Policies,
+    access: Access,
+) -> std::result::Result<String, ApiError> {
+    let owner: [u8; 32] = Sha256::digest(owner.as_bytes()).into();
+    let readers = readers.trim();
+    let readers: Vec<String> = if readers.starts_with('[') {
+        serde_json::from_str(readers).map_err(|_| ApiError::INTERNAL)?
+    } else {
+        readers
+            .split([',', '\n'])
+            .map(|key| key.trim().to_owned())
+            .collect()
+    };
+    let readers: Vec<[u8; 32]> = readers
         .iter()
-        .fold(String::with_capacity(64), |mut encoded, byte| {
-            let _ = write!(&mut encoded, "{byte:02x}");
-            encoded
-        }))
+        .filter(|key| !key.is_empty())
+        .map(|key| Sha256::digest(key.as_bytes()).into())
+        .collect();
+    let identity = policies.identify(hash, &owner, &readers);
+    policies
+        .authorize(identity, access)
+        .map_err(|status| ApiError::new(status, "forbidden"))
+}
+
+/// Whether the credential that created a job (its label and hex SHA-256) still holds
+/// download access, so revoking or rotating a key stops work done on its behalf.
+pub(crate) fn credential_active(env: &Env, label: &str, key_sha256: &str) -> bool {
+    let Some(hash) = catalog_core::jobs::unhex32(key_sha256) else {
+        return false;
+    };
+    let Ok(owner) = env.secret("OWNER_API_KEY").map(|value| value.to_string()) else {
+        return false;
+    };
+    if owner.is_empty() {
+        return false;
+    }
+    let readers = env
+        .secret("API_KEYS")
+        .ok()
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let Ok(policies) = jobs::policies(env) else {
+        return false;
+    };
+    grant(&hash, &owner, &readers, &policies, Access::Download).is_ok_and(|held| held == label)
 }
 
 async fn rate_limit(env: &Env, rate_key: String) -> std::result::Result<(), ApiError> {
@@ -316,7 +420,7 @@ enum CatalogResponse {
     Failure(ApiError),
 }
 
-async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
+pub(crate) async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
     let body = upstream_body(env, call).await?;
     let normalized = call
         .resource
@@ -466,6 +570,11 @@ fn now_ms() -> u64 {
     js_sys::Date::now() as u64
 }
 
+pub(crate) fn random_id() -> Result<String> {
+    let global: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
+    Ok(global.crypto()?.random_uuid())
+}
+
 fn request_id(req: &Request) -> Result<String> {
     if let Some(ray) = req.headers().get("cf-ray")?.filter(|ray| {
         !ray.is_empty()
@@ -476,7 +585,72 @@ fn request_id(req: &Request) -> Result<String> {
     }) {
         return Ok(ray);
     }
-    let global: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
-    let crypto = global.crypto()?;
-    Ok(crypto.random_uuid())
+    random_id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_sha(key: &str) -> String {
+        catalog_core::jobs::hex(&Sha256::digest(key.as_bytes()))
+    }
+
+    fn policies(revoked: bool) -> Policies {
+        let raw = format!(
+            r#"{{"service-a": {{"key_sha256": "{}", "scopes": ["catalog", "download"], "revoked": {revoked}}}}}"#,
+            hex_sha("service-key")
+        );
+        Policies::parse(Some(&raw)).unwrap()
+    }
+
+    #[test]
+    fn service_key_is_revocable_without_touching_the_owner_key() {
+        let job_routes = ["/v1/jobs", "/v1/jobs/abc", "/v1/jobs/abc/files"];
+        let active = policies(false);
+        for path in job_routes {
+            let access = Route::from_path(path).access();
+            let caller = authorize(Some("Bearer service-key"), "owner-key", "", &active, access)
+                .unwrap_or_else(|_| panic!("{path} refused the service key"));
+            assert_eq!(caller.label, "service-a");
+            assert_eq!(caller.key_sha256(), hex_sha("service-key"));
+        }
+        let revoked = policies(true);
+        for path in job_routes.into_iter().chain(["/v1/tracks/123"]) {
+            let access = Route::from_path(path).access();
+            let Err(error) = authorize(
+                Some("Bearer service-key"),
+                "owner-key",
+                "",
+                &revoked,
+                access,
+            ) else {
+                panic!("{path} accepted a revoked key")
+            };
+            assert!(matches!(error.status, 401 | 403), "{path}");
+            let owner = authorize(Some("Bearer owner-key"), "owner-key", "", &revoked, access);
+            assert_eq!(
+                owner.map(|caller| caller.label).ok().as_deref(),
+                Some("owner")
+            );
+        }
+    }
+
+    #[test]
+    fn job_credentials_lapse_when_revoked_or_rotated() {
+        let hash: [u8; 32] = Sha256::digest(b"service-key").into();
+        let download = |policies: &Policies| {
+            grant(&hash, "owner-key", "", policies, Access::Download).map_err(|error| error.status)
+        };
+        assert_eq!(download(&policies(false)).as_deref(), Ok("service-a"));
+        assert_eq!(download(&policies(true)), Err(403));
+        assert_eq!(download(&Policies::parse(None).unwrap()), Err(403));
+        let owner: [u8; 32] = Sha256::digest(b"owner-key").into();
+        assert_eq!(
+            grant(&owner, "owner-key", "", &policies(true), Access::Download)
+                .ok()
+                .as_deref(),
+            Some("owner")
+        );
+    }
 }

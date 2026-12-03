@@ -1,0 +1,1133 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::{CreateRequest, JobKind, Plan};
+
+/// A track transfer holds an account slot at most this long; a crashed consumer frees it on expiry.
+pub const LEASE_MS: u64 = 20 * 60 * 1_000;
+/// Retryable failures per track before it is marked failed.
+pub const MAX_ATTEMPTS: u32 = 3;
+/// Callback deliveries before giving up.
+pub const CALLBACK_ATTEMPTS: u32 = 8;
+/// A job still open after this long no longer counts against its key (lost queue messages).
+pub const STALE_JOB_MS: u64 = 12 * 60 * 60 * 1_000;
+/// An open job with no ledger activity and no live lease for this long gets its messages resent.
+pub const REDISPATCH_MS: u64 = 30 * 60 * 1_000;
+/// One callback delivery holds its claim this long, so duplicate deliveries do not race.
+pub const CALLBACK_CLAIM_MS: u64 = 60 * 1_000;
+/// A callback this far past its due time with no attempt gets re-enqueued.
+pub const CALLBACK_REDRIVE_MS: u64 = 10 * 60 * 1_000;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskState {
+    Queued,
+    Running,
+    Done,
+    Failed,
+}
+
+impl TaskState {
+    pub fn terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetKind {
+    Cover,
+    Booklet,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StoredFile {
+    pub name: String,
+    pub bytes: u64,
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_id: Option<u8>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TrackTask {
+    pub track_id: String,
+    pub disc: u32,
+    pub number: u32,
+    pub title: Option<String>,
+    pub isrc: Option<String>,
+    /// File name without extension; the extension follows the format the upstream served.
+    pub stem: String,
+    pub state: TaskState,
+    pub attempts: u32,
+    pub file: Option<StoredFile>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AssetTask {
+    pub kind: AssetKind,
+    pub source: String,
+    pub name: String,
+    pub state: TaskState,
+    pub file: Option<StoredFile>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallbackState {
+    #[default]
+    None,
+    Pending,
+    Delivered,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Callback {
+    pub state: CallbackState,
+    pub attempts: u32,
+    pub last_status: Option<u16>,
+    pub at: Option<u64>,
+    /// When the next attempt is due.
+    pub next_at: Option<u64>,
+    /// A delivery in progress holds the callback until this time.
+    pub claimed_until: Option<u64>,
+    /// Token of the latest claim; only that delivery may record its result.
+    pub claim_token: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Job {
+    pub id: String,
+    /// Label of the key that created the job (policy and audit trail).
+    pub key: String,
+    /// SHA-256 (hex) of the exact credential that created the job. Only that credential can
+    /// read it, and callbacks stop if it is revoked or replaced.
+    #[serde(default)]
+    pub key_sha256: String,
+    pub kind: JobKind,
+    pub catalog_id: String,
+    pub quality: u8,
+    pub title: Option<String>,
+    pub upc: Option<String>,
+    pub created_at: u64,
+    /// Last ledger activity; reconciliation resends work for jobs that stall.
+    pub touched_at: u64,
+    pub finished_at: Option<u64>,
+    pub callback_url: Option<String>,
+    pub callback: Callback,
+    pub tracks: Vec<TrackTask>,
+    pub assets: Vec<AssetTask>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Done,
+    Partial,
+    Failed,
+}
+
+impl Job {
+    pub fn new(id: String, key: String, request: &CreateRequest, plan: Plan, now: u64) -> Self {
+        let mut stems = Vec::with_capacity(plan.tracks.len());
+        let tracks = plan
+            .tracks
+            .into_iter()
+            .enumerate()
+            .map(|(index, track)| {
+                let mut stem = format!("{:02}-{:02}", track.disc, track.number);
+                if track.number == 0 || stems.contains(&stem) {
+                    stem = format!("track-{:03}", index + 1);
+                }
+                stems.push(stem.clone());
+                TrackTask {
+                    track_id: track.track_id,
+                    disc: track.disc,
+                    number: track.number,
+                    title: track.title,
+                    isrc: track.isrc,
+                    stem,
+                    state: TaskState::Queued,
+                    attempts: 0,
+                    file: None,
+                    error: None,
+                }
+            })
+            .collect();
+        let mut booklets = 0;
+        let assets = plan
+            .assets
+            .into_iter()
+            .map(|(kind, source)| {
+                let name = match kind {
+                    AssetKind::Cover => "cover.jpg".to_owned(),
+                    AssetKind::Booklet => {
+                        booklets += 1;
+                        format!("booklet-{booklets}.pdf")
+                    }
+                };
+                AssetTask {
+                    kind,
+                    source,
+                    name,
+                    state: TaskState::Queued,
+                    file: None,
+                    error: None,
+                }
+            })
+            .collect();
+        Self {
+            id,
+            key,
+            key_sha256: String::new(),
+            kind: request.kind,
+            catalog_id: request.id.clone(),
+            quality: request.quality,
+            title: plan.title,
+            upc: plan.upc,
+            created_at: now,
+            touched_at: now,
+            finished_at: None,
+            callback_url: request.callback_url.clone(),
+            callback: Callback::default(),
+            tracks,
+            assets,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.tracks.iter().all(|track| track.state.terminal())
+            && self.assets.iter().all(|asset| asset.state.terminal())
+    }
+
+    pub fn status(&self) -> JobStatus {
+        if !self.is_terminal() {
+            let started = self
+                .tracks
+                .iter()
+                .any(|track| track.state != TaskState::Queued || track.attempts > 0);
+            return if started {
+                JobStatus::Running
+            } else {
+                JobStatus::Queued
+            };
+        }
+        let done = self.count(TaskState::Done);
+        if done == self.tracks.len() {
+            JobStatus::Done
+        } else if done == 0 {
+            JobStatus::Failed
+        } else {
+            JobStatus::Partial
+        }
+    }
+
+    fn count(&self, state: TaskState) -> usize {
+        self.tracks
+            .iter()
+            .filter(|track| track.state == state)
+            .count()
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &StoredFile> {
+        self.tracks
+            .iter()
+            .filter_map(|track| track.file.as_ref())
+            .chain(self.assets.iter().filter_map(|asset| asset.file.as_ref()))
+    }
+
+    /// Progress counters shared by the status route and the callback body.
+    pub fn summary(&self) -> Value {
+        json!({
+            "id": self.id,
+            "type": self.kind,
+            "catalog_id": self.catalog_id,
+            "quality": self.quality,
+            "status": self.status(),
+            "created_at_ms": self.created_at,
+            "finished_at_ms": self.finished_at,
+            "progress": {
+                "tracks_total": self.tracks.len(),
+                "tracks_done": self.count(TaskState::Done),
+                "tracks_running": self.count(TaskState::Running),
+                "tracks_failed": self.count(TaskState::Failed),
+                "files": self.files().count(),
+                "bytes": self.files().map(|file| file.bytes).sum::<u64>(),
+            },
+        })
+    }
+
+    pub fn detail(&self) -> Value {
+        let mut value = self.summary();
+        value["title"] = json!(self.title);
+        value["upc"] = json!(self.upc);
+        value["tracks"] = self
+            .tracks
+            .iter()
+            .map(|track| {
+                json!({
+                    "track_id": track.track_id,
+                    "disc_number": track.disc,
+                    "track_number": track.number,
+                    "title": track.title,
+                    "isrc": track.isrc,
+                    "status": track.state,
+                    "attempts": track.attempts,
+                    "file": track.file.as_ref().map(|file| &file.name),
+                    "bytes": track.file.as_ref().map(|file| file.bytes),
+                    "format_id": track.file.as_ref().and_then(|file| file.format_id),
+                    "error": track.error,
+                })
+            })
+            .collect();
+        value["assets"] = self
+            .assets
+            .iter()
+            .map(|asset| {
+                json!({
+                    "kind": asset.kind,
+                    "status": asset.state,
+                    "file": asset.file.as_ref().map(|file| &file.name),
+                    "error": asset.error,
+                })
+            })
+            .collect();
+        value["callback"] = match self.callback.state {
+            CallbackState::None if self.callback_url.is_none() => Value::Null,
+            _ => json!({
+                "status": self.callback.state,
+                "attempts": self.callback.attempts,
+                "last_status": self.callback.last_status,
+            }),
+        };
+        value
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallbackNext {
+    Stop,
+    Retry { delay_seconds: u32 },
+}
+
+/// Exponential backoff for callback deliveries: 30 s doubling, capped at one hour.
+pub fn callback_delay(attempts: u32) -> u32 {
+    30u32.saturating_mul(1 << attempts.min(7)).min(3_600)
+}
+
+/// Lease owner for direct downloads; job ids are never empty.
+const DIRECT: &str = "";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Lease {
+    pub job: String,
+    pub track: usize,
+    pub until: u64,
+    /// Identifies the delivery that holds the slot; only it may complete the track.
+    pub token: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ActiveJob {
+    pub id: String,
+    pub since: u64,
+}
+
+/// Cross-job state: active jobs per key, account-wide transfer leases and pending callbacks.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Meta {
+    pub active: BTreeMap<String, Vec<ActiveJob>>,
+    pub leases: Vec<Lease>,
+    pub next_token: u64,
+    /// Jobs whose completion callback is still pending.
+    pub callbacks: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admission {
+    Admitted,
+    Busy { in_flight: usize },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Acquire {
+    /// The caller holds a slot and must call `complete` with this token when done.
+    Go { token: u64 },
+    /// No slot free, or another delivery of the same message holds it; try again later.
+    Wait,
+    /// Nothing to do: the track already finished or the job is gone.
+    Skip,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "result", rename_all = "lowercase")]
+pub enum Outcome {
+    Stored(StoredFile),
+    Failed { error: String, retryable: bool },
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Completion {
+    /// Re-deliver the track message.
+    pub retry: bool,
+    /// The job just finished and has a callback to send.
+    pub notify: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Claim {
+    /// Send now; the caller holds the claim (with this token) until it records the attempt.
+    Go { token: u64 },
+    /// Not due yet, or another delivery holds the claim; look again after this many seconds.
+    Later(u32),
+    /// Nothing left to send.
+    Drop,
+}
+
+/// What reconciliation decided for one job.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Reconcile {
+    /// Track messages to resend.
+    pub tracks: Vec<usize>,
+    /// Resend the cover/booklet message.
+    pub assets: bool,
+    /// Enqueue a callback delivery.
+    pub callback: bool,
+}
+
+impl Meta {
+    pub fn admit(&mut self, job: &Job, max_jobs_in_flight: u32, now: u64) -> Admission {
+        let active = self.active.entry(job.key.clone()).or_default();
+        // Stale jobs stop counting against the key but stay indexed until reconciliation
+        // records their failure and arms their callback.
+        let in_flight = active
+            .iter()
+            .filter(|open| now.saturating_sub(open.since) < STALE_JOB_MS)
+            .count();
+        if in_flight >= max_jobs_in_flight as usize {
+            return Admission::Busy { in_flight };
+        }
+        active.push(ActiveJob {
+            id: job.id.clone(),
+            since: now,
+        });
+        Admission::Admitted
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.leases.len()
+    }
+
+    /// Jobs reconciliation should look at.
+    pub fn watched(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .active
+            .values()
+            .flatten()
+            .map(|open| open.id.clone())
+            .chain(self.callbacks.iter().cloned())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    fn live_lease(&self, job: &str, track: usize, now: u64) -> Option<&Lease> {
+        self.leases
+            .iter()
+            .find(|lease| lease.job == job && lease.track == track && lease.until > now)
+    }
+
+    pub fn acquire(
+        &mut self,
+        job: &mut Job,
+        index: usize,
+        max_concurrency: u32,
+        now: u64,
+    ) -> Acquire {
+        self.leases.retain(|lease| lease.until > now);
+        let Some(task) = job.tracks.get_mut(index) else {
+            return Acquire::Skip;
+        };
+        if task.state.terminal() {
+            return Acquire::Skip;
+        }
+        let held = self
+            .leases
+            .iter()
+            .any(|lease| lease.job == job.id && lease.track == index);
+        if held || self.leases.len() >= max_concurrency.max(1) as usize {
+            return Acquire::Wait;
+        }
+        task.state = TaskState::Running;
+        job.touched_at = now;
+        self.next_token += 1;
+        let token = self.next_token;
+        self.leases.push(Lease {
+            job: job.id.clone(),
+            track: index,
+            until: now + LEASE_MS,
+            token,
+        });
+        Acquire::Go { token }
+    }
+
+    /// Take an account-wide transfer slot for a direct (non-job) download. Direct slots share
+    /// the cap with job transfers and expire after [`LEASE_MS`] if never released.
+    pub fn acquire_direct(&mut self, max_concurrency: u32, now: u64) -> Option<u64> {
+        self.leases.retain(|lease| lease.until > now);
+        if self.leases.len() >= max_concurrency.max(1) as usize {
+            return None;
+        }
+        self.next_token += 1;
+        let token = self.next_token;
+        self.leases.push(Lease {
+            job: DIRECT.to_owned(),
+            track: 0,
+            until: now + LEASE_MS,
+            token,
+        });
+        Some(token)
+    }
+
+    /// Free the direct slot `token` holds. Unknown or job tokens are ignored.
+    pub fn release_direct(&mut self, token: u64) {
+        self.leases
+            .retain(|lease| !(lease.job == DIRECT && lease.token == token));
+    }
+
+    /// Record a track result from the delivery holding `token`. A result from a delivery whose
+    /// lease was taken over by another delivery is ignored.
+    pub fn complete(
+        &mut self,
+        job: &mut Job,
+        index: usize,
+        token: u64,
+        outcome: Outcome,
+        now: u64,
+    ) -> Completion {
+        // Only the delivery holding the outstanding lease may record a result; anything else
+        // (a stale or duplicate delivery) is ignored so it cannot spend the retry budget.
+        let Some(position) = self
+            .leases
+            .iter()
+            .position(|lease| lease.job == job.id && lease.track == index && lease.token == token)
+        else {
+            return Completion::default();
+        };
+        self.leases.remove(position);
+        let Some(task) = job.tracks.get_mut(index) else {
+            return Completion::default();
+        };
+        if task.state.terminal() {
+            return Completion::default();
+        }
+        job.touched_at = now;
+        let mut retry = false;
+        match outcome {
+            Outcome::Stored(file) => {
+                task.state = TaskState::Done;
+                task.file = Some(file);
+                task.error = None;
+            }
+            Outcome::Failed { error, retryable } => {
+                task.attempts += 1;
+                task.error = Some(error);
+                retry = retryable && task.attempts < MAX_ATTEMPTS;
+                task.state = if retry {
+                    TaskState::Queued
+                } else {
+                    TaskState::Failed
+                };
+            }
+        }
+        Completion {
+            retry,
+            notify: self.settle(job, now),
+        }
+    }
+
+    /// A delivery that waited too long for a slot fails its track, unless another delivery
+    /// is transferring it right now.
+    pub fn give_up(&mut self, job: &mut Job, index: usize, error: &str, now: u64) -> Completion {
+        if self.live_lease(&job.id, index, now).is_some() {
+            return Completion::default();
+        }
+        self.leases
+            .retain(|lease| !(lease.job == job.id && lease.track == index));
+        let Some(task) = job.tracks.get_mut(index) else {
+            return Completion::default();
+        };
+        if task.state.terminal() {
+            return Completion::default();
+        }
+        task.state = TaskState::Failed;
+        task.error = Some(error.to_owned());
+        job.touched_at = now;
+        Completion {
+            retry: false,
+            notify: self.settle(job, now),
+        }
+    }
+
+    /// Record asset results, given in the job's asset order.
+    pub fn complete_assets(
+        &mut self,
+        job: &mut Job,
+        results: Vec<Result<StoredFile, String>>,
+        now: u64,
+    ) -> bool {
+        for (asset, result) in job.assets.iter_mut().zip(results) {
+            if asset.state.terminal() {
+                continue;
+            }
+            match result {
+                Ok(file) => {
+                    asset.state = TaskState::Done;
+                    asset.file = Some(file);
+                }
+                Err(error) => {
+                    asset.state = TaskState::Failed;
+                    asset.error = Some(error);
+                }
+            }
+        }
+        job.touched_at = now;
+        self.settle(job, now)
+    }
+
+    /// Fail whatever has not finished (for example when the queue refused the messages).
+    /// Running transfers keep their leases (and account slots) until they finish or expire.
+    pub fn abandon(&mut self, job: &mut Job, error: &str, now: u64) -> bool {
+        let error = Some(error.to_owned());
+        for track in job
+            .tracks
+            .iter_mut()
+            .filter(|track| !track.state.terminal())
+        {
+            track.state = TaskState::Failed;
+            track.error.clone_from(&error);
+        }
+        for asset in job
+            .assets
+            .iter_mut()
+            .filter(|asset| !asset.state.terminal())
+        {
+            asset.state = TaskState::Failed;
+            asset.error.clone_from(&error);
+        }
+        self.settle(job, now)
+    }
+
+    /// Claim the next callback attempt so concurrent deliveries never both send.
+    pub fn claim_callback(&mut self, job: &mut Job, now: u64) -> Claim {
+        let callback = &mut job.callback;
+        if callback.state != CallbackState::Pending {
+            return Claim::Drop;
+        }
+        if let Some(until) = callback.claimed_until.filter(|&until| until > now) {
+            return Claim::Later(seconds_until(until, now));
+        }
+        // Allow a little early arrival from queue delay rounding.
+        if let Some(due) = callback.next_at.filter(|&due| due > now + 5_000) {
+            return Claim::Later(seconds_until(due, now));
+        }
+        self.next_token += 1;
+        callback.claimed_until = Some(now + CALLBACK_CLAIM_MS);
+        callback.claim_token = Some(self.next_token);
+        Claim::Go {
+            token: self.next_token,
+        }
+    }
+
+    /// Record a claimed callback attempt and say what to do next.
+    pub fn record_callback(
+        &mut self,
+        job: &mut Job,
+        token: u64,
+        status: Option<u16>,
+        now: u64,
+    ) -> CallbackNext {
+        let callback = &mut job.callback;
+        if callback.state != CallbackState::Pending || callback.claim_token != Some(token) {
+            // A delivery whose claim expired and was taken over must not record anything.
+            return CallbackNext::Stop;
+        }
+        callback.claim_token = None;
+        callback.attempts += 1;
+        callback.last_status = status;
+        callback.at = Some(now);
+        callback.claimed_until = None;
+        let next = if status.is_some_and(|status| (200..300).contains(&status)) {
+            callback.state = CallbackState::Delivered;
+            CallbackNext::Stop
+        } else if callback.attempts >= CALLBACK_ATTEMPTS
+            // Redirects and 4xx other than 408/429 mean the receiver rejected the request itself.
+            || status.is_some_and(|status| (300..500).contains(&status) && status != 408 && status != 429)
+        {
+            callback.state = CallbackState::Failed;
+            CallbackNext::Stop
+        } else {
+            let delay_seconds = callback_delay(callback.attempts);
+            callback.next_at = Some(now + u64::from(delay_seconds) * 1_000);
+            CallbackNext::Retry { delay_seconds }
+        };
+        if next == CallbackNext::Stop {
+            self.callbacks.retain(|id| id != &job.id);
+        }
+        next
+    }
+
+    /// Find work that was lost (queue messages dropped or never sent) and decide what to resend.
+    /// Jobs open past [`STALE_JOB_MS`] are failed instead.
+    pub fn reconcile(&mut self, job: &mut Job, now: u64) -> Reconcile {
+        let mut plan = Reconcile::default();
+        if job.finished_at.is_none() {
+            if now.saturating_sub(job.created_at) >= STALE_JOB_MS {
+                plan.callback = self.abandon(job, "job_stalled", now);
+                return plan;
+            }
+            let leased = self
+                .leases
+                .iter()
+                .any(|lease| lease.job == job.id && lease.until > now);
+            if !leased && now.saturating_sub(job.touched_at) >= REDISPATCH_MS {
+                job.touched_at = now;
+                plan.tracks = job
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, track)| !track.state.terminal())
+                    .map(|(index, _)| index)
+                    .collect();
+                plan.assets = job.assets.iter().any(|asset| !asset.state.terminal());
+            }
+        } else if job.callback.state == CallbackState::Pending {
+            let claimed = job.callback.claimed_until.is_some_and(|until| until > now);
+            let overdue = job
+                .callback
+                .next_at
+                .is_none_or(|due| now >= due + CALLBACK_REDRIVE_MS);
+            if !claimed && overdue {
+                job.callback.next_at = Some(now);
+                plan.callback = true;
+            }
+        } else {
+            self.callbacks.retain(|id| id != &job.id);
+        }
+        plan
+    }
+
+    /// Close a finished job once: free its key slot and arm its callback.
+    fn settle(&mut self, job: &mut Job, now: u64) -> bool {
+        if job.finished_at.is_some() || !job.is_terminal() {
+            return false;
+        }
+        job.finished_at = Some(now);
+        if let Some(active) = self.active.get_mut(&job.key) {
+            active.retain(|open| open.id != job.id);
+            if active.is_empty() {
+                self.active.remove(&job.key);
+            }
+        }
+        if job.callback_url.is_some() {
+            job.callback.state = CallbackState::Pending;
+            job.callback.next_at = Some(now);
+            self.callbacks.push(job.id.clone());
+            return true;
+        }
+        false
+    }
+}
+
+fn seconds_until(time: u64, now: u64) -> u32 {
+    u32::try_from(time.saturating_sub(now).div_ceil(1_000))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CreateRequest, JobKind, Plan, PlannedTrack};
+    use super::*;
+
+    fn job(id: &str, tracks: u32, callback: bool) -> Job {
+        let request = CreateRequest {
+            kind: JobKind::Album,
+            id: "a1".into(),
+            quality: 27,
+            callback_url: callback.then(|| "https://hooks.example/done".into()),
+        };
+        let plan = Plan {
+            title: Some("Synthetic".into()),
+            upc: Some("0035100000000".into()),
+            tracks: (1..=tracks)
+                .map(|number| PlannedTrack {
+                    track_id: format!("{number}"),
+                    disc: 1,
+                    number,
+                    title: None,
+                    isrc: None,
+                })
+                .collect(),
+            assets: vec![(AssetKind::Cover, "https://images.example/c.jpg".into())],
+        };
+        Job::new(id.into(), "owner".into(), &request, plan, 0)
+    }
+
+    fn stored(name: &str) -> Outcome {
+        Outcome::Stored(StoredFile {
+            name: name.into(),
+            bytes: 10,
+            content_type: "audio/flac".into(),
+            format_id: Some(27),
+        })
+    }
+
+    fn cover() -> Vec<Result<StoredFile, String>> {
+        vec![Ok(StoredFile {
+            name: "cover.jpg".into(),
+            bytes: 5,
+            content_type: "image/jpeg".into(),
+            format_id: None,
+        })]
+    }
+
+    fn go(meta: &mut Meta, job: &mut Job, index: usize, now: u64) -> u64 {
+        match meta.acquire(job, index, 4, now) {
+            Acquire::Go { token } => token,
+            other => panic!("expected a slot, got {other:?}"),
+        }
+    }
+
+    fn failure(retryable: bool) -> Outcome {
+        Outcome::Failed {
+            error: "upstream_error".into(),
+            retryable,
+        }
+    }
+
+    #[test]
+    fn per_key_cap_admits_one_job_until_it_finishes() {
+        let mut meta = Meta::default();
+        let mut first = job("j1", 1, false);
+        let second = job("j2", 1, false);
+        assert_eq!(meta.admit(&first, 1, 0), Admission::Admitted);
+        assert_eq!(meta.admit(&second, 1, 0), Admission::Busy { in_flight: 1 });
+        let token = go(&mut meta, &mut first, 0, 2_000);
+        meta.complete(&mut first, 0, token, stored("01-01.flac"), 3_000);
+        assert!(!first.is_terminal());
+        meta.complete_assets(&mut first, cover(), 3_500);
+        assert_eq!(first.status(), JobStatus::Done);
+        assert_eq!(first.finished_at, Some(3_500));
+        assert_eq!(meta.admit(&second, 1, 0), Admission::Admitted);
+        // A job whose messages were lost stops blocking its key after a while.
+        let third = job("j3", 1, false);
+        assert_eq!(meta.admit(&third, 1, 0), Admission::Busy { in_flight: 1 });
+        assert_eq!(meta.admit(&third, 1, STALE_JOB_MS), Admission::Admitted);
+    }
+
+    #[test]
+    fn direct_downloads_share_the_account_cap_with_job_transfers() {
+        let mut meta = Meta::default();
+        let mut job = job("a", 2, false);
+        assert!(matches!(
+            meta.acquire(&mut job, 0, 2, 0),
+            Acquire::Go { .. }
+        ));
+        let direct = meta.acquire_direct(2, 0).expect("one slot left");
+        assert_eq!(meta.acquire_direct(2, 0), None);
+        assert_eq!(meta.acquire(&mut job, 1, 2, 0), Acquire::Wait);
+        // Releasing a job token as if it were direct frees nothing.
+        meta.release_direct(direct + 100);
+        assert_eq!(meta.in_flight(), 2);
+        meta.release_direct(direct);
+        assert!(matches!(
+            meta.acquire(&mut job, 1, 2, 0),
+            Acquire::Go { .. }
+        ));
+        // A never-released direct slot expires with its lease.
+        let mut meta = Meta::default();
+        meta.acquire_direct(1, 0).unwrap();
+        assert_eq!(meta.acquire_direct(1, LEASE_MS - 1), None);
+        assert!(meta.acquire_direct(1, LEASE_MS).is_some());
+    }
+
+    #[test]
+    fn account_cap_limits_parallel_transfers_and_expired_leases_free_slots() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 6, false);
+        meta.admit(&album, 1, 0);
+        let tokens: Vec<_> = (0..4)
+            .map(|index| go(&mut meta, &mut album, index, 0))
+            .collect();
+        assert_eq!(meta.in_flight(), 4);
+        assert_eq!(meta.acquire(&mut album, 4, 4, 0), Acquire::Wait);
+        // A duplicate delivery of a running track waits instead of running twice.
+        assert_eq!(meta.acquire(&mut album, 0, 8, 0), Acquire::Wait);
+        meta.complete(&mut album, 1, tokens[1], stored("01-02.flac"), 10);
+        go(&mut meta, &mut album, 4, 20);
+        assert_eq!(meta.acquire(&mut album, 1, 4, 20), Acquire::Skip);
+        // Leases from a crashed consumer expire.
+        go(&mut meta, &mut album, 5, LEASE_MS + 1);
+        assert_eq!(meta.in_flight(), 2);
+        assert_eq!(album.status(), JobStatus::Running);
+    }
+
+    #[test]
+    fn a_stale_delivery_cannot_complete_a_track_another_delivery_holds() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 1, false);
+        meta.admit(&album, 1, 0);
+        let first = go(&mut meta, &mut album, 0, 0);
+        // The first delivery stalls past its lease; a redelivery takes the track over.
+        let second = go(&mut meta, &mut album, 0, LEASE_MS + 1);
+        let ignored = meta.complete(&mut album, 0, first, failure(false), LEASE_MS + 2);
+        assert_eq!(ignored, Completion::default());
+        assert_eq!(album.tracks[0].state, TaskState::Running);
+        assert_eq!(meta.in_flight(), 1);
+        meta.complete(&mut album, 0, second, stored("01-01.flac"), LEASE_MS + 3);
+        assert_eq!(album.tracks[0].state, TaskState::Done);
+        assert_eq!(meta.in_flight(), 0);
+    }
+
+    #[test]
+    fn giving_up_never_touches_a_running_transfer() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 2, false);
+        meta.admit(&album, 1, 0);
+        go(&mut meta, &mut album, 0, 0);
+        assert_eq!(
+            meta.give_up(&mut album, 0, "wait_exhausted", 1),
+            Completion::default()
+        );
+        assert_eq!(album.tracks[0].state, TaskState::Running);
+        assert_eq!(meta.in_flight(), 1);
+        meta.give_up(&mut album, 1, "wait_exhausted", 1);
+        assert_eq!(album.tracks[1].state, TaskState::Failed);
+        assert_eq!(meta.in_flight(), 1);
+    }
+
+    #[test]
+    fn failures_retry_then_fail_and_mixed_results_are_partial() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 2, true);
+        meta.admit(&album, 1, 0);
+        for attempt in 1..MAX_ATTEMPTS {
+            let token = go(&mut meta, &mut album, 0, 0);
+            let completion = meta.complete(&mut album, 0, token, failure(true), 0);
+            assert!(completion.retry, "attempt {attempt}");
+        }
+        let token = go(&mut meta, &mut album, 0, 0);
+        assert!(!meta.complete(&mut album, 0, token, failure(true), 0).retry);
+        assert_eq!(album.tracks[0].state, TaskState::Failed);
+        let token = go(&mut meta, &mut album, 1, 0);
+        meta.complete(&mut album, 1, token, stored("01-02.flac"), 0);
+        assert!(meta.complete_assets(&mut album, vec![Err("cover_unavailable".into())], 9));
+        assert_eq!(album.status(), JobStatus::Partial);
+        assert_eq!(album.callback.state, CallbackState::Pending);
+        assert_eq!(meta.callbacks, vec!["j1".to_owned()]);
+        // Settling twice never re-arms the callback.
+        assert!(
+            !meta
+                .complete(&mut album, 1, token, stored("01-02.flac"), 10)
+                .notify
+        );
+        assert!(meta.active.is_empty());
+    }
+
+    #[test]
+    fn restricted_tracks_fail_without_retry_and_abandon_fails_the_rest() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 3, false);
+        meta.admit(&album, 1, 0);
+        let token = go(&mut meta, &mut album, 0, 0);
+        assert!(!meta.complete(&mut album, 0, token, failure(false), 0).retry);
+        go(&mut meta, &mut album, 1, 0);
+        assert!(!meta.abandon(&mut album, "queue_unavailable", 5));
+        assert_eq!(album.status(), JobStatus::Failed);
+        // The running transfer keeps its slot until it reports back.
+        assert_eq!(meta.in_flight(), 1);
+        assert!(meta.active.is_empty());
+    }
+
+    fn claim(meta: &mut Meta, job: &mut Job, now: u64) -> u64 {
+        match meta.claim_callback(job, now) {
+            Claim::Go { token } => token,
+            other => panic!("expected a claim, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn callbacks_are_claimed_once_and_retried_with_backoff() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 1, true);
+        meta.admit(&album, 1, 0);
+        let token = go(&mut meta, &mut album, 0, 0);
+        meta.complete(&mut album, 0, token, stored("01-01.flac"), 0);
+        assert!(meta.complete_assets(&mut album, cover(), 0));
+        let first = claim(&mut meta, &mut album, 0);
+        // A duplicate delivery waits for the claim instead of sending twice.
+        assert_eq!(meta.claim_callback(&mut album, 1_000), Claim::Later(59));
+        assert_eq!(
+            meta.record_callback(&mut album, first, Some(503), 2_000),
+            CallbackNext::Retry { delay_seconds: 60 }
+        );
+        assert_eq!(meta.claim_callback(&mut album, 3_000), Claim::Later(59));
+        let second = claim(&mut meta, &mut album, 62_000);
+        assert_eq!(
+            meta.record_callback(&mut album, second, Some(204), 63_000),
+            CallbackNext::Stop
+        );
+        assert_eq!(album.callback.state, CallbackState::Delivered);
+        assert_eq!(album.callback.attempts, 2);
+        assert!(meta.callbacks.is_empty());
+        assert_eq!(meta.claim_callback(&mut album, 70_000), Claim::Drop);
+
+        let mut rejected = job("j2", 1, true);
+        rejected.callback.state = CallbackState::Pending;
+        let token = claim(&mut meta, &mut rejected, 0);
+        assert_eq!(
+            meta.record_callback(&mut rejected, token, Some(401), 0),
+            CallbackNext::Stop
+        );
+        assert_eq!(rejected.callback.state, CallbackState::Failed);
+        assert_eq!(callback_delay(20), 3_600);
+    }
+
+    #[test]
+    fn a_late_callback_result_cannot_override_the_delivery_that_took_over() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 1, true);
+        album.callback.state = CallbackState::Pending;
+        let stale = claim(&mut meta, &mut album, 0);
+        // The first claim expires; a second delivery takes over and succeeds.
+        let current = claim(&mut meta, &mut album, CALLBACK_CLAIM_MS + 1);
+        assert_eq!(
+            meta.record_callback(&mut album, stale, Some(500), CALLBACK_CLAIM_MS + 2),
+            CallbackNext::Stop
+        );
+        assert_eq!(album.callback.state, CallbackState::Pending);
+        assert_eq!(album.callback.attempts, 0);
+        meta.record_callback(&mut album, current, Some(200), CALLBACK_CLAIM_MS + 3);
+        assert_eq!(album.callback.state, CallbackState::Delivered);
+    }
+
+    #[test]
+    fn a_stale_token_cannot_spend_the_retry_budget_after_the_holder_released() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 1, false);
+        meta.admit(&album, 1, 0);
+        let stale = go(&mut meta, &mut album, 0, 0);
+        let current = go(&mut meta, &mut album, 0, LEASE_MS + 1);
+        meta.complete(&mut album, 0, current, failure(true), LEASE_MS + 2);
+        assert_eq!(album.tracks[0].attempts, 1);
+        // The holder released its lease; the older delivery's result is still ignored.
+        let ignored = meta.complete(&mut album, 0, stale, failure(true), LEASE_MS + 3);
+        assert_eq!(ignored, Completion::default());
+        assert_eq!(album.tracks[0].attempts, 1);
+    }
+
+    #[test]
+    fn abandoning_keeps_running_transfers_on_the_account_cap() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 2, false);
+        meta.admit(&album, 1, 0);
+        let token = go(&mut meta, &mut album, 0, 0);
+        meta.abandon(&mut album, "queue_unavailable", 1);
+        assert_eq!(meta.in_flight(), 1);
+        let mut other = job("j2", 1, false);
+        meta.admit(&other, 1, 2);
+        assert_eq!(meta.acquire(&mut other, 0, 1, 2), Acquire::Wait);
+        meta.complete(&mut album, 0, token, stored("01-01.flac"), 3);
+        assert_eq!(meta.in_flight(), 0);
+        assert_eq!(album.tracks[0].state, TaskState::Failed);
+    }
+
+    #[test]
+    fn admission_keeps_stale_jobs_indexed_for_reconciliation() {
+        let mut meta = Meta::default();
+        let mut old = job("j1", 1, true);
+        meta.admit(&old, 1, 0);
+        let fresh = job("j2", 1, false);
+        assert_eq!(meta.admit(&fresh, 1, STALE_JOB_MS), Admission::Admitted);
+        assert!(meta.watched().contains(&"j1".to_owned()));
+        let plan = meta.reconcile(&mut old, STALE_JOB_MS + 1);
+        assert!(plan.callback);
+        assert_eq!(old.status(), JobStatus::Failed);
+        assert!(meta.callbacks.contains(&"j1".to_owned()));
+    }
+
+    #[test]
+    fn reconcile_resends_lost_work_and_fails_stalled_jobs() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 3, true);
+        meta.admit(&album, 1, 0);
+        let token = go(&mut meta, &mut album, 0, 0);
+        meta.complete(&mut album, 0, token, stored("01-01.flac"), 0);
+        go(&mut meta, &mut album, 1, 0);
+        // Nothing to resend while there is recent activity or a live lease.
+        assert_eq!(meta.reconcile(&mut album, 10), Reconcile::default());
+        assert_eq!(
+            meta.reconcile(&mut album, LEASE_MS - 1),
+            Reconcile::default()
+        );
+        // Lease expired and no activity: resend every unfinished track and the assets.
+        let plan = meta.reconcile(&mut album, LEASE_MS + REDISPATCH_MS);
+        assert_eq!(plan.tracks, vec![1, 2]);
+        assert!(plan.assets);
+        assert_eq!(album.touched_at, LEASE_MS + REDISPATCH_MS);
+        // Past the stale limit the job fails and its callback is armed.
+        let plan = meta.reconcile(&mut album, STALE_JOB_MS);
+        assert!(plan.callback && plan.tracks.is_empty());
+        assert_eq!(album.status(), JobStatus::Partial);
+        assert!(meta.active.is_empty());
+        // A callback whose message was lost is redriven once it is overdue.
+        assert_eq!(
+            meta.reconcile(&mut album, STALE_JOB_MS + 1),
+            Reconcile::default()
+        );
+        let plan = meta.reconcile(&mut album, STALE_JOB_MS + CALLBACK_REDRIVE_MS);
+        assert!(plan.callback);
+        assert_eq!(meta.watched(), vec!["j1".to_owned()]);
+    }
+
+    #[test]
+    fn duplicate_track_numbers_get_unique_names() {
+        let request = CreateRequest {
+            kind: JobKind::Album,
+            id: "a1".into(),
+            quality: 27,
+            callback_url: None,
+        };
+        let track = |number| PlannedTrack {
+            track_id: "1".into(),
+            disc: 1,
+            number,
+            title: None,
+            isrc: None,
+        };
+        let plan = Plan {
+            title: None,
+            upc: None,
+            tracks: vec![track(1), track(1), track(0)],
+            assets: vec![
+                (AssetKind::Booklet, "https://x/1.pdf".into()),
+                (AssetKind::Booklet, "https://x/2.pdf".into()),
+            ],
+        };
+        let job = Job::new("j".into(), "owner".into(), &request, plan, 0);
+        let stems: Vec<_> = job.tracks.iter().map(|track| track.stem.as_str()).collect();
+        assert_eq!(stems, ["01-01", "track-002", "track-003"]);
+        assert_eq!(job.assets[1].name, "booklet-2.pdf");
+        assert_eq!(job.status(), JobStatus::Queued);
+        assert_eq!(job.detail()["callback"], Value::Null);
+    }
+}

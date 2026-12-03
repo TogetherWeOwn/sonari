@@ -5,6 +5,8 @@ use catalog_core::resolve::{resolve_url, valid_id, CatalogRef, Kind};
 use worker::Url;
 
 use crate::meta::{isrc, search_term, Endpoint};
+pub use catalog_core::jobs::Access;
+
 use crate::ApiError;
 
 #[derive(Clone, Copy)]
@@ -21,6 +23,10 @@ pub enum Route<'a> {
     SessionStatus,
     Meta(Endpoint<'a>),
     Match,
+    Jobs,
+    Job(&'a str),
+    JobFiles(&'a str),
+    JobFile(&'a str, &'a str),
     Unknown,
 }
 
@@ -42,6 +48,10 @@ impl<'a> Route<'a> {
             ["", "v1", "artists", id, "albums"] => Self::ArtistReleases(id),
             ["", "v1", "tracks", id, "file"] => Self::TrackFile(id),
             ["", "v1", "tracks", id, "download"] => Self::TrackDownload(id),
+            ["", "v1", "jobs"] => Self::Jobs,
+            ["", "v1", "jobs", id] => Self::Job(id),
+            ["", "v1", "jobs", id, "files"] => Self::JobFiles(id),
+            ["", "v1", "jobs", id, "files", name] => Self::JobFile(id, name),
             ["", "v1", collection, id] => match *collection {
                 "albums" => Self::Entity(Kind::Album, id),
                 "tracks" => Self::Entity(Kind::Track, id),
@@ -73,14 +83,31 @@ impl<'a> Route<'a> {
             Self::SessionStatus => "/v1/session/status",
             Self::Meta(endpoint) => endpoint.name(),
             Self::Match => "/v1/match",
+            Self::Jobs => "/v1/jobs",
+            Self::Job(_) => "/v1/jobs/:id",
+            Self::JobFiles(_) => "/v1/jobs/:id/files",
+            Self::JobFile(..) => "/v1/jobs/:id/files/:name",
         }
     }
 
-    pub fn requires_owner(self) -> bool {
+    pub fn access(self) -> Access {
         match self {
-            Self::SessionStatus | Self::TrackFile(_) | Self::TrackDownload(_) => true,
-            Self::Meta(endpoint) => endpoint.owner_only(),
-            _ => false,
+            Self::SessionStatus => Access::Owner,
+            Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
+            Self::TrackFile(_)
+            | Self::TrackDownload(_)
+            | Self::Jobs
+            | Self::Job(_)
+            | Self::JobFiles(_)
+            | Self::JobFile(..) => Access::Download,
+            _ => Access::Catalog,
+        }
+    }
+
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::Jobs => "POST",
+            _ => "GET",
         }
     }
 
@@ -168,6 +195,10 @@ impl<'a> Route<'a> {
             | Self::TrackFile(_)
             | Self::Match
             | Self::TrackDownload(_)
+            | Self::Jobs
+            | Self::Job(_)
+            | Self::JobFiles(_)
+            | Self::JobFile(..)
             | Self::Unknown => return Err(ApiError::NOT_FOUND),
         };
         Ok((call, resolved))
@@ -301,5 +332,36 @@ impl Call {
                 .append_pair("window", &format!("{offset}-{limit}"));
         }
         key.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Access, Route};
+
+    #[test]
+    fn job_routes_need_the_download_scope() {
+        let cases = [
+            ("/v1/jobs", "/v1/jobs", "POST"),
+            ("/v1/jobs/abc", "/v1/jobs/:id", "GET"),
+            ("/v1/jobs/abc/files", "/v1/jobs/:id/files", "GET"),
+            (
+                "/v1/jobs/abc/files/01-01.flac",
+                "/v1/jobs/:id/files/:name",
+                "GET",
+            ),
+        ];
+        for (path, name, method) in cases {
+            let route = Route::from_path(path);
+            assert_eq!(route.name(), name);
+            assert_eq!(route.access(), Access::Download, "{path}");
+            assert_eq!(route.method(), method);
+        }
+        assert_eq!(
+            Route::from_path("/v1/session/status").access(),
+            Access::Owner
+        );
+        assert_eq!(Route::from_path("/v1/albums/1").access(), Access::Catalog);
+        assert_eq!(Route::from_path("/v1/jobs/a/files/b/c").name(), "unmatched");
     }
 }

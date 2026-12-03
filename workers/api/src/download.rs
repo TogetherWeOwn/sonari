@@ -22,6 +22,7 @@ pub(crate) async fn route(
     id: &str,
     url: &Url,
     log: &mut RequestLog,
+    slot: crate::jobs::TransferSlot,
 ) -> Result<Response, ApiError> {
     let track_id = id
         .bytes()
@@ -39,17 +40,12 @@ pub(crate) async fn route(
         _ => return Err(ApiError::bad("invalid_quality")),
     };
     let started = now_ms();
-    let (file, metadata) = future::join(
-        track_file::resolve(env, track_id, quality),
-        metadata(env, id, &query),
-    )
-    .await;
-    let (file, (track, mut tags)) = (file?, metadata?);
-    tags.cover = cover(&track).await;
-    let source = open_file(file.url.expose()).await?;
-    let (format, body) = start(source, tags).await?;
+    let tagged = tagged(env, track_id, quality, &query).await?;
+    let (track, format, body) = (tagged.track, tagged.format, tagged.body);
     log.upstream_ms = now_ms().saturating_sub(started);
 
+    // The slot is held until the body ends, then released; an abandoned stream drops it.
+    let body = holding(body, slot);
     let mut response = Response::from_stream(body).map_err(|_| ApiError::INTERNAL)?;
     let headers = response.headers_mut();
     headers
@@ -60,9 +56,43 @@ pub(crate) async fn route(
                 &disposition(&track, track_id, format),
             )
         })
-        .and_then(|_| headers.set("X-Format-Id", &file.format_id.to_string()))
+        .and_then(|_| headers.set("X-Format-Id", &tagged.format_id.to_string()))
         .map_err(|_| ApiError::INTERNAL)?;
     Ok(response)
+}
+
+/// A track resolved through the owner session and streamed through the tagger.
+pub(crate) struct TaggedFile<S> {
+    pub track: Track,
+    pub format: Format,
+    pub format_id: u8,
+    pub body: S,
+}
+
+/// Resolve the signed file and the track's tags, then start the tagged stream. Shared by the
+/// download route and download jobs.
+pub(crate) async fn tagged(
+    env: &Env,
+    track_id: u64,
+    quality: u8,
+    query: &Query,
+) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
+    let id = track_id.to_string();
+    let (file, metadata) = future::join(
+        track_file::resolve(env, track_id, quality),
+        metadata(env, &id, query),
+    )
+    .await;
+    let (file, (track, mut tags)) = (file?, metadata?);
+    tags.cover = cover(&track).await;
+    let source = open_file(file.url.expose()).await?;
+    let (format, body) = start(source, tags).await?;
+    Ok(TaggedFile {
+        track,
+        format,
+        format_id: file.format_id,
+        body,
+    })
 }
 
 async fn metadata(env: &Env, id: &str, query: &Query) -> Result<(Track, Tags), ApiError> {
@@ -145,6 +175,40 @@ async fn open_file(
     let expected = declared_length(&response);
     let body = body_stream(&response).map_err(|_| file_unavailable())?;
     Ok(Box::pin(checked(body, expected)))
+}
+
+/// Passes `source` through, releasing `slot` once it ends or fails.
+fn holding<S>(
+    source: S,
+    slot: crate::jobs::TransferSlot,
+) -> impl Stream<Item = worker::Result<Vec<u8>>>
+where
+    S: Stream<Item = worker::Result<Vec<u8>>>,
+{
+    stream::unfold(Some((Box::pin(source), slot)), |state| async move {
+        let (mut source, slot) = state?;
+        match source.next().await {
+            Some(Ok(chunk)) => Some((Ok(chunk), Some((source, slot)))),
+            Some(Err(error)) => {
+                slot.release().await;
+                Some((Err(error), None))
+            }
+            None => {
+                slot.release().await;
+                None
+            }
+        }
+    })
+}
+
+/// The body of `response` as chunks that end in an error, never a clean end, when the
+/// upstream read is aborted or falls short of the declared length.
+pub(crate) fn whole_body(
+    response: &Response,
+) -> Option<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin> {
+    let expected = declared_length(response);
+    let body = body_stream(response).ok()?;
+    Some(Box::pin(checked(body, expected)))
 }
 
 /// The response body as chunks. Unlike `Response::stream`, an aborted read stays an error
@@ -436,32 +500,26 @@ mod tests {
     #[test]
     fn download_routes_answer_only_the_owner_key() {
         let readers = r#"["reader-key"]"#;
+        let policies = catalog_core::jobs::Policies::parse(None).unwrap();
+        let authorize = |header, access| {
+            crate::authorize(header, "owner-key", readers, &policies, access).map(|_| ())
+        };
         let catalog = Route::from_path("/v1/tracks/123");
-        assert!(crate::authorize(
-            Some("Bearer reader-key"),
-            "owner-key",
-            readers,
-            catalog.requires_owner()
-        )
-        .is_ok());
+        assert!(authorize(Some("Bearer reader-key"), catalog.access()).is_ok());
         for path in ["/v1/tracks/123/download", "/v1/tracks/123/file"] {
-            let route = Route::from_path(path);
-            let owner_only = route.requires_owner();
+            let access = Route::from_path(path).access();
             for header in [
                 None,
                 Some("Bearer reader-key"),
                 Some("Bearer other"),
                 Some("reader-key"),
             ] {
-                let Err(error) = crate::authorize(header, "owner-key", readers, owner_only) else {
+                let Err(error) = authorize(header, access) else {
                     panic!("{path} accepted {header:?}")
                 };
                 assert_eq!((error.status, error.code), (403, "forbidden"), "{path}");
             }
-            assert!(
-                crate::authorize(Some("Bearer owner-key"), "owner-key", readers, owner_only)
-                    .is_ok()
-            );
+            assert!(authorize(Some("Bearer owner-key"), access).is_ok());
         }
         assert_eq!(
             Route::from_path("/v1/tracks/123/download").name(),

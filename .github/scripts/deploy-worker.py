@@ -61,12 +61,14 @@ class SmokeUnreachable(Exception):
     pass
 
 
-def request(base_url, path, key=None):
+def request(base_url, path, key=None, method="GET", body=None):
     headers = {"Authorization": "Bearer " + key} if key is not None else {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     host = urllib.parse.urlsplit(base_url).netloc
     try:
         with closing(HTTPSConnection(host, timeout=30)) as connection:
-            connection.request("GET", path, headers=headers)
+            connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             status, body = response.status, response.read(MAX_RESPONSE_BYTES + 1)
     except (OSError, HTTPException, ValueError):
@@ -86,8 +88,10 @@ def request_id(response):
     return value if isinstance(value, str) and REQUEST_ID.fullmatch(value) else None
 
 
-def cloudflare(path):
-    """GET a Cloudflare API path on a fixed HTTPS host; redirects are failures."""
+def cloudflare(path, missing_ok=False):
+    """GET a Cloudflare API path on a fixed HTTPS host; redirects are failures.
+
+    With `missing_ok`, an HTTP 404 returns None instead of failing."""
     label = path.split("?")[0]
     headers = {"Authorization": "Bearer " + required("CLOUDFLARE_API_TOKEN")}
     try:
@@ -98,9 +102,94 @@ def cloudflare(path):
         value = json.loads(body) if status == 200 and len(body) <= MAX_RESPONSE_BYTES else None
     except (OSError, HTTPException, ValueError):
         raise SystemExit(f"Cloudflare check failed for {label}") from None
+    if missing_ok and status == 404:
+        return None
     if not isinstance(value, dict) or value.get("success") is not True:
         raise SystemExit(f"Cloudflare check failed for {label} (HTTP {status})")
     return value.get("result")
+
+
+def cloudflare_write(method, path, body):
+    """Send a JSON write to a Cloudflare API path; anything but success is fatal."""
+    label = path.split("?")[0]
+    headers = {
+        "Authorization": "Bearer " + required("CLOUDFLARE_API_TOKEN"),
+        "Content-Type": "application/json",
+    }
+    try:
+        with closing(HTTPSConnection("api.cloudflare.com", timeout=30)) as connection:
+            connection.request(method, "/client/v4" + path, body=json.dumps(body), headers=headers)
+            response = connection.getresponse()
+            status, reply = response.status, response.read(MAX_RESPONSE_BYTES + 1)
+        value = json.loads(reply) if len(reply) <= MAX_RESPONSE_BYTES else None
+    except (OSError, HTTPException, ValueError):
+        raise SystemExit(f"Cloudflare update failed for {label}") from None
+    if status != 200 or not isinstance(value, dict) or value.get("success") is not True:
+        codes = [
+            error.get("code") for error in (value or {}).get("errors", []) if isinstance(error, dict)
+        ]
+        raise SystemExit(f"Cloudflare update failed for {label} (HTTP {status}, codes {codes})")
+    return value.get("result")
+
+
+DAY = 86400
+# Private download bucket lifecycle (design section 4): scratch 1 day, cache 7 days, job outputs
+# 30 days, abandoned multipart uploads 1 day.
+LIFECYCLE = {
+    "rules": [
+        *(
+            {
+                "id": f"expire-{prefix.rstrip('/')}",
+                "enabled": True,
+                "conditions": {"prefix": prefix},
+                "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": days * DAY}},
+            }
+            for prefix, days in (("tmp/", 1), ("cache/", 7), ("jobs/", 30))
+        ),
+        {
+            "id": "abort-incomplete-uploads",
+            "enabled": True,
+            "conditions": {"prefix": ""},
+            "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": DAY}},
+        },
+    ]
+}
+
+
+def provision(config):
+    """Create the job bucket and queue when missing, apply lifecycle rules and prove the
+    bucket has no public r2.dev or custom-domain access (guardrail G2)."""
+    account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
+    for bucket in config.get("r2_buckets", []):
+        name = bucket["bucket_name"]
+        # Look the bucket up by name: account bucket listings are paginated.
+        if cloudflare(f"{account}/r2/buckets/{name}", missing_ok=True) is None:
+            cloudflare_write("POST", f"{account}/r2/buckets", {"name": name})
+        cloudflare_write("PUT", f"{account}/r2/buckets/{name}/lifecycle", LIFECYCLE)
+        managed = cloudflare(f"{account}/r2/buckets/{name}/domains/managed")
+        if not isinstance(managed, dict) or managed.get("enabled") is not False:
+            raise SystemExit(f"Bucket {name} has public r2.dev access")
+        custom = cloudflare(f"{account}/r2/buckets/{name}/domains/custom")
+        if not isinstance(custom, dict) or custom.get("domains"):
+            raise SystemExit(f"Bucket {name} has a custom domain")
+    queues = config.get("queues", {})
+    wanted = {
+        entry["queue"] for kind in ("producers", "consumers") for entry in queues.get(kind, [])
+    }
+    if wanted:
+        names = set()
+        for page in range(1, 101):
+            existing = cloudflare(f"{account}/queues?page={page}&per_page=100") or []
+            if not isinstance(existing, list):
+                raise SystemExit("Cloudflare queue listing is malformed")
+            names |= {queue.get("queue_name") for queue in existing if isinstance(queue, dict)}
+            if len(existing) < 100 or wanted <= names:
+                break
+        else:
+            raise SystemExit("Cloudflare queue listing did not end")
+        for name in sorted(wanted - names):
+            cloudflare_write("POST", f"{account}/queues", {"queue_name": name})
+    print(f"provisioned buckets={len(config.get('r2_buckets', []))} queues={len(wanted)}")
 
 
 def zone_id(hostname):
@@ -285,6 +374,20 @@ def smoke(base_url, owner, sha):
             raise SystemExit(f"Owner view authorization smoke failed (HTTP {status})")
     print(f"{base_url} {sha} session=200 non_owner=403")
 
+    job = '{"type":"album","id":"0"}'
+    for key in (None, "deploy-smoke-unknown-key"):
+        status, denied = request(base_url, "/v1/jobs", key, "POST", job)
+        if status != 403 or denied.get("error") != "forbidden":
+            raise SystemExit(f"Job authorization smoke failed (HTTP {status})")
+    missing = "/v1/jobs/00000000-0000-4000-8000-000000000000"
+    status, reply = request(base_url, missing, owner)
+    if status != 404 or reply.get("error") != "not_found":
+        raise SystemExit(f"Job ledger smoke failed (HTTP {status}, {reply.get('error')})")
+    status, reply = request(base_url, missing + "/files/01-01.flac", owner)
+    if status != 403 or reply.get("error") != "link_invalid_or_expired":
+        raise SystemExit(f"Job file link smoke failed (HTTP {status}, {reply.get('error')})")
+    print(f"{base_url} {sha} jobs=403/404 unsigned_link=403")
+
 
 def main():
     environment = sys.argv[1]
@@ -297,7 +400,16 @@ def main():
     secrets = {"OWNER_API_KEY": required("OWNER_API_KEY")}
     if not API_KEY.fullmatch(secrets["OWNER_API_KEY"]):
         raise SystemExit("OWNER_API_KEY must be 32-256 URL-safe characters")
-    for name in ("API_KEYS", "UPSTREAM_USER_AUTH_TOKEN"):
+    # Access secrets are always uploaded: an unset value deploys as empty, so removing a key or
+    # policy from CI revokes it instead of leaving the old Worker secret in place.
+    secrets["API_KEYS"] = os.environ.get("API_KEYS") or "[]"
+    secrets["KEY_POLICIES"] = os.environ.get("KEY_POLICIES") or "{}"
+    for name in (
+        "UPSTREAM_USER_AUTH_TOKEN",
+        "QOBUZ_USER_AUTH_TOKEN",
+        "QOBUZ_APP_ID",
+        "QOBUZ_APP_SECRET",
+    ):
         if value := os.environ.get(name):
             secrets[name] = value
     required("CLOUDFLARE_API_TOKEN")
@@ -309,6 +421,7 @@ def main():
     if hostname:
         # A stale route would serve the new version before the readback runs.
         check_ordinary_routes(config["name"], hostname)
+    provision(config)
     with tempfile.TemporaryDirectory() as temp:
         config_path = Path(temp, "wrangler.json")
         secrets_path = Path(temp, "secrets.json")
