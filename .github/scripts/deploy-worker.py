@@ -211,9 +211,12 @@ def check_ordinary_routes(name, hostname):
     over the Custom Domain, so either would bypass it.
     """
     account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
-    own = cloudflare(f"{account}/workers/scripts/{name}/routes")
-    if own != []:
-        raise SystemExit("Production Worker has an ordinary route")
+    # Before the first deploy the Worker does not exist and its routes lookup answers 403,
+    # not 404, so only a 404 from its settings proves there are no routes of its own.
+    if cloudflare(f"{account}/workers/scripts/{name}/settings", missing_ok=True) is not None:
+        own = cloudflare(f"{account}/workers/scripts/{name}/routes")
+        if own != []:
+            raise SystemExit("Production Worker has an ordinary route")
     for route in cloudflare(f"/zones/{zone_id(hostname)}/workers/routes") or []:
         pattern = route.get("pattern") if isinstance(route, dict) else None
         host = pattern.split("/", 1)[0] if isinstance(pattern, str) else None
