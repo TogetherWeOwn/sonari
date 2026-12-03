@@ -110,6 +110,11 @@ async fn handle(
     route: Route<'_>,
     log: &mut RequestLog,
 ) -> std::result::Result<Response, ApiError> {
+    // Only /health answers without a key, so unknown paths and methods reveal
+    // nothing about the API surface to anonymous callers.
+    if !matches!(route, Route::Health) {
+        authenticate(req, env, route.requires_owner()).await?;
+    }
     if matches!(route, Route::Unknown) {
         return Err(ApiError::NOT_FOUND);
     }
@@ -126,7 +131,6 @@ async fn handle(
         .map_err(|_| ApiError::INTERNAL);
     }
 
-    authenticate(req, env, route.requires_owner()).await?;
     if matches!(route, Route::SessionStatus) {
         let started = now_ms();
         let status = session::status(env).await;

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.parse
 
@@ -28,6 +29,8 @@ def worker_config(stage):
     if stage:
         config.update(staging)
         config.pop("triggers")
+    elif config.get("workers_dev") is not False or len(custom_domains(config)) != 1:
+        raise SystemExit("Production must serve only its custom domain")
     config["main"] = str(root / config["main"])
     config["find_additional_modules"] = True
     kv_id = required("CREDENTIALS_KV_ID")
@@ -36,6 +39,13 @@ def worker_config(stage):
     config["kv_namespaces"][0]["id"] = kv_id
     config["vars"]["DEPLOY_COMMIT"] = required("GITHUB_SHA")
     return config
+
+
+def custom_domains(config):
+    return [
+        route["pattern"] for route in config.get("routes", [])
+        if isinstance(route, dict) and route.get("custom_domain") is True
+    ]
 
 
 def request(base_url, path, key=None):
@@ -50,8 +60,24 @@ def request(base_url, path, key=None):
             return response.status, {}
 
 
+def health_check(base_url):
+    # A new custom domain can take a short while to issue its certificate.
+    for attempt in range(12):
+        if attempt:
+            time.sleep(10)
+        try:
+            status, health = request(base_url, "/health")
+        except OSError:
+            if attempt == 11:
+                raise
+            continue
+        if status == 200:
+            break
+    return status, health
+
+
 def smoke(base_url, owner, sha):
-    status, health = request(base_url, "/health")
+    status, health = health_check(base_url)
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
@@ -70,6 +96,12 @@ def smoke(base_url, owner, sha):
             f"catalog smoke failed (HTTP {status}, {failure})"
         )
     print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401 request_id={denied['request_id']}")
+
+    for path in ("/", "/docs", "/v1/search"):
+        status, denied = request(base_url, path)
+        if status != 401 or denied.get("error") != "unauthorized":
+            raise SystemExit(f"Anonymous {path} smoke failed (HTTP {status})")
+    print(f"{base_url} {sha} anonymous_routes=401")
 
     session_path = "/v1/session/status"
     for key in (None, "deploy-smoke-unknown-key"):
@@ -104,7 +136,8 @@ def main():
     required("CLOUDFLARE_API_TOKEN")
     required("CLOUDFLARE_ACCOUNT_ID")
     sha = config["vars"]["DEPLOY_COMMIT"]
-    base_url = f"https://{config['name']}.{subdomain}.workers.dev"
+    workers_dev_url = f"https://{config['name']}.{subdomain}.workers.dev"
+    base_url = workers_dev_url if environment == "staging" else f"https://{custom_domains(config)[0]}"
     with tempfile.TemporaryDirectory() as temp:
         config_path = Path(temp, "wrangler.json")
         secrets_path = Path(temp, "secrets.json")
@@ -122,6 +155,14 @@ def main():
             env=deploy_env,
         )
     smoke(base_url, secrets["OWNER_API_KEY"], sha)
+    if environment == "production":
+        try:
+            status, health = request(workers_dev_url, "/health")
+        except OSError:
+            status, health = None, {}
+        if status == 200 or health.get("ok") is True:
+            raise SystemExit("Production still answers on its workers.dev address")
+        print(f"{workers_dev_url} disabled (HTTP {status})")
 
 
 if __name__ == "__main__":
