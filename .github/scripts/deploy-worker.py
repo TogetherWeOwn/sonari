@@ -88,10 +88,14 @@ def request_id(response):
     return value if isinstance(value, str) and REQUEST_ID.fullmatch(value) else None
 
 
-def cloudflare(path, missing_ok=False):
+MISSING = object()
+
+
+def cloudflare(path, missing_ok=False, missing_code=None):
     """GET a Cloudflare API path on a fixed HTTPS host; redirects are failures.
 
-    With `missing_ok`, an HTTP 404 returns None instead of failing."""
+    With `missing_ok`, an HTTP 404 returns None instead of failing. With `missing_code`,
+    only an HTTP 404 carrying that Cloudflare error code returns MISSING."""
     label = path.split("?")[0]
     headers = {"Authorization": "Bearer " + required("CLOUDFLARE_API_TOKEN")}
     try:
@@ -99,12 +103,21 @@ def cloudflare(path, missing_ok=False):
             connection.request("GET", "/client/v4" + path, headers=headers)
             response = connection.getresponse()
             status, body = response.status, response.read(MAX_RESPONSE_BYTES + 1)
-        value = json.loads(body) if status == 200 and len(body) <= MAX_RESPONSE_BYTES else None
     except (OSError, HTTPException, ValueError):
         raise SystemExit(f"Cloudflare check failed for {label}") from None
     if missing_ok and status == 404:
         return None
-    if not isinstance(value, dict) or value.get("success") is not True:
+    try:
+        value = json.loads(body) if len(body) <= MAX_RESPONSE_BYTES else None
+    except ValueError:
+        value = None
+    if missing_code is not None and status == 404 and isinstance(value, dict):
+        errors = value.get("errors")
+        if isinstance(errors, list) and any(
+            isinstance(error, dict) and error.get("code") == missing_code for error in errors
+        ):
+            return MISSING
+    if status != 200 or not isinstance(value, dict) or value.get("success") is not True:
         raise SystemExit(f"Cloudflare check failed for {label} (HTTP {status})")
     return value.get("result")
 
@@ -203,7 +216,10 @@ def zone_id(hostname):
     raise SystemExit("Production hostname has no zone")
 
 
-def check_ordinary_routes(name, hostname):
+SCRIPT_NOT_FOUND = 10007
+
+
+def check_ordinary_routes(name, hostname, deployed):
     """Fail unless the Custom Domain alone serves the hostname and the Worker.
 
     Wrangler does not remove ordinary routes when the config holds only a
@@ -211,9 +227,16 @@ def check_ordinary_routes(name, hostname):
     over the Custom Domain, so either would bypass it.
     """
     account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
-    own = cloudflare(f"{account}/workers/scripts/{name}/routes")
-    if own != []:
-        raise SystemExit("Production Worker has an ordinary route")
+    # Before the first deploy the Worker does not exist and its routes lookup answers 403, so
+    # only Cloudflare's "script not found" on its settings skips its own routes. After a
+    # deploy the Worker must exist and its routes are always read.
+    exists = deployed or cloudflare(
+        f"{account}/workers/scripts/{name}/settings", missing_code=SCRIPT_NOT_FOUND
+    ) is not MISSING
+    if exists:
+        own = cloudflare(f"{account}/workers/scripts/{name}/routes")
+        if own != []:
+            raise SystemExit("Production Worker has an ordinary route")
     for route in cloudflare(f"/zones/{zone_id(hostname)}/workers/routes") or []:
         pattern = route.get("pattern") if isinstance(route, dict) else None
         host = pattern.split("/", 1)[0] if isinstance(pattern, str) else None
@@ -237,7 +260,7 @@ def verify_production_routing(name, hostname):
         or domains[0].get("previews_enabled") is not False
     ):
         raise SystemExit("Production must have exactly its approved custom domain")
-    check_ordinary_routes(name, hostname)
+    check_ordinary_routes(name, hostname, deployed=True)
     print(f"{hostname} is the only route to {name}; workers.dev=off previews=off")
 
 
@@ -420,7 +443,7 @@ def main():
     base_url = f"https://{hostname}" if hostname else workers_dev_url
     if hostname:
         # A stale route would serve the new version before the readback runs.
-        check_ordinary_routes(config["name"], hostname)
+        check_ordinary_routes(config["name"], hostname, deployed=False)
     provision(config)
     with tempfile.TemporaryDirectory() as temp:
         config_path = Path(temp, "wrangler.json")
