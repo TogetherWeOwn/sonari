@@ -1,5 +1,6 @@
 mod credentials;
 mod routes;
+mod session;
 
 use std::fmt::Write as _;
 
@@ -33,10 +34,12 @@ impl ApiError {
         Self::new(400, code)
     }
 
+    fn body(self, request_id: &str) -> Value {
+        json!({"error": self.code, "request_id": request_id})
+    }
+
     fn response(self, request_id: &str) -> Result<Response> {
-        let mut response =
-            Response::from_json(&json!({"error": self.code, "request_id": request_id}))?
-                .with_status(self.status);
+        let mut response = Response::from_json(&self.body(request_id))?.with_status(self.status);
         match self.status {
             401 => response.headers_mut().set("WWW-Authenticate", "Bearer")?,
             405 => response.headers_mut().set("Allow", "GET")?,
@@ -51,6 +54,25 @@ impl ApiError {
 struct RequestLog {
     upstream_ms: u64,
     cache_hit: bool,
+}
+
+impl RequestLog {
+    fn entry(
+        &self,
+        route: Route<'_>,
+        status: u16,
+        request_id: &str,
+        error: Option<&'static str>,
+    ) -> Value {
+        json!({
+            "route": route.name(),
+            "status": status,
+            "upstream_ms": self.upstream_ms,
+            "cache_hit": self.cache_hit,
+            "request_id": request_id,
+            "error": error,
+        })
+    }
 }
 
 #[event(fetch)]
@@ -70,20 +92,14 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     response.headers_mut().set("X-Request-Id", &request_id)?;
     console_log!(
         "{}",
-        json!({
-            "route": route.name(),
-            "status": response.status_code(),
-            "upstream_ms": log.upstream_ms,
-            "cache_hit": log.cache_hit,
-            "request_id": request_id,
-            "error": error,
-        })
+        log.entry(route, response.status_code(), &request_id, error)
     );
     Ok(response)
 }
 
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    session::hourly(&env).await;
     credentials::hourly(&env).await;
 }
 
@@ -110,7 +126,13 @@ async fn handle(
         .map_err(|_| ApiError::INTERNAL);
     }
 
-    authenticate(req, env).await?;
+    authenticate(req, env, route.requires_owner()).await?;
+    if matches!(route, Route::SessionStatus) {
+        let started = now_ms();
+        let status = session::status(env).await;
+        log.upstream_ms = now_ms().saturating_sub(started);
+        return status;
+    }
     let url = req
         .url()
         .map_err(|_| ApiError::bad("invalid_request_url"))?;
@@ -152,8 +174,16 @@ async fn handle(
     Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
 }
 
-async fn authenticate(req: &Request, env: &Env) -> std::result::Result<(), ApiError> {
-    let unauthorized = ApiError::new(401, "unauthorized");
+async fn authenticate(
+    req: &Request,
+    env: &Env,
+    owner_only: bool,
+) -> std::result::Result<(), ApiError> {
+    let unauthorized = if owner_only {
+        ApiError::new(403, "forbidden")
+    } else {
+        ApiError::new(401, "unauthorized")
+    };
     let header = req
         .headers()
         .get("Authorization")
@@ -174,29 +204,27 @@ async fn authenticate(req: &Request, env: &Env) -> std::result::Result<(), ApiEr
     if owner.is_empty() {
         return Err(ApiError::INTERNAL);
     }
-    let readers = env
-        .secret("API_KEYS")
-        .ok()
-        .map(|value| value.to_string())
-        .unwrap_or_default();
-    let readers = readers.trim();
-    let keys: Vec<String> = if readers.starts_with('[') {
-        serde_json::from_str(readers).map_err(|_| ApiError::INTERNAL)?
-    } else {
-        readers
-            .split([',', '\n'])
-            .map(|key| key.trim().to_owned())
-            .collect()
-    };
-
     let hash = Sha256::digest(key.as_bytes());
-    let accepted = std::iter::once(owner.as_str())
-        .chain(keys.iter().map(String::as_str))
-        .filter(|key| !key.is_empty())
-        .map(|key| hash.ct_eq(&Sha256::digest(key.as_bytes())))
-        .fold(subtle::Choice::from(0), |accepted, matched| {
-            accepted | matched
-        });
+    let mut accepted = hash.ct_eq(&Sha256::digest(owner.as_bytes()));
+    if !owner_only {
+        let readers = env
+            .secret("API_KEYS")
+            .ok()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let readers = readers.trim();
+        let keys: Vec<String> = if readers.starts_with('[') {
+            serde_json::from_str(readers).map_err(|_| ApiError::INTERNAL)?
+        } else {
+            readers
+                .split([',', '\n'])
+                .map(|key| key.trim().to_owned())
+                .collect()
+        };
+        for key in keys.iter().filter(|key| !key.is_empty()) {
+            accepted |= hash.ct_eq(&Sha256::digest(key.as_bytes()));
+        }
+    }
     if !bool::from(accepted) {
         return Err(unauthorized);
     }
@@ -321,6 +349,10 @@ async fn fetch_upstream(url: &Url, headers: Headers) -> std::result::Result<Resp
     init.with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
+    send_upstream(request).await
+}
+
+async fn send_upstream(request: Request) -> std::result::Result<Response, ApiError> {
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(10_000));
     Fetch::Request(request)
         .send_with_signal(&signal)

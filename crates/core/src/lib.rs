@@ -4,6 +4,7 @@
 pub mod catalog;
 pub mod credentials;
 pub mod resolve;
+pub mod session;
 
 /// Display name for the product, read from configuration (`APP_NAME`).
 pub fn app_name(configured: Option<&str>) -> &str {

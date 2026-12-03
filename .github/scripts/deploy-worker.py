@@ -71,6 +71,23 @@ def smoke(base_url, owner, sha):
         )
     print(f"{base_url} {sha} health=200 search=200 items={len(items)} unknown_key=401 request_id={denied['request_id']}")
 
+    session_path = "/v1/session/status"
+    for key in (None, "deploy-smoke-unknown-key"):
+        status, denied = request(base_url, session_path, key)
+        if status != 403 or denied.get("error") != "forbidden":
+            raise SystemExit(f"Session status authorization smoke failed (HTTP {status})")
+    status, session = request(base_url, session_path, owner)
+    if (
+        status != 200 or session.get("active") is not True
+        or type(session.get("refreshed_at_ms")) is not int
+        or session.keys() != {"active", "refreshed_at_ms"}
+    ):
+        failure = session.get("error")
+        if failure == "session_expired":
+            raise SystemExit("Qobuz sign-in expired")
+        raise SystemExit(f"Session status smoke failed (HTTP {status})")
+    print(f"{base_url} {sha} session=200 non_owner=403")
+
 
 def main():
     environment = sys.argv[1]
@@ -84,8 +101,6 @@ def main():
     for name in ("API_KEYS", "UPSTREAM_USER_AUTH_TOKEN"):
         if value := os.environ.get(name):
             secrets[name] = value
-    if environment == "production":
-        required("UPSTREAM_USER_AUTH_TOKEN")
     required("CLOUDFLARE_API_TOKEN")
     required("CLOUDFLARE_ACCOUNT_ID")
     sha = config["vars"]["DEPLOY_COMMIT"]
