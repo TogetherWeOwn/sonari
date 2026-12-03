@@ -356,7 +356,7 @@ async fn owner_catalog(env: &Env, call: &Call) -> std::result::Result<Value, Api
         let token = Some(session.token.expose());
         Ok(
             match request_catalog(call, &credentials.app_id, token).await {
-                Ok(CatalogResponse::Success(value)) => Ok(value),
+                Ok(CatalogResponse::Success(body)) => Ok(body),
                 Ok(CatalogResponse::Failure(error))
                     if error.code == "upstream_authentication_required" =>
                 {
@@ -368,7 +368,11 @@ async fn owner_catalog(env: &Env, call: &Call) -> std::result::Result<Value, Api
         )
     })
     .await;
-    outcome.map_err(ApiError::from)?
+    let body = outcome.map_err(ApiError::from)??;
+    call.resource
+        .normalize(&body)
+        .map_err(|_| ApiError::UPSTREAM)?
+        .ok_or(ApiError::UPSTREAM)
 }
 
 /// The owner's upstream sign-in; swap for the session accessor once it lands.

@@ -518,9 +518,13 @@ impl Resource {
                 Kind::Track => search.tracks.as_ref().map(|results| page(results, track)),
                 Kind::Artist => search.artists.as_ref().map(|results| page(results, artist)),
                 Kind::Playlist => search.playlists.as_ref().map(|results| {
-                    filter_page(results, |entry| {
+                    let mut page = filter_page(results, |entry| {
                         (public(entry) == Some(true)).then(|| playlist(entry))
-                    })
+                    });
+                    // Upstream counts before private entries are dropped, so its
+                    // total could reveal that a hidden match exists.
+                    page["total"] = Value::Null;
+                    page
                 }),
                 _ => None,
             }),
@@ -641,7 +645,7 @@ mod tests {
             {"id": 42, "name": "Private", "is_public": false},
             {"id": 43, "name": "Unknown"},
             {"id": 44, "name": "Conflicting", "is_public": true, "rights": {"public": false}}
-        ]}}"#;
+        ], "total": 4}}"#;
         let result = Resource::Search(Kind::Playlist)
             .normalize(input)
             .unwrap()
@@ -649,6 +653,7 @@ mod tests {
         let items = result["items"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["id"], "41");
+        assert!(result["total"].is_null());
     }
 
     #[test]

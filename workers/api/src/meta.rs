@@ -5,6 +5,10 @@ use catalog_core::catalog::{me::Me, meta::Meta, Resource};
 use crate::routes::{Call, Query};
 use crate::ApiError;
 
+/// Views that embed editorial playlists re-check visibility every 10 minutes,
+/// so a playlist turned private drops out of the shared cache quickly.
+const PLAYLIST_VIEW_TTL: u32 = 600;
+
 #[derive(Clone, Copy)]
 pub enum Endpoint<'a> {
     SearchCount,
@@ -99,9 +103,13 @@ impl<'a> Endpoint<'a> {
                 labels.page(query)?;
                 labels
             }
-            Self::Discover => call("discover/index", Meta::Discover, 21600),
+            Self::Discover => call("discover/index", Meta::Discover, PLAYLIST_VIEW_TTL),
             Self::DiscoverFeatured => {
-                let mut featured = call("catalog/getFeatured", Meta::CatalogFeatured, 21600);
+                let mut featured = call(
+                    "catalog/getFeatured",
+                    Meta::CatalogFeatured,
+                    PLAYLIST_VIEW_TTL,
+                );
                 if let Some(kind) = query.get("type") {
                     if !matches!(kind, "albums" | "artists" | "playlists") {
                         return Err(ApiError::bad("invalid_featured_type"));
@@ -113,7 +121,11 @@ impl<'a> Endpoint<'a> {
             }
             Self::FeaturedTypes => call("catalog/getFeaturedTypes", Meta::FeaturedTypes, 21600),
             Self::FeaturedPlaylists => {
-                let mut featured = call("playlist/getFeatured", Meta::FeaturedPlaylists, 21600);
+                let mut featured = call(
+                    "playlist/getFeatured",
+                    Meta::FeaturedPlaylists,
+                    PLAYLIST_VIEW_TTL,
+                );
                 let kind = query.get("type").unwrap_or("editor-picks");
                 if !matches!(kind, "editor-picks" | "last-created") {
                     return Err(ApiError::bad("invalid_featured_type"));
