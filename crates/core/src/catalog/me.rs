@@ -25,8 +25,9 @@ struct Profile {
     display_name: Option<String>,
     country_code: Option<String>,
     language_code: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "object")]
     subscription: Option<Subscription>,
+    #[serde(default, deserialize_with = "object")]
     credential: Option<Credential>,
     store_features: Option<BTreeMap<String, Value>>,
 }
@@ -35,7 +36,7 @@ struct Profile {
 struct Credential {
     label: Option<String>,
     description: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, deserialize_with = "object")]
     parameters: Option<Parameters>,
 }
 
@@ -75,6 +76,16 @@ fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
+}
+
+/// Reads `T` only from a JSON object, so an array can never fill fields by position.
+fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        value @ Value::Object(_) => serde_json::from_value(value).ok(),
+        _ => None,
+    })
 }
 
 /// Format group ids are small integers; anything else is dropped.
@@ -125,7 +136,12 @@ impl Me {
             body: &str,
             normalize: impl FnOnce(T) -> Value,
         ) -> serde_json::Result<Option<Value>> {
-            serde_json::from_str(body).map(|value| Some(normalize(value)))
+            // Every owner view is a JSON object; an array could fill struct fields by position.
+            let value: Value = serde_json::from_str(body)?;
+            if !value.is_object() {
+                return Ok(None);
+            }
+            serde_json::from_value(value).map(|value| Some(normalize(value)))
         }
         match self {
             Self::Profile => from(body, |user: Profile| {
@@ -235,6 +251,30 @@ mod tests {
             profile["store_features"],
             json!({"download": true, "streaming": true})
         );
+    }
+
+    #[test]
+    fn arrays_never_fill_profile_fields_by_position() {
+        let body = r#"{
+            "id": 42,
+            "subscription": ["owner@example.test", "monthly", null, null, false],
+            "credential": ["owner-login", "Studio", {"hires_streaming": true}]
+        }"#;
+        let profile = Me::Profile.normalize(body).unwrap().unwrap();
+        let text = profile.to_string();
+        assert!(!text.contains("owner@example.test") && !text.contains("owner-login"));
+        assert!(profile["subscription"].is_null());
+        assert!(profile["plan"].is_null());
+        let nested = Me::Profile
+            .normalize(r#"{"id": 42, "credential": {"label": "Studio", "parameters": [true, "owner-login"]}}"#)
+            .unwrap()
+            .unwrap();
+        assert!(nested["plan"]["features"].is_null());
+        assert_eq!(
+            Me::Profile.normalize(r#"[42, "owner-login"]"#).unwrap(),
+            None
+        );
+        assert_eq!(Me::Favorites.normalize(r#"[]"#).unwrap(), None);
     }
 
     #[test]
