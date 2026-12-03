@@ -33,9 +33,20 @@ enum State {
     Magic,
     StreamInfo,
     Header,
-    Copy { remaining: usize, last: bool },
-    Skip { remaining: usize, last: bool },
-    Comment { remaining: usize, last: bool },
+    Copy {
+        remaining: usize,
+        last: bool,
+    },
+    Skip {
+        remaining: usize,
+        last: bool,
+    },
+    Comment {
+        remaining: usize,
+        last: bool,
+    },
+    /// Reading the first two audio bytes, which must be a frame sync code.
+    FrameSync,
     Audio,
 }
 
@@ -43,7 +54,7 @@ impl Rewriter {
     pub(super) fn new(tags: &Tags) -> Self {
         Self {
             comment: comment_fields(tags),
-            picture: tags.cover.as_ref().map(|cover| {
+            picture: tags.cover.as_ref().and_then(|cover| {
                 let (width, height) = picture_size(&cover.data);
                 let mut block = Vec::with_capacity(cover.data.len() + 64);
                 block.extend(3u32.to_be_bytes());
@@ -54,7 +65,7 @@ impl Rewriter {
                 block.extend(0u32.to_be_bytes());
                 block.extend(0u32.to_be_bytes());
                 put(&mut block, &cover.data);
-                block
+                (block.len() <= MAX_BLOCK).then_some(block)
             }),
             state: State::Magic,
             pending: Vec::new(),
@@ -63,9 +74,9 @@ impl Rewriter {
         }
     }
 
-    /// True once a valid STREAMINFO block has been read.
+    /// True once STREAMINFO and the first frame's sync code have been read.
     pub(super) fn confirmed(&self) -> bool {
-        !matches!(self.state, State::Magic | State::StreamInfo)
+        matches!(self.state, State::Audio)
     }
 
     pub(super) fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>, TagError> {
@@ -139,6 +150,16 @@ impl Rewriter {
                     input = &input[step..];
                     self.end_block_if_done(&mut out)?;
                 }
+                State::FrameSync => {
+                    if take(&mut self.pending, &mut input, 2) {
+                        let sync = std::mem::take(&mut self.pending);
+                        if sync[0] != 0xFF || sync[1] & 0xFE != 0xF8 {
+                            return Err(TagError::InvalidFlac);
+                        }
+                        out.extend(sync);
+                        self.state = State::Audio;
+                    }
+                }
                 State::Audio => {
                     out.extend_from_slice(input);
                     input = &[];
@@ -167,7 +188,7 @@ impl Rewriter {
     fn end_block(&mut self, last: bool, out: &mut Vec<u8>) -> Result<(), TagError> {
         if last {
             self.write_tags(out)?;
-            self.state = State::Audio;
+            self.state = State::FrameSync;
         } else {
             self.state = State::Header;
         }

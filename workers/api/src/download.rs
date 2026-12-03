@@ -400,7 +400,7 @@ mod tests {
         }
 
         // A failure after the headers went out ends the stream without the URL either.
-        let mut chunks: Vec<_> = vec![Ok(FLAC[..200].to_vec())];
+        let mut chunks: Vec<_> = vec![Ok(FLAC[..FLAC.len() - 50].to_vec())];
         chunks.push(Err(leak()));
         let Ok((_, body)) = ready(start(source(chunks), tags())) else {
             panic!("expected a stream")

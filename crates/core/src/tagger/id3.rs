@@ -10,6 +10,63 @@ pub(super) struct Rewriter {
     pending: Vec<u8>,
     /// The last bytes seen, held back in case they are an ID3v1 tag.
     tail: Vec<u8>,
+    frames: Frames,
+}
+
+/// Follows MPEG frame lengths through the audio so a trailing `TAG` is only treated as ID3v1
+/// when it starts exactly where the last frame ends.
+#[derive(Default)]
+struct Frames {
+    /// Audio bytes seen so far.
+    position: u64,
+    /// Offset of the next frame header.
+    next: u64,
+    header: Vec<u8>,
+    /// End of the first frame, once known.
+    first_end: Option<u64>,
+    walk: Walk,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Walk {
+    #[default]
+    Walking,
+    /// An ID3v1 marker starts at this frame boundary.
+    TagAt(u64),
+    /// Lost track (free-format bitrate or junk between frames): leave the tail alone.
+    Lost,
+}
+
+impl Frames {
+    fn push(&mut self, input: &[u8]) {
+        let start = self.position;
+        self.position += input.len() as u64;
+        while self.walk == Walk::Walking && self.next < self.position {
+            let at = (self.next + self.header.len() as u64 - start) as usize;
+            let want = 4 - self.header.len();
+            let available = &input[at.min(input.len())..];
+            let step = want.min(available.len());
+            self.header.extend_from_slice(&available[..step]);
+            if self.header.len() >= 3 && self.header.starts_with(b"TAG") {
+                self.walk = Walk::TagAt(self.next);
+                return;
+            }
+            if self.header.len() < 4 {
+                return;
+            }
+            match frame_length(&self.header) {
+                Some(length) => {
+                    self.next += length;
+                    self.first_end.get_or_insert(self.next);
+                    self.header.clear();
+                }
+                None => {
+                    self.walk = Walk::Lost;
+                    self.first_end.get_or_insert(self.next);
+                }
+            }
+        }
+    }
 }
 
 enum State {
@@ -26,12 +83,17 @@ impl Rewriter {
             state: State::Header,
             pending: Vec::new(),
             tail: Vec::new(),
+            frames: Frames::default(),
         }
     }
 
-    /// True once the first MPEG audio frame header has been validated.
+    /// True once the first MPEG audio frame has fully arrived.
     pub(super) fn confirmed(&self) -> bool {
         matches!(self.state, State::Audio)
+            && self
+                .frames
+                .first_end
+                .is_some_and(|end| self.frames.position >= end)
     }
 
     pub(super) fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>, TagError> {
@@ -81,7 +143,11 @@ impl Rewriter {
             return Err(TagError::Truncated);
         }
         let mut out = Vec::new();
-        if !(self.tail.len() == ID3V1 && self.tail.starts_with(b"TAG")) {
+        let tag_start = self.frames.position.checked_sub(ID3V1 as u64);
+        let is_id3v1 = self.tail.len() == ID3V1
+            && self.tail.starts_with(b"TAG")
+            && tag_start.is_some_and(|start| self.frames.walk == Walk::TagAt(start));
+        if !is_id3v1 {
             out.append(&mut self.tail);
         }
         Ok(out)
@@ -95,6 +161,7 @@ impl Rewriter {
     }
 
     fn audio(&mut self, input: &[u8], out: &mut Vec<u8>) {
+        self.frames.push(input);
         self.tail.extend_from_slice(input);
         if self.tail.len() > ID3V1 {
             let emit = self.tail.len() - ID3V1;
@@ -115,6 +182,27 @@ pub(super) fn is_layer3_frame(header: &[u8]) -> bool {
         && third & 0xF0 != 0xF0
         && third & 0x0C != 0x0C
         && fourth & 0x03 != 0x02
+}
+
+/// Bytes in the Layer III frame starting with `header`; `None` for free format or junk.
+fn frame_length(header: &[u8]) -> Option<u64> {
+    if !is_layer3_frame(header) {
+        return None;
+    }
+    const MPEG1: [u64; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const MPEG2: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let version = header[1] >> 3 & 0x03;
+    let bitrate = usize::from(header[2] >> 4);
+    let rate = usize::from(header[2] >> 2 & 0x03);
+    let padding = u64::from(header[2] >> 1 & 0x01);
+    let (kbps, sample_rate, factor) = match version {
+        3 => (MPEG1[bitrate], [44_100, 48_000, 32_000][rate], 144_000),
+        2 => (MPEG2[bitrate], [22_050, 24_000, 16_000][rate], 72_000),
+        _ => (MPEG2[bitrate], [11_025, 12_000, 8_000][rate], 72_000),
+    };
+    (kbps > 0).then(|| factor * kbps / sample_rate + padding)
 }
 
 /// Total length (header excluded) of the ID3v2 tag whose 10-byte header is `header`.

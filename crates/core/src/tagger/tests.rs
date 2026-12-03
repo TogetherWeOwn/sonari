@@ -253,16 +253,41 @@ fn detects_the_format_from_the_first_bytes() {
     tagger.push(b"aC").unwrap();
     assert_eq!(tagger.format(), None, "not confirmed before STREAMINFO");
     let header = tagger.push(&INPUT_FLAC[4..42]).unwrap();
-    assert_eq!(tagger.format(), Some(Format::Flac));
+    assert_eq!(
+        tagger.format(),
+        None,
+        "not confirmed before the first frame"
+    );
     assert_eq!(
         &header[..5],
         b"fLaC\x00",
         "STREAMINFO emitted with the last bit cleared"
     );
+    let audio = flac_audio_start(INPUT_FLAC);
+    tagger.push(&INPUT_FLAC[42..audio + 1]).unwrap();
+    assert_eq!(tagger.format(), None);
+    tagger.push(&INPUT_FLAC[audio + 1..audio + 2]).unwrap();
+    assert_eq!(tagger.format(), Some(Format::Flac));
+
+    let mut no_frame = INPUT_FLAC[..audio].to_vec();
+    no_frame.extend(b"junk");
+    assert_eq!(tag_bytes(tags(), &no_frame), Err(TagError::InvalidFlac));
+    assert_eq!(
+        tag_bytes(tags(), &INPUT_FLAC[..audio]),
+        Err(TagError::Truncated),
+        "metadata without audio is not a file"
+    );
 
     let mut mp3 = Tagger::new(tags());
     mp3.push(&INPUT_MP3[..10]).unwrap();
     assert_eq!(mp3.format(), None, "an ID3 tag alone is not audio");
+    let old_size = INPUT_MP3[6..10]
+        .iter()
+        .fold(0usize, |total, &byte| total << 7 | usize::from(byte));
+    mp3.push(&INPUT_MP3[10..10 + old_size + 4]).unwrap();
+    assert_eq!(mp3.format(), None, "a frame header alone is not a frame");
+    mp3.push(&INPUT_MP3[10 + old_size + 4..]).unwrap();
+    assert_eq!(mp3.format(), Some(Format::Mp3));
     assert_eq!(Format::Flac.mime(), "audio/flac");
     assert_eq!(Format::Mp3.extension(), "mp3");
 }
@@ -456,4 +481,40 @@ fn rejects_invalid_sample_depth_and_reserved_mpeg_emphasis() {
     reserved.extend([0xFF, 0xFB, 0x90, 0x02]);
     reserved.extend([0; 400]);
     assert_eq!(tag_bytes(tags(), &reserved), Err(TagError::UnknownFormat));
+}
+
+#[test]
+fn keeps_a_final_frame_that_happens_to_contain_tag_at_the_id3v1_offset() {
+    // MPEG-1 Layer III, 32 kbps, 32 kHz, no padding: 144 bytes per frame.
+    let frame = |fill: u8| {
+        let mut frame = vec![0xFF, 0xFB, 0x18, 0x00];
+        frame.resize(144, fill);
+        frame
+    };
+    let mut audio = [frame(1), frame(2), frame(3)].concat();
+    let mut last = frame(4);
+    last[16..19].copy_from_slice(b"TAG");
+    audio.extend(&last);
+    assert_eq!(&audio[audio.len() - 128..audio.len() - 125], b"TAG");
+    let out = tag_bytes(tags(), &audio).unwrap();
+    assert!(out.ends_with(&audio), "no audio dropped");
+
+    let mut tagged = audio.clone();
+    let mut id3v1 = b"TAG".to_vec();
+    id3v1.resize(128, b' ');
+    tagged.extend(&id3v1);
+    let out = tag_bytes(tags(), &tagged).unwrap();
+    assert!(out.ends_with(&audio), "a real ID3v1 tag is still dropped");
+}
+
+#[test]
+fn drops_a_cover_whose_picture_block_would_overflow() {
+    let mut big = tags();
+    big.cover = Some(Picture {
+        mime: format!("image/jpeg;{}", "x".repeat(2048)),
+        data: vec![0; MAX_PICTURE_BYTES],
+    });
+    let out = tag_bytes(big, INPUT_FLAC).unwrap();
+    let kinds: Vec<u8> = flac_blocks(&out).iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, [0, 3, 4]);
 }

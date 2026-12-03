@@ -39,9 +39,7 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
             .or_else(|| album.and_then(|album| pick(&album.dates)))
             .cloned()
     };
-    let disc = track
-        .media_number
-        .and_then(|value| u32::try_from(value).ok());
+    let disc = disc_number(track).and_then(|value| u32::try_from(value).ok());
     let disc_total = album
         .and_then(|album| album.media_count)
         .and_then(|value| u32::try_from(value).ok());
@@ -72,6 +70,7 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
             .and_then(|genre| genre.name.clone()),
         track_number: track
             .track_number
+            .or_else(|| track.physical_support.as_ref()?.track_number)
             .and_then(|value| u32::try_from(value).ok()),
         track_total: album.and_then(|album| track_total(album, disc, disc_total)),
         disc_number: disc,
@@ -105,6 +104,12 @@ pub fn cover_urls(track: &Track, album: Option<&Album>) -> Vec<String> {
     urls
 }
 
+fn disc_number(track: &Track) -> Option<u64> {
+    track
+        .media_number
+        .or_else(|| track.physical_support.as_ref()?.media_number)
+}
+
 fn with_version(title: &str, version: Option<&str>) -> String {
     match version.map(str::trim).filter(|version| !version.is_empty()) {
         Some(version) if !title.to_lowercase().contains(&version.to_lowercase()) => {
@@ -126,7 +131,7 @@ fn track_total(album: &Album, disc: Option<u32>, discs: Option<u32>) -> Option<u
     if let (Some(items), true) = (listed, complete) {
         let on_disc = items
             .iter()
-            .filter(|item| item.media_number.unwrap_or(1) == u64::from(disc.unwrap_or(1)))
+            .filter(|item| disc_number(item).unwrap_or(1) == u64::from(disc.unwrap_or(1)))
             .count();
         return u32::try_from(on_disc).ok().filter(|&count| count > 0);
     }
@@ -209,6 +214,14 @@ mod tests {
         )
         .unwrap();
         let tags = track_tags(&track, Some(&album));
+        assert_eq!(tags.track_total, Some(2));
+
+        let physical: Track = serde_json::from_str(
+            r#"{"id": 3, "title": "C", "physical_support": {"media_number": 2, "track_number": 2}}"#,
+        )
+        .unwrap();
+        let tags = track_tags(&physical, Some(&album));
+        assert_eq!((tags.track_number, tags.disc_number), (Some(2), Some(2)));
         assert_eq!(tags.track_total, Some(2));
         assert_eq!(tags.album.as_deref(), Some("Album (Deluxe)"));
 
