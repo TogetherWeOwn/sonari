@@ -9,11 +9,21 @@ routes = [{ pattern = "catalog-api.pyr8zdl.com", custom_domain = true }]
 enabled = true
 head_sampling_rate = 1
 
+# Structured request logs only: invocation logs would record request URLs, and file links
+# carry their signature in the query string.
+[observability.logs]
+enabled = true
+invocation_logs = false
+
 [vars]
 APP_NAME = "Sonari"
+QOBUZ_MAX_CONCURRENCY = "4"
 
 [build]
 command = "worker-build --release"
+
+[limits]
+cpu_ms = 300000
 
 [[kv_namespaces]]
 binding = "CREDENTIALS"
@@ -22,6 +32,31 @@ binding = "CREDENTIALS"
 name = "REQUEST_LIMIT"
 namespace_id = "783122401"
 simple = { limit = 60, period = 60 }
+
+# Download jobs. Bucket and queue names are deployment identifiers; the deploy script creates
+# them, applies the lifecycle rules and checks the bucket has no public access.
+[[r2_buckets]]
+binding = "DOWNLOADS"
+bucket_name = "catalog-api-downloads"
+
+[[queues.producers]]
+binding = "JOBS"
+queue = "catalog-api-jobs"
+
+[[queues.consumers]]
+queue = "catalog-api-jobs"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 100
+max_concurrency = 4
+
+[[durable_objects.bindings]]
+name = "JOB_LEDGER"
+class_name = "JobLedger"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["JobLedger"]
 
 [triggers]
 crons = ["0 * * * *"]
@@ -35,3 +70,22 @@ routes = []
 name = "REQUEST_LIMIT"
 namespace_id = "783122402"
 simple = { limit = 60, period = 60 }
+
+[[env.staging.r2_buckets]]
+binding = "DOWNLOADS"
+bucket_name = "catalog-api-downloads-staging"
+
+[[env.staging.queues.producers]]
+binding = "JOBS"
+queue = "catalog-api-jobs-staging"
+
+[[env.staging.queues.consumers]]
+queue = "catalog-api-jobs-staging"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 100
+max_concurrency = 4
+
+[[env.staging.durable_objects.bindings]]
+name = "JOB_LEDGER"
+class_name = "JobLedger"

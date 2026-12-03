@@ -353,6 +353,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
+    use crate::routes::Access;
     use crate::{RequestLog, Route};
 
     const FILE_URL: &str = "https://cdn.example.test/audio?lease=fake-signed-url";
@@ -438,8 +439,8 @@ mod tests {
     fn file_route_requires_owner_authentication() {
         let route = Route::from_path("/v1/tracks/123/file");
         assert!(matches!(route, Route::TrackFile("123")));
-        assert!(route.requires_owner());
-        assert!(!Route::from_path("/v1/tracks/123").requires_owner());
+        assert_eq!(route.access(), Access::Download);
+        assert_eq!(Route::from_path("/v1/tracks/123").access(), Access::Catalog);
     }
 
     #[test]

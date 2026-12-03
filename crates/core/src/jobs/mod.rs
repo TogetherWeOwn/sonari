@@ -1,0 +1,301 @@
+//! Owner download jobs: request parsing, key policies, the job ledger state machine,
+//! signed file links, signed callbacks, multipart part buffering and R2 usage counters.
+//! Pure logic only; the Worker owns storage, queues and network I/O.
+
+mod ledger;
+mod policy;
+mod signing;
+mod upload;
+mod usage;
+
+pub use ledger::*;
+pub use policy::*;
+pub use signing::*;
+pub use upload::*;
+pub use usage::*;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::resolve::valid_id;
+
+/// Formats a job may ask for, best first. The upstream falls back to the best tier it can serve.
+pub const QUALITIES: [u8; 4] = [27, 7, 6, 5];
+pub const DEFAULT_QUALITY: u8 = 27;
+/// Upper bound on tracks per job so one request cannot flood the queue.
+pub const MAX_TRACKS: usize = 200;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    Track,
+    Album,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct CreateRequest {
+    pub kind: JobKind,
+    pub id: String,
+    pub quality: u8,
+    pub callback_url: Option<String>,
+}
+
+impl CreateRequest {
+    pub fn parse(body: &[u8]) -> Result<Self, &'static str> {
+        let value: Value = serde_json::from_slice(body).map_err(|_| "invalid_json")?;
+        let object = value.as_object().ok_or("invalid_json")?;
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "type" | "id" | "quality" | "callback_url"))
+        {
+            return Err("unknown_field");
+        }
+        let kind = match object.get("type").and_then(Value::as_str) {
+            Some("track") => JobKind::Track,
+            Some("album") => JobKind::Album,
+            _ => return Err("invalid_job_type"),
+        };
+        let id = match object.get("id") {
+            Some(Value::String(id)) => id.clone(),
+            Some(Value::Number(id)) => id.to_string(),
+            _ => return Err("invalid_identifier"),
+        };
+        if !valid_id(&id) {
+            return Err("invalid_identifier");
+        }
+        let quality = match object.get("quality") {
+            None | Some(Value::Null) => DEFAULT_QUALITY,
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .and_then(|value| u8::try_from(value).ok())
+                .ok_or("invalid_quality")?,
+            Some(Value::String(text)) => text.parse().map_err(|_| "invalid_quality")?,
+            Some(_) => return Err("invalid_quality"),
+        };
+        if !QUALITIES.contains(&quality) {
+            return Err("invalid_quality");
+        }
+        let callback_url = match object.get("callback_url") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(url)) => Some(url.clone()),
+            Some(_) => return Err("invalid_callback_url"),
+        };
+        Ok(Self {
+            kind,
+            id,
+            quality,
+            callback_url,
+        })
+    }
+}
+
+/// One track to fetch, taken from normalised album or track metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedTrack {
+    pub track_id: String,
+    pub disc: u32,
+    pub number: u32,
+    pub title: Option<String>,
+    pub isrc: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Plan {
+    pub title: Option<String>,
+    pub upc: Option<String>,
+    pub tracks: Vec<PlannedTrack>,
+    pub assets: Vec<(AssetKind, String)>,
+}
+
+/// Build a job plan from normalised catalog JSON (`/v1/albums/:id` or `/v1/tracks/:id` shape).
+pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, &'static str> {
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let planned = |track: &Value| -> Option<PlannedTrack> {
+        let track_id = match &track["id"] {
+            Value::String(id) => id.clone(),
+            Value::Number(id) => id.to_string(),
+            _ => return None,
+        };
+        valid_id(&track_id).then(|| PlannedTrack {
+            track_id,
+            disc: number(&track["disc_number"]).unwrap_or(1),
+            number: number(&track["track_number"]).unwrap_or(0),
+            title: text(&track["title"]),
+            isrc: text(&track["isrc"]),
+        })
+    };
+    let (tracks, album) = match kind {
+        JobKind::Track => (
+            vec![planned(object).ok_or("track_unavailable")?],
+            &object["album"],
+        ),
+        JobKind::Album => {
+            let page = &object["tracks"];
+            let items = page["items"].as_array().ok_or("album_has_no_tracks")?;
+            let total = page["total"].as_u64().unwrap_or(items.len() as u64);
+            if total > items.len() as u64 || items.len() > MAX_TRACKS {
+                return Err("album_too_large");
+            }
+            let tracks: Vec<_> = items.iter().filter_map(planned).collect();
+            if tracks.is_empty() {
+                return Err("album_has_no_tracks");
+            }
+            (tracks, object)
+        }
+    };
+    let mut assets = Vec::new();
+    let cover = &object["cover"];
+    if let Some(url) = cover["max"]
+        .as_str()
+        .or_else(|| cover["large"].as_str())
+        .filter(|url| url.starts_with("https://"))
+    {
+        assets.push((AssetKind::Cover, url.to_owned()));
+    }
+    for goodie in album["goodies"].as_array().into_iter().flatten() {
+        if let Some(url) = goodie["url"]
+            .as_str()
+            .filter(|url| url.starts_with("https://") && url.to_ascii_lowercase().ends_with(".pdf"))
+        {
+            assets.push((AssetKind::Booklet, url.to_owned()));
+        }
+    }
+    Ok(Plan {
+        title: text(&object["title"]),
+        upc: text(&object["upc"]).or_else(|| text(&album["upc"])),
+        tracks,
+        assets,
+    })
+}
+
+fn number(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|value| u32::try_from(value).ok())
+}
+
+/// Object names inside `jobs/<job>/` are generated by us; anything else is refused.
+pub fn valid_file_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Job ids are UUIDs we mint.
+pub fn valid_job_id(id: &str) -> bool {
+    id.len() == 36
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase() || byte == b'-')
+}
+
+pub fn object_key(job: &str, name: &str) -> String {
+    format!("jobs/{job}/{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn create_request_validates_every_field() {
+        let parsed =
+            CreateRequest::parse(br#"{"type":"album","id":"0035100000000","quality":7}"#).unwrap();
+        assert_eq!(parsed.kind, JobKind::Album);
+        assert_eq!(parsed.quality, 7);
+        assert_eq!(parsed.callback_url, None);
+        let parsed = CreateRequest::parse(
+            br#"{"type":"track","id":123,"callback_url":"https://hooks.example/done"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.id, "123");
+        assert_eq!(parsed.quality, DEFAULT_QUALITY);
+        assert_eq!(
+            parsed.callback_url.as_deref(),
+            Some("https://hooks.example/done")
+        );
+        for (body, error) in [
+            (&b"nope"[..], "invalid_json"),
+            (br#"{"type":"playlist","id":"1"}"#, "invalid_job_type"),
+            (br#"{"type":"album","id":"../x"}"#, "invalid_identifier"),
+            (
+                br#"{"type":"album","id":"1","quality":8}"#,
+                "invalid_quality",
+            ),
+            (
+                br#"{"type":"album","id":"1","callback_url":5}"#,
+                "invalid_callback_url",
+            ),
+            (
+                br#"{"type":"album","id":"1","extra":true}"#,
+                "unknown_field",
+            ),
+        ] {
+            assert_eq!(CreateRequest::parse(body), Err(error));
+        }
+    }
+
+    #[test]
+    fn album_plan_lists_tracks_cover_and_booklets() {
+        let album = json!({
+            "id": "a1", "title": "Synthetic", "upc": "0035100000000",
+            "cover": {"max": "https://images.example/a1_org.jpg", "large": "https://images.example/a1_600.jpg"},
+            "goodies": [{"name": "Booklet", "url": "https://images.example/booklet.pdf"}, {"url": "http://insecure.example/x.pdf"}],
+            "tracks": {"total": 2, "items": [
+                {"id": "11", "title": "One", "isrc": "XYABC0100001", "disc_number": 1, "track_number": 1},
+                {"id": 12, "title": "Two", "disc_number": 2, "track_number": 1}
+            ]}
+        });
+        let plan = plan(JobKind::Album, &album).unwrap();
+        assert_eq!(plan.upc.as_deref(), Some("0035100000000"));
+        assert_eq!(plan.tracks.len(), 2);
+        assert_eq!(plan.tracks[1].track_id, "12");
+        assert_eq!(plan.tracks[1].disc, 2);
+        assert_eq!(
+            plan.assets,
+            vec![
+                (
+                    AssetKind::Cover,
+                    "https://images.example/a1_org.jpg".to_owned()
+                ),
+                (
+                    AssetKind::Booklet,
+                    "https://images.example/booklet.pdf".to_owned()
+                ),
+            ]
+        );
+        let truncated = json!({"tracks": {"total": 3, "items": [{"id": "1"}]}});
+        assert_eq!(plan_error(&truncated), "album_too_large");
+        assert_eq!(
+            plan_error(&json!({"tracks": {"items": []}})),
+            "album_has_no_tracks"
+        );
+    }
+
+    fn plan_error(value: &Value) -> &'static str {
+        plan(JobKind::Album, value).unwrap_err()
+    }
+
+    #[test]
+    fn track_plan_uses_album_upc() {
+        let track = json!({"id": "5", "title": "T", "upc": "0035100000001", "track_number": 3,
+            "cover": {"large": "https://images.example/c_600.jpg"}});
+        let plan = plan(JobKind::Track, &track).unwrap();
+        assert_eq!(plan.tracks[0].number, 3);
+        assert_eq!(plan.upc.as_deref(), Some("0035100000001"));
+        assert_eq!(plan.assets.len(), 1);
+    }
+
+    #[test]
+    fn names_and_ids_are_restricted() {
+        assert!(valid_file_name("01-02.flac"));
+        assert!(valid_file_name("booklet-1.pdf"));
+        assert!(!valid_file_name("../x"));
+        assert!(!valid_file_name(".hidden"));
+        assert!(!valid_file_name("a/b"));
+        assert!(valid_job_id("0b7d4c6e-1f7a-4a59-9d1e-2c3b4a5d6e7f"));
+        assert!(!valid_job_id("0B7D4C6E-1F7A-4A59-9D1E-2C3B4A5D6E7F"));
+        assert!(!valid_job_id("../../etc"));
+    }
+}

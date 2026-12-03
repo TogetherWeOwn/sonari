@@ -1,0 +1,380 @@
+//! Owner download jobs: `POST /v1/jobs`, `GET /v1/jobs/:id`, `GET /v1/jobs/:id/files` and the
+//! signed file links they hand out. Every route needs a key with the `download` scope.
+
+mod consumer;
+pub(crate) mod ledger;
+mod source;
+mod storage;
+
+use catalog_core::jobs::{
+    daily_usage_entry, link_signature, object_key, plan, utc_day, valid_file_name, valid_job_id,
+    verify_link, CreateRequest, Job, JobKind, Policies, R2Usage, LINK_TTL_SECONDS,
+};
+use catalog_core::resolve::Kind;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use worker::{
+    console_log, BatchMessageBuilder, Context, Delay, Env, MessageBatch, Request, Response, Url,
+};
+
+pub(crate) use consumer::Task;
+
+use crate::routes::{Query, Route};
+use crate::{now_ms, ApiError, Caller};
+use ledger::{Command, Created, Notify};
+
+const MAX_BODY_BYTES: usize = 4 * 1024;
+
+pub(crate) async fn queue(batch: MessageBatch<Task>, env: &Env) {
+    consumer::consume(batch, env).await;
+}
+
+pub(crate) fn policies(env: &Env) -> Result<Policies, ApiError> {
+    let raw = env
+        .secret("KEY_POLICIES")
+        .ok()
+        .map(|value| value.to_string());
+    Policies::parse(raw.as_deref()).map_err(|_| ApiError::INTERNAL)
+}
+
+pub(crate) async fn create(
+    req: &Request,
+    env: &Env,
+    caller: &Caller,
+    log: &mut crate::RequestLog,
+) -> Result<Response, ApiError> {
+    // Refuse oversized or unsized bodies before buffering anything.
+    let length = req
+        .headers()
+        .get("Content-Length")
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .ok_or_else(|| ApiError::new(411, "length_required"))?;
+    if length > MAX_BODY_BYTES {
+        return Err(ApiError::new(413, "body_too_large"));
+    }
+    let body = req
+        .clone()
+        .map_err(|_| ApiError::INTERNAL)?
+        .bytes()
+        .await
+        .map_err(|_| ApiError::bad("invalid_json"))?;
+    if body.len() > MAX_BODY_BYTES {
+        return Err(ApiError::new(413, "body_too_large"));
+    }
+    let request = CreateRequest::parse(&body).map_err(ApiError::bad)?;
+    let policy = policies(env)?.policy(&caller.label);
+    if let Some(url) = &request.callback_url {
+        if policy.callback_key(url).is_none() {
+            return Err(ApiError::bad("callback_url_not_allowed"));
+        }
+    }
+    let kind = match request.kind {
+        JobKind::Album => Kind::Album,
+        JobKind::Track => Kind::Track,
+    };
+    let lookup = Url::parse("https://jobs.internal/").map_err(|_| ApiError::INTERNAL)?;
+    let (call, _) = Route::Entity(kind, &request.id).call(&lookup)?;
+    let metadata = crate::catalog(env, &call).await?;
+    let plan = plan(request.kind, &metadata).map_err(|code| ApiError::new(422, code))?;
+    let id = crate::random_id().map_err(|_| ApiError::INTERNAL)?;
+    log.job = Some(id.clone());
+    let mut job = Job::new(id.clone(), caller.label.clone(), &request, plan, now_ms());
+    job.key_sha256 = caller.key_sha256();
+    let tracks = job.tracks.len();
+    let has_assets = !job.assets.is_empty();
+    let created: Created = ledger::call(
+        env,
+        &Command::Create {
+            job: Box::new(job),
+            max_jobs_in_flight: policy.max_jobs_in_flight,
+        },
+    )
+    .await?;
+    if !created.admitted {
+        return Err(ApiError::new(429, "jobs_in_flight_limit"));
+    }
+    let mut tasks: Vec<Task> = (0..tracks)
+        .map(|track| Task::Track {
+            job: id.clone(),
+            track,
+        })
+        .collect();
+    if has_assets {
+        tasks.push(Task::Assets { job: id.clone() });
+    }
+    if send(env, &tasks).await.is_err() {
+        let _: Result<Notify, _> = ledger::call(
+            env,
+            &Command::Abandon {
+                id,
+                error: "queue_unavailable".into(),
+            },
+        )
+        .await;
+        return Err(ApiError::new(503, "queue_unavailable"));
+    }
+    let job = read(env, &id, caller).await?;
+    console_log!(
+        "{}",
+        json!({"event": "job_created", "key": caller.label, "job": id, "type": request.kind, "tracks": tracks})
+    );
+    Response::from_json(&job.detail())
+        .map(|response| response.with_status(202))
+        .map_err(|_| ApiError::INTERNAL)
+}
+
+/// Send queue messages in batches of at most 100.
+pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
+    let queue = env.queue("JOBS")?;
+    for chunk in tasks.chunks(100) {
+        let mut batch = BatchMessageBuilder::new();
+        for task in chunk {
+            batch = batch.message(task.clone());
+        }
+        queue.send_batch(batch.build()).await?;
+    }
+    Ok(())
+}
+
+async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
+    if !valid_job_id(id) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let job: Option<Job> = ledger::call(
+        env,
+        &Command::Get {
+            id: id.to_owned(),
+            key_sha256: Some(caller.key_sha256()),
+        },
+    )
+    .await?;
+    job.ok_or(ApiError::NOT_FOUND)
+}
+
+pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
+    let job = read(env, id, caller).await?;
+    Response::from_json(&job.detail()).map_err(|_| ApiError::INTERNAL)
+}
+
+pub(crate) async fn files(
+    req: &Request,
+    env: &Env,
+    id: &str,
+    caller: &Caller,
+) -> Result<Response, ApiError> {
+    let job = read(env, id, caller).await?;
+    let url = req.url().map_err(|_| ApiError::INTERNAL)?;
+    let expires = now_ms() / 1_000 + LINK_TTL_SECONDS;
+    let files: Vec<Value> = job
+        .files()
+        .map(|file| {
+            let signature = link_signature(caller.key(), &job.id, &file.name, expires);
+            let mut link = url.clone();
+            link.set_path(&format!("/v1/jobs/{}/files/{}", job.id, file.name));
+            link.query_pairs_mut()
+                .clear()
+                .append_pair("expires", &expires.to_string())
+                .append_pair("signature", &signature);
+            json!({
+                "name": file.name,
+                "bytes": file.bytes,
+                "content_type": file.content_type,
+                "url": link.as_str(),
+            })
+        })
+        .collect();
+    Response::from_json(&json!({
+        "job": job.id,
+        "status": job.status(),
+        "expires_at": expires,
+        "files": files,
+    }))
+    .map_err(|_| ApiError::INTERNAL)
+}
+
+/// Stream one stored file. The link must be signed for this key, job and name, and unexpired.
+pub(crate) async fn file(
+    req: &Request,
+    env: &Env,
+    ctx: &Context,
+    id: &str,
+    name: &str,
+    caller: &Caller,
+) -> Result<Response, ApiError> {
+    let denied = || ApiError::new(403, "link_invalid_or_expired");
+    if !valid_job_id(id) || !valid_file_name(name) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let url = req.url().map_err(|_| ApiError::INTERNAL)?;
+    let query = Query::parse(&url)?;
+    let expires = query
+        .get("expires")
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(denied)?;
+    let signature = query.get("signature").ok_or_else(denied)?;
+    if !verify_link(caller.key(), id, name, expires, signature, now_ms() / 1_000) {
+        return Err(denied());
+    }
+    // The caller's key must own the job, and the file must be one the job recorded.
+    let job = read(env, id, caller).await?;
+    if !job.files().any(|file| file.name == name) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let bucket = env
+        .bucket("DOWNLOADS")
+        .map_err(|_| ApiError::new(503, "storage_unavailable"))?;
+    let object = bucket
+        .get(object_key(id, name))
+        .execute()
+        .await
+        .map_err(|_| ApiError::new(503, "storage_unavailable"))?;
+    record_usage(
+        env,
+        ctx,
+        R2Usage {
+            class_b: 1,
+            ..R2Usage::default()
+        },
+    );
+    let object = object.ok_or(ApiError::NOT_FOUND)?;
+    let size = object.size();
+    let content_type = object
+        .http_metadata()
+        .content_type
+        .unwrap_or_else(|| "application/octet-stream".into());
+    let stream = object
+        .body()
+        .ok_or(ApiError::NOT_FOUND)?
+        .stream()
+        .map_err(|_| ApiError::INTERNAL)?;
+    let mut response = Response::from_stream(stream).map_err(|_| ApiError::INTERNAL)?;
+    let headers = response.headers_mut();
+    for (header, value) in [
+        ("Content-Type", content_type),
+        ("Content-Length", size.to_string()),
+        (
+            "Content-Disposition",
+            format!("attachment; filename=\"{name}\""),
+        ),
+    ] {
+        headers
+            .set(header, &value)
+            .map_err(|_| ApiError::INTERNAL)?;
+    }
+    Ok(response)
+}
+
+fn record_usage(env: &Env, ctx: &Context, usage: R2Usage) {
+    let env = env.clone();
+    ctx.wait_until(async move {
+        let _: Result<Value, _> = ledger::call(&env, &Command::Usage { usage }).await;
+    });
+}
+
+/// Hourly cron: once a day, log yesterday's R2 operations plus current stored objects/bytes.
+pub(crate) async fn daily_report(env: &Env, scheduled_ms: u64) {
+    if !(scheduled_ms / 3_600_000).is_multiple_of(24) {
+        return;
+    }
+    let day = utc_day(scheduled_ms.saturating_sub(86_400_000));
+    let usage: R2Usage = match ledger::call(env, &Command::Report { day: day.clone() }).await {
+        Ok(usage) => usage,
+        Err(error) => {
+            console_log!(
+                "{}",
+                json!({"event": "r2_daily_usage_failed", "error": error.code})
+            );
+            return;
+        }
+    };
+    let Ok(bucket) = env.bucket("DOWNLOADS") else {
+        return;
+    };
+    let (mut objects, mut bytes, mut lists) = (0u64, 0u64, 0u64);
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut list = bucket.list().limit(1_000);
+        if let Some(cursor) = cursor.take() {
+            list = list.cursor(cursor);
+        }
+        lists += 1;
+        let Ok(page) = list.execute().await else {
+            break;
+        };
+        for object in page.objects() {
+            objects += 1;
+            bytes += object.size();
+        }
+        match page.cursor().filter(|_| page.truncated()) {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let _: Result<Value, _> = ledger::call(
+        env,
+        &Command::Usage {
+            usage: R2Usage {
+                class_a: lists,
+                ..R2Usage::default()
+            },
+        },
+    )
+    .await;
+    console_log!("{}", daily_usage_entry(&day, objects, bytes, usage));
+}
+
+/// An account-wide transfer slot held by a direct download. Release it when the transfer
+/// ends; dropping it releases in the background, and an unreleased slot expires with its lease.
+pub(crate) struct TransferSlot {
+    env: Env,
+    token: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SlotReply {
+    token: Option<u64>,
+}
+
+impl TransferSlot {
+    /// Wait briefly for a free slot under the account-wide cap shared with job transfers.
+    pub(crate) async fn acquire(env: &Env) -> Result<Self, ApiError> {
+        let command = Command::Slot {
+            max_concurrency: consumer::max_concurrency(env),
+        };
+        for attempt in 0..DIRECT_SLOT_TRIES {
+            if attempt > 0 {
+                Delay::from(std::time::Duration::from_millis(DIRECT_SLOT_WAIT_MS)).await;
+            }
+            let reply: SlotReply = ledger::call(env, &command).await?;
+            if let Some(token) = reply.token {
+                return Ok(Self {
+                    env: env.clone(),
+                    token: Some(token),
+                });
+            }
+        }
+        Err(ApiError::new(503, "transfers_busy"))
+    }
+
+    pub(crate) async fn release(mut self) {
+        if let Some(token) = self.token.take() {
+            let _ = ledger::call::<serde_json::Value>(&self.env, &Command::Release { token }).await;
+        }
+    }
+}
+
+impl Drop for TransferSlot {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            let env = self.env.clone();
+            worker::wasm_bindgen_futures::spawn_local(async move {
+                let _ = ledger::call::<serde_json::Value>(&env, &Command::Release { token }).await;
+            });
+        }
+    }
+}
+
+const DIRECT_SLOT_TRIES: u32 = 5;
+const DIRECT_SLOT_WAIT_MS: u64 = 1_000;

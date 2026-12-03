@@ -3,6 +3,7 @@
 
 pub mod catalog;
 pub mod credentials;
+pub mod jobs;
 pub mod resolve;
 pub mod session;
 pub mod tagger;
