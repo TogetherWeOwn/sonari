@@ -8,12 +8,18 @@ routes = [{ pattern = "catalog-api.pyr8zdl.com", custom_domain = true }]
 [observability]
 enabled = true
 head_sampling_rate = 1
+redact_query_string = true
 
 # Structured request logs only: invocation logs would record request URLs, and file links
 # carry their signature in the query string.
 [observability.logs]
 enabled = true
 invocation_logs = false
+
+# Keep request logs at full sampling for ID lookup, and sample higher-volume spans.
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.05
 
 [vars]
 APP_NAME = "Sonari"

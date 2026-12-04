@@ -40,7 +40,12 @@ enum Reply {
     RejectedApp,
 }
 
-pub(crate) async fn route(env: &Env, id: &str, url: &Url) -> Result<Response, ApiError> {
+pub(crate) async fn route(
+    env: &Env,
+    id: &str,
+    url: &Url,
+    request_id: &str,
+) -> Result<Response, ApiError> {
     let track_id = id
         .bytes()
         .all(|byte| byte.is_ascii_digit())
@@ -56,7 +61,7 @@ pub(crate) async fn route(env: &Env, id: &str, url: &Url) -> Result<Response, Ap
         Some("5") => 5,
         _ => return Err(ApiError::bad("invalid_quality")),
     };
-    let file = resolve(env, track_id, quality).await?;
+    let file = resolve(env, track_id, quality, Some(request_id)).await?;
     Response::from_json(&json!({
         "url": file.url.expose(),
         "format_id": file.format_id,
@@ -67,8 +72,13 @@ pub(crate) async fn route(env: &Env, id: &str, url: &Url) -> Result<Response, Ap
     .map_err(|_| ApiError::INTERNAL)
 }
 
-pub(crate) async fn resolve(env: &Env, track_id: u64, quality: u8) -> Result<TrackFile, ApiError> {
-    session::with_session(env, async |active, _| {
+pub(crate) async fn resolve(
+    env: &Env,
+    track_id: u64,
+    quality: u8,
+    request_id: Option<&str>,
+) -> Result<TrackFile, ApiError> {
+    session::with_session(env, request_id, async |active, _| {
         let request = FileRequest {
             env,
             track_id,
@@ -492,19 +502,14 @@ mod tests {
             };
             assert_eq!(error.code, expected);
             let response = error.body("test-request-id");
-            let log = RequestLog::default().entry(
-                route,
-                error.status,
-                "test-request-id",
-                Some(error.code),
-            );
+            let log = RequestLog::default().entry(route, error.status, Some(error.code));
             let output = format!("{response} {log} {wrapped:?} {}", wrapped[1]);
             assert!(
                 values.iter().all(|secret| !output.contains(secret)),
                 "sensitive data leaked"
             );
         }
-        let log = RequestLog::default().entry(route, 200, "test-request-id", None);
+        let log = RequestLog::default().entry(route, 200, None);
         assert!(
             values
                 .iter()

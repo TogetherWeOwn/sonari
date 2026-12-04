@@ -118,7 +118,7 @@ pub(crate) async fn create(
     let job = read(env, &id, caller).await?;
     console_log!(
         "{}",
-        json!({"event": "job_created", "key": caller.label, "job": id, "type": request.kind, "tracks": tracks})
+        json!({"event": "job_created", "request_id": log.request_id, "key": caller.label, "job": id, "type": request.kind, "tracks": tracks})
     );
     Response::from_json(&job.detail())
         .map(|response| response.with_status(202))
