@@ -219,7 +219,7 @@ async fn handle(
         match route {
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) => return jobs::status(env, id, caller).await,
-            Route::JobFiles(id) => return jobs::files(req, env, id, caller).await,
+            Route::JobFiles(id) => return jobs::files(req, env, ctx, id, caller).await,
             Route::JobFile(id, name) => return jobs::file(req, env, ctx, id, name, caller).await,
             _ => {}
         }
