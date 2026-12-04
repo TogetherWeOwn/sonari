@@ -489,7 +489,7 @@ mod tests {
     fn match_keys_use_validated_queries_and_keep_modes_distinct() {
         let isrc = cache_key("/v1/match?limit=010&isrc=us-sm1-99-00543");
         assert_eq!(isrc, cache_key("/v1/match?isrc=USSM19900543&unused=caller"));
-        assert!(isrc.ends_with("/match?isrc=ussm19900543&limit=10"));
+        assert!(isrc.ends_with("/match/v2?isrc=ussm19900543&limit=10"));
         assert_ne!(isrc, cache_key("/v1/match?isrc=USSM19900543&limit=11"));
         assert_ne!(isrc, cache_key("/v1/search?type=isrc&q=USSM19900543"));
         assert_eq!(
@@ -504,10 +504,26 @@ mod tests {
             cache_key("/v1/match?artist=Two+Words&title=One"),
             cache_key("/v1/match?artist=Two&title=Words+One")
         );
+        let canonical = cache_key("/v1/match?artist=Bjork&title=Joga&duration=200&explicit=false");
+        assert_eq!(
+            canonical,
+            cache_key("/v1/match?title=J%C3%B3ga+%282011+Remaster%29+%5BClean%5D&artist=BJ%C3%96RK+ft.+Guest&duration=0200")
+        );
+        for variant in [
+            "artist=Bjork&title=Joga&duration=201&explicit=false",
+            "artist=Bjork&title=Joga&duration=200",
+            "artist=Bjork&title=Joga&duration=200&explicit=true",
+            "artist=Bjork&title=Joga+%28Live%29&duration=200&explicit=false",
+        ] {
+            assert_ne!(canonical, cache_key(&format!("/v1/match?{variant}")));
+        }
         for query in [
             "isrc=USSM19900543&isrc=USSM19900543",
             "isrc=USSM19900543&limit=0",
             "isrc=USSM19900543&upc=886443927087",
+            "isrc=USSM19900543&duration=0",
+            "isrc=USSM19900543&duration=1.5",
+            "isrc=USSM19900543&explicit=maybe",
         ] {
             let url = Url::parse(&format!("https://example.test/v1/match?{query}")).unwrap();
             assert!(Route::Match.catalog_request(&url).is_err(), "{query}");

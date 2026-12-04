@@ -1,0 +1,135 @@
+[
+  {
+    "name": "accent, apostrophe, featured suffix and reissue",
+    "artist": "BÉYONCÉ feat. Guest",
+    "title": "Don’t Stop [2011 Remastered Version]",
+    "tracks": [
+      {"id": 1, "title": "Don't Stop", "performer": {"name": "Another Artist"}},
+      {"id": 2, "title": "Dont Stop (feat. Guest)", "version": "Deluxe Edition", "performer": {"name": "Beyoncé"}},
+      {"id": 3, "title": "Don't Stop (Live at the Hall)", "performer": {"name": "Beyoncé"}}
+    ],
+    "order": ["2", "3", "1"],
+    "reason": "title matches, artist matches"
+  },
+  {
+    "name": "duration tolerance outranks an extended recording",
+    "artist": "The Artists",
+    "title": "One Song",
+    "duration": 200,
+    "tracks": [
+      {"id": 1, "title": "One Song", "duration": 264, "performer": {"name": "The Artists"}},
+      {"id": 2, "title": "One Song", "duration": 206, "performer": {"name": "The Artists"}},
+      {"id": 3, "title": "One Song", "duration": 198, "performer": {"name": "The Artists"}},
+      {"id": 4, "title": "One Song", "performer": {"name": "The Artists"}}
+    ],
+    "order": ["3", "2", "4", "1"],
+    "reason": "duration matches"
+  },
+  {
+    "name": "duration outside the tolerance earns less confidence",
+    "artist": "The Artists",
+    "title": "Short Song",
+    "duration": 25,
+    "tracks": [
+      {"id": 1, "title": "Short Song", "duration": 29, "performer": {"name": "The Artists"}},
+      {"id": 2, "title": "Short Song", "duration": 28, "performer": {"name": "The Artists"}}
+    ],
+    "order": ["2", "1"],
+    "reason": "duration within tolerance"
+  },
+  {
+    "name": "clean is preferred over unknown and explicit",
+    "artist": "The Artists",
+    "title": "One Song (Clean Version)",
+    "tracks": [
+      {"id": 1, "title": "One Song", "parental_warning": true, "performer": {"name": "The Artists"}},
+      {"id": 2, "title": "One Song", "performer": {"name": "The Artists"}},
+      {"id": 3, "title": "One Song", "version": "Clean", "performer": {"name": "The Artists"}}
+    ],
+    "order": ["3", "2", "1"],
+    "reason": "clean preference matches"
+  },
+  {
+    "name": "query flag can prefer explicit over a clean title tag",
+    "artist": "The Artists",
+    "title": "One Song (Clean)",
+    "explicit": true,
+    "tracks": [
+      {"id": 1, "title": "One Song", "parental_warning": false, "performer": {"name": "The Artists"}},
+      {"id": 2, "title": "One Song", "parental_warning": true, "performer": {"name": "The Artists"}}
+    ],
+    "order": ["2", "1"],
+    "reason": "explicit preference matches"
+  },
+  {
+    "name": "requested live recording at a specific venue",
+    "artist": "Årtist",
+    "title": "Memory — Live at City Hall",
+    "tracks": [
+      {"id": 1, "title": "Memory", "version": "Live at the Arena", "performer": {"name": "Artist"}},
+      {"id": 2, "title": "Memory (Live)", "performer": {"name": "Artist"}},
+      {"id": 3, "title": "Memory", "version": "Live at City Hall", "performer": {"name": "Artist"}},
+      {"id": 4, "title": "Memory", "performer": {"name": "Artist"}}
+    ],
+    "order": ["3", "2", "1", "4"],
+    "reason": "recording version matches"
+  },
+  {
+    "name": "a named remix beats an unknown mix and the original",
+    "artist": "Headliner with Guest",
+    "title": "Night Flight (Orbit Remix)",
+    "tracks": [
+      {"id": 1, "title": "Night Flight", "performer": {"name": "Headliner"}},
+      {"id": 2, "title": "Night Flight - Orbit Remix", "performer": {"name": "Headliner"}},
+      {"id": 3, "title": "Night Flight (Remix)", "performer": {"name": "Headliner"}}
+    ],
+    "order": ["2", "3", "1"],
+    "reason": "recording version matches"
+  },
+  {
+    "name": "combined upstream version credits keep radio edits distinct",
+    "artist": "The Artists",
+    "title": "One Song",
+    "tracks": [
+      {"id": 1, "title": "One Song", "version": "Radio Edit - feat. Guest", "performer": {"name": "The Artists"}},
+      {"id": 2, "title": "One Song", "version": "Original Version", "performer": {"name": "The Artists"}}
+    ],
+    "order": ["2", "1"],
+    "reason": "title matches, artist matches"
+  },
+  {
+    "name": "literal artist name and meaningful subtitle",
+    "artist": "Sleeping With Sirens",
+    "title": "Signal (Part II)",
+    "tracks": [
+      {"id": 1, "title": "Signal", "performer": {"name": "Sleeping With Sirens"}},
+      {"id": 2, "title": "Signal (Part II)", "performer": {"name": "Sleeping"}},
+      {"id": 3, "title": "Signal (Part II)", "performer": {"name": "Sleeping With Sirens"}}
+    ],
+    "order": ["3", "2", "1"],
+    "reason": "title matches, artist matches"
+  },
+  {
+    "name": "Japanese voiced consonants remain distinct",
+    "artist": "Example",
+    "title": "ガラス",
+    "tracks": [
+      {"id": 1, "title": "カラス", "performer": {"name": "Example"}},
+      {"id": 2, "title": "ガラス", "performer": {"name": "Example"}}
+    ],
+    "order": ["2", "1"],
+    "reason": "title matches, artist matches"
+  },
+  {
+    "name": "punctuation-only artist and stable order on tied releases",
+    "artist": "!!!",
+    "title": "Song – Original Mix",
+    "tracks": [
+      {"id": 1, "title": "Song", "performer": {"name": "?"}},
+      {"id": 2, "title": "Song", "performer": {"name": "!!!"}},
+      {"id": 3, "title": "Song (Remastered)", "performer": {"name": "!!!"}}
+    ],
+    "order": ["2", "3", "1"],
+    "reason": "title matches, artist matches"
+  }
+]
