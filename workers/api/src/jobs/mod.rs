@@ -3,12 +3,13 @@
 
 mod consumer;
 pub(crate) mod ledger;
+mod playlist;
 mod source;
 mod storage;
 
 use catalog_core::jobs::{
     daily_usage_entry, link_signature, object_key, plan, utc_day, valid_file_name, valid_job_id,
-    verify_link, CreateRequest, Job, JobKind, Policies, R2Usage, LINK_TTL_SECONDS,
+    verify_link, CreateRequest, Job, JobKind, Policies, R2Usage, LINK_TTL_SECONDS, OWNER,
 };
 use catalog_core::resolve::Kind;
 use serde::Deserialize;
@@ -24,6 +25,10 @@ use crate::{now_ms, ApiError, Caller};
 use ledger::{Command, Created, Notify};
 
 const MAX_BODY_BYTES: usize = 4 * 1024;
+
+fn can_access_kind(caller: &Caller, kind: JobKind) -> bool {
+    kind != JobKind::Playlist || caller.label == OWNER
+}
 
 pub(crate) async fn queue(batch: MessageBatch<Task>, env: &Env) {
     consumer::consume(batch, env).await;
@@ -64,6 +69,9 @@ pub(crate) async fn create(
         return Err(ApiError::new(413, "body_too_large"));
     }
     let request = CreateRequest::parse(&body).map_err(ApiError::bad)?;
+    if !can_access_kind(caller, request.kind) {
+        return Err(ApiError::new(403, "forbidden"));
+    }
     let policy = policies(env)?.policy(&caller.label);
     if let Some(url) = &request.callback_url {
         if policy.callback_key(url).is_none() {
@@ -73,11 +81,19 @@ pub(crate) async fn create(
     let kind = match request.kind {
         JobKind::Album => Kind::Album,
         JobKind::Track => Kind::Track,
+        JobKind::Playlist => Kind::Playlist,
     };
     let lookup = Url::parse("https://jobs.internal/").map_err(|_| ApiError::INTERNAL)?;
     let (call, _) = Route::Entity(kind, &request.id).call(&lookup)?;
-    let metadata = crate::catalog(env, &call).await?;
-    let plan = plan(request.kind, &metadata).map_err(|code| ApiError::new(422, code))?;
+    let plan = if request.kind == JobKind::Playlist {
+        let started = now_ms();
+        let result = playlist::load(env, call, &log.request_id).await;
+        log.upstream_ms = now_ms().saturating_sub(started);
+        result?
+    } else {
+        let metadata = crate::catalog(env, &call).await?;
+        plan(request.kind, &metadata).map_err(|code| ApiError::new(422, code))?
+    };
     let id = crate::random_id().map_err(|_| ApiError::INTERNAL)?;
     log.job = Some(id.clone());
     let mut job = Job::new(id.clone(), caller.label.clone(), &request, plan, now_ms());
@@ -150,7 +166,8 @@ async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
         },
     )
     .await?;
-    job.ok_or(ApiError::NOT_FOUND)
+    job.filter(|job| can_access_kind(caller, job.kind()))
+        .ok_or(ApiError::NOT_FOUND)
 }
 
 pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
@@ -378,3 +395,35 @@ impl Drop for TransferSlot {
 
 const DIRECT_SLOT_TRIES: u32 = 5;
 const DIRECT_SLOT_WAIT_MS: u64 = 1_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catalog_core::jobs::{hex, Access};
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn playlist_jobs_require_the_owner_key_even_among_download_callers() {
+        let service_hash = hex(&Sha256::digest(b"service-key"));
+        let config = json!({"service": {"key_sha256": service_hash, "scopes": ["download"]}});
+        let policies = Policies::parse(Some(&config.to_string())).unwrap();
+        let authenticate = |header| {
+            crate::authorize(
+                header,
+                "owner-key",
+                "reader-key",
+                &policies,
+                Access::Download,
+            )
+        };
+        let owner = authenticate(Some("Bearer owner-key")).ok().unwrap();
+        assert!(can_access_kind(&owner, JobKind::Playlist));
+        let service = authenticate(Some("Bearer service-key")).ok().unwrap();
+        assert!(!can_access_kind(&service, JobKind::Playlist));
+        assert!(can_access_kind(&service, JobKind::Album));
+        assert!(can_access_kind(&service, JobKind::Track));
+        for header in [None, Some("Bearer reader-key")] {
+            assert_eq!(authenticate(header).err().unwrap().status, 403);
+        }
+    }
+}
