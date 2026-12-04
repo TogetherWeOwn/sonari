@@ -28,6 +28,8 @@ pub enum Route<'a> {
     TlsTrace,
     Meta(Endpoint<'a>),
     Match,
+    KeySelf,
+    KeyUsage,
     Jobs,
     Job(&'a str),
     JobFiles(&'a str),
@@ -68,6 +70,8 @@ routes! {
     ["featured", "types"] => Self::Meta(Endpoint::FeaturedTypes),
     ["resolve"] => Self::Resolve,
     ["match"] => Self::Match,
+    ["keys", "self"] => Self::KeySelf,
+    ["keys", "usage"] => Self::KeyUsage,
     ["session", "status"] => Self::SessionStatus,
     ["ops", "tls"] => Self::TlsTrace,
     ["artists", id, "albums"] => Self::ArtistReleases(id),
@@ -118,6 +122,8 @@ impl<'a> Route<'a> {
             Self::TlsTrace => "/v1/ops/tls",
             Self::Meta(endpoint) => endpoint.name(),
             Self::Match => "/v1/match",
+            Self::KeySelf => "/v1/keys/self",
+            Self::KeyUsage => "/v1/keys/usage",
             Self::Jobs => "/v1/jobs",
             Self::Job(_) => "/v1/jobs/:id",
             Self::JobFiles(_) => "/v1/jobs/:id/files",
@@ -127,7 +133,8 @@ impl<'a> Route<'a> {
 
     pub fn access(self) -> Access {
         match self {
-            Self::SessionStatus | Self::TlsTrace => Access::Owner,
+            Self::SessionStatus | Self::TlsTrace | Self::KeyUsage => Access::Owner,
+            Self::OpenApi | Self::KeySelf => Access::AnyKey,
             Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
             Self::TrackFile(_)
             | Self::TrackDownload(_)
@@ -241,6 +248,8 @@ impl<'a> Route<'a> {
             | Self::TrackFile(_)
             | Self::Match
             | Self::TrackDownload(_)
+            | Self::KeySelf
+            | Self::KeyUsage
             | Self::Jobs
             | Self::Job(_)
             | Self::JobFiles(_)

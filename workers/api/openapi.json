@@ -3,7 +3,7 @@
   "info": {
     "title": "Catalog API",
     "version": "1.0.0",
-    "description": "Private catalog and download API. Send a bearer key in Authorization. Operations marked catalog require catalog scope, download operations require download scope, and owner operations require the owner key. Each response carries X-Request-Id for troubleshooting. For JSON failures, branch on the stable error code and use request_id for support. The x-error-codes catalog lists HTTP status and meaning. The rate limit is 60 requests per key per minute at each Cloudflare location."
+    "description": "Private catalog and download API. Send a bearer key in Authorization. Operations marked any-key accept any active key. Catalog operations require catalog scope, download operations require download scope, and owner operations require the owner key. Each response carries X-Request-Id for troubleshooting. For JSON failures, branch on the stable error code and use request_id for support. The x-error-codes catalog lists HTTP status and meaning. The rate limit is 60 requests per key per minute at each Cloudflare location."
   },
   "servers": [{"url": "/"}],
   "security": [{"bearerAuth": []}],
@@ -517,6 +517,44 @@
         }
       }
     },
+    "/v1/keys/self": {
+      "get": {
+        "operationId": "getOwnKeyUsage",
+        "summary": "Read limits and usage for your key",
+        "x-access": "any-key",
+        "responses": {
+          "200": {
+            "description": "The caller's key limits and counters, including this request.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OwnKeyUsage"}}}
+          },
+          "401": {"$ref": "#/components/responses/Error401"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/keys/usage": {
+      "get": {
+        "operationId": "listKeyUsage",
+        "summary": "Read limits and usage for configured keys",
+        "x-access": "owner",
+        "responses": {
+          "200": {
+            "description": "The limits and counters for configured keys, including revoked service keys.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/KeyUsageSummary"}}}
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
     "/v1/labels": {
       "get": {
         "operationId": "listLabels",
@@ -783,7 +821,7 @@
         "operationId": "getOpenApi",
         "summary": "Read the API contract",
         "description": "The OpenAPI 3.1 document includes the stable HTTP JSON error catalog under x-error-codes.",
-        "x-access": "catalog",
+        "x-access": "any-key",
         "responses": {
           "200": {
             "description": "Read the API contract.",
@@ -1179,7 +1217,7 @@
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
       "Error401": {
-        "description": "A valid catalog bearer key is required.",
+        "description": "An active bearer key with any scope required by the operation is required.",
         "headers": {
           "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
           "WWW-Authenticate": {"description": "Bearer credentials are required.", "schema": {"const": "Bearer"}}
@@ -1912,6 +1950,37 @@
         "properties": {"id": {"type": ["string", "null"]}, "name": {"type": ["string", "null"]}},
         "required": ["id", "name"]
       },
+      "KeyUsage": {
+        "type": "object",
+        "required": ["label", "scopes", "max_jobs_in_flight", "revoked", "jobs_in_flight", "requests_today", "jobs_today"],
+        "properties": {
+          "label": {"type": "string", "description": "The public label assigned to the key."},
+          "scopes": {"type": "array", "items": {"type": "string", "enum": ["catalog", "download"]}},
+          "max_jobs_in_flight": {"type": "integer", "minimum": 0, "description": "The job limit for the key. Zero for keys without download scope."},
+          "revoked": {"type": "boolean"},
+          "jobs_in_flight": {"type": "integer", "minimum": 0},
+          "requests_today": {"type": "integer", "minimum": 0, "description": "Recorded routed requests during the UTC day."},
+          "jobs_today": {"type": "integer", "minimum": 0, "description": "Jobs created during the UTC day."}
+        }
+      },
+      "OwnKeyUsage": {
+        "allOf": [
+          {"$ref": "#/components/schemas/KeyUsage"},
+          {
+            "type": "object",
+            "required": ["day"],
+            "properties": {"day": {"type": "string", "format": "date", "description": "UTC date of the daily counters."}}
+          }
+        ]
+      },
+      "KeyUsageSummary": {
+        "type": "object",
+        "required": ["day", "keys"],
+        "properties": {
+          "day": {"type": "string", "format": "date", "description": "UTC date of the daily counters."},
+          "keys": {"type": "array", "items": {"$ref": "#/components/schemas/KeyUsage"}}
+        }
+      },
       "OpenApiDocument": {
         "type": "object",
         "properties": {
@@ -2350,7 +2419,7 @@
     },
     "unauthorized": {
       "status": 401,
-      "meaning": "A bearer key with catalog access is missing, invalid, revoked or outside its scope."
+      "meaning": "The bearer key is missing, invalid, revoked or lacks catalog scope on a catalog operation."
     },
     "unknown_field": {
       "status": 400,

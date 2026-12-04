@@ -57,14 +57,14 @@ mod tests {
                 [&method],
                 "{template}"
             );
-            let access = match route.access() {
-                Access::Catalog => "catalog",
-                Access::Owner => "owner",
-                Access::Download => "download",
+            let (access, denial) = match route.access() {
+                Access::AnyKey => ("any-key", "401"),
+                Access::Catalog => ("catalog", "401"),
+                Access::Owner => ("owner", "403"),
+                Access::Download => ("download", "403"),
             };
             let operation = &operations[&method];
             assert_eq!(operation["x-access"], access, "{template}");
-            let denial = if access == "catalog" { "401" } else { "403" };
             assert_eq!(
                 operation["responses"][denial]["$ref"],
                 format!("#/components/responses/Error{denial}"),
