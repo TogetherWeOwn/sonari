@@ -4,10 +4,13 @@ use catalog_core::catalog::{meta::Meta, Resource};
 use catalog_core::resolve::{resolve_url, valid_id, CatalogRef, Kind};
 use worker::Url;
 
+use crate::matching;
 use crate::meta::{isrc, search_term, Endpoint};
 pub use catalog_core::jobs::Access;
 
 use crate::ApiError;
+
+pub(crate) const SEARCH_TTL: u32 = 600;
 
 #[derive(Clone, Copy)]
 pub enum Route<'a> {
@@ -114,13 +117,22 @@ impl<'a> Route<'a> {
         }
     }
 
+    pub fn catalog_request(self, url: &Url) -> Result<CatalogRequest, ApiError> {
+        if matches!(self, Self::Match) {
+            return Ok(CatalogRequest::Match(matching::Lookup::parse(url)?));
+        }
+        let (call, resolved) = self.call(url)?;
+        Ok(CatalogRequest::Upstream(call, resolved))
+    }
+
     pub fn call(self, url: &Url) -> Result<(Call, Option<CatalogRef>), ApiError> {
         let query = Query::parse(url)?;
         let mut resolved = None;
         let call = match self {
             Self::Search => {
                 let term = search_term(&query)?;
-                let (path, resource, term) = match query.get("type").unwrap_or("album") {
+                let kind = query.get("type").unwrap_or("album").to_ascii_lowercase();
+                let (path, resource, term) = match kind.as_str() {
                     "album" => ("catalog/search", Resource::Search(Kind::Album), term.into()),
                     "track" => ("catalog/search", Resource::Search(Kind::Track), term.into()),
                     "artist" => (
@@ -149,7 +161,7 @@ impl<'a> Route<'a> {
                     ),
                     _ => return Err(ApiError::bad("invalid_search_type")),
                 };
-                let mut call = Call::new(path, resource, 600);
+                let mut call = Call::new(path, resource, SEARCH_TTL);
                 call.arg("query", term);
                 call.page(&query)?;
                 if let Resource::Meta(Meta::MostPopular { .. }) = resource {
@@ -206,6 +218,21 @@ impl<'a> Route<'a> {
             | Self::Unknown => return Err(ApiError::NOT_FOUND),
         };
         Ok((call, resolved))
+    }
+}
+
+pub(crate) enum CatalogRequest {
+    Upstream(Call, Option<CatalogRef>),
+    Match(matching::Lookup),
+}
+
+impl CatalogRequest {
+    pub fn cache_entry(&self, url: &Url) -> Option<(String, u32)> {
+        match self {
+            Self::Upstream(call, _) if call.ttl > 0 => Some((call.cache_key(url), call.ttl)),
+            Self::Match(lookup) => Some((lookup.cache_key(url), SEARCH_TTL)),
+            Self::Upstream(..) => None,
+        }
     }
 }
 
@@ -312,12 +339,8 @@ impl Call {
         Ok(url)
     }
 
-    pub fn cache_key(&self, url: &Url) -> String {
-        let mut key = url.clone();
-        key.set_path(&format!("/.catalog-cache/v3/{}", self.path));
-        key.set_query(None);
-        key.set_fragment(None);
-        key.query_pairs_mut().extend_pairs(&self.args);
+    fn cache_key(&self, url: &Url) -> String {
+        let mut args = self.args.clone();
         if let Resource::Search(kind) = self.resource {
             let kind = match kind {
                 Kind::Album => "album",
@@ -326,22 +349,170 @@ impl Call {
                 Kind::Playlist => "playlist",
                 Kind::Label | Kind::Genre => unreachable!("unsupported search kind"),
             };
-            key.query_pairs_mut().append_pair("type", kind);
+            args.insert("type", kind.to_owned());
         }
         if let Resource::Meta(view) = self.resource {
-            key.query_pairs_mut().append_pair("view", view.name());
+            args.insert("view", view.name().to_owned());
         }
         if let Resource::Meta(Meta::MostPopular { offset, limit }) = self.resource {
-            key.query_pairs_mut()
-                .append_pair("window", &format!("{offset}-{limit}"));
+            args.insert("window", format!("{offset}-{limit}"));
         }
-        key.into()
+        cache_key(url, self.path, &args)
     }
+}
+
+pub(crate) fn cache_key(url: &Url, path: &str, args: &BTreeMap<&str, String>) -> String {
+    let mut key = url.clone();
+    key.set_path(&format!("/.catalog-cache/v3/{path}"));
+    key.set_query(None);
+    key.set_fragment(None);
+    let _ = key.set_username("");
+    let _ = key.set_password(None);
+    key.query_pairs_mut().extend_pairs(args);
+    key.into()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Access, Route};
+    use super::{Access, Route, Url};
+
+    fn cache_entry(path: &str) -> Option<(String, u32)> {
+        let url = Url::parse(&format!("https://example.test{path}")).unwrap();
+        Route::from_path(url.path())
+            .catalog_request(&url)
+            .unwrap_or_else(|error| panic!("{path}: {}", error.code))
+            .cache_entry(&url)
+    }
+
+    fn cache_key(path: &str) -> String {
+        cache_entry(path)
+            .expect("catalog route has a cache entry")
+            .0
+    }
+
+    #[test]
+    fn catalog_gets_have_the_expected_ttl() {
+        let cases = [
+            ("/v1/search?q=music", 600),
+            ("/v1/search/count?q=music", 600),
+            ("/v1/match?isrc=USSM19900543", 600),
+            ("/v1/albums/a1", 86400),
+            ("/v1/tracks/1", 86400),
+            ("/v1/artists/1", 86400),
+            ("/v1/artists/1/albums", 86400),
+            ("/v1/artists/1/page", 86400),
+            ("/v1/artists/1/similar", 86400),
+            ("/v1/labels", 86400),
+            ("/v1/labels/1", 86400),
+            ("/v1/playlists/1", 600),
+            ("/v1/playlists/featured", 600),
+            ("/v1/playlists/tags", 21600),
+            ("/v1/genres", 21600),
+            ("/v1/featured", 21600),
+            ("/v1/featured/types", 21600),
+            ("/v1/discover", 600),
+            ("/v1/discover/featured", 600),
+            ("/v1/resolve?url=https://play.qobuz.com/album/a1", 86400),
+            ("/v1/resolve?url=https://play.qobuz.com/track/1", 86400),
+            ("/v1/resolve?url=https://play.qobuz.com/artist/1", 86400),
+            ("/v1/resolve?url=https://play.qobuz.com/label/1", 86400),
+            ("/v1/resolve?url=https://play.qobuz.com/playlist/1", 600),
+            ("/v1/resolve?url=https://play.qobuz.com/genre/1", 21600),
+        ];
+        for (path, ttl) in cases {
+            let route = Route::from_path(path.split('?').next().unwrap());
+            assert_eq!(route.method(), "GET", "{path}");
+            assert_eq!(route.access(), Access::Catalog, "{path}");
+            assert_eq!(cache_entry(path).map(|(_, ttl)| ttl), Some(ttl), "{path}");
+        }
+    }
+
+    #[test]
+    fn private_and_non_catalog_routes_have_no_cache_entry() {
+        for path in [
+            "/health",
+            "/v1/jobs",
+            "/v1/jobs/job1",
+            "/v1/jobs/job1/files",
+            "/v1/jobs/job1/files/01-01.flac",
+            "/v1/tracks/1/file",
+            "/v1/tracks/1/download",
+            "/v1/me",
+            "/v1/me/favorites",
+            "/v1/me/favorites/ids",
+            "/v1/me/playlists",
+            "/v1/me/purchases",
+            "/v1/ops/tls",
+            "/v1/session/status",
+        ] {
+            let url = Url::parse(&format!("https://example.test{path}")).unwrap();
+            let request = Route::from_path(url.path()).catalog_request(&url);
+            assert!(
+                request
+                    .ok()
+                    .and_then(|request| request.cache_entry(&url))
+                    .is_none(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_keys_sort_and_canonicalize_only_recognized_inputs() {
+        let canonical = "/v1/search?q=Example+Song&type=album";
+        assert_eq!(
+            cache_key(canonical),
+            cache_key("/v1/search/?type=ALBUM&offset=00&q=%20Example%20Song&unused=caller&limit=025#fragment")
+        );
+        assert!(cache_key(canonical).ends_with("?limit=25&offset=0&query=Example+Song&type=album"));
+        assert_ne!(
+            cache_key(canonical),
+            cache_key("/v1/search?q=Example+Song&type=track")
+        );
+        assert_ne!(cache_key(canonical), cache_key("/v1/search?q=example+song"));
+        assert_ne!(cache_key("/v1/albums/a1"), cache_key("/v1/albums/A1"));
+        assert_eq!(
+            cache_key("/v1/search?type=isrc&q=us-sm1-99-00543"),
+            cache_key("/v1/search?q=USSM19900543&type=isrc")
+        );
+        assert_ne!(
+            cache_key("/v1/search?type=popular&q=music&offset=0"),
+            cache_key("/v1/search?type=popular&q=music&offset=1")
+        );
+        assert_eq!(
+            cache_key("/v1/resolve?url=https://play.qobuz.com/album/a1%3Fshare%3D1"),
+            cache_key("/v1/albums/a1")
+        );
+    }
+
+    #[test]
+    fn match_keys_use_validated_queries_and_keep_modes_distinct() {
+        let isrc = cache_key("/v1/match?limit=010&isrc=us-sm1-99-00543");
+        assert_eq!(isrc, cache_key("/v1/match?isrc=USSM19900543&unused=caller"));
+        assert!(isrc.ends_with("/match?isrc=ussm19900543&limit=10"));
+        assert_ne!(isrc, cache_key("/v1/match?isrc=USSM19900543&limit=11"));
+        assert_ne!(isrc, cache_key("/v1/search?type=isrc&q=USSM19900543"));
+        assert_eq!(
+            cache_key("/v1/match?upc=886443927087"),
+            cache_key("/v1/match?limit=10&upc=00886443927087")
+        );
+        assert_eq!(
+            cache_key("/v1/match?artist=Two+Words&title=One"),
+            cache_key("/v1/match?title=%20One%20&artist=Two%20Words&limit=10")
+        );
+        assert_ne!(
+            cache_key("/v1/match?artist=Two+Words&title=One"),
+            cache_key("/v1/match?artist=Two&title=Words+One")
+        );
+        for query in [
+            "isrc=USSM19900543&isrc=USSM19900543",
+            "isrc=USSM19900543&limit=0",
+            "isrc=USSM19900543&upc=886443927087",
+        ] {
+            let url = Url::parse(&format!("https://example.test/v1/match?{query}")).unwrap();
+            assert!(Route::Match.catalog_request(&url).is_err(), "{query}");
+        }
+    }
 
     #[test]
     fn job_routes_need_the_download_scope() {

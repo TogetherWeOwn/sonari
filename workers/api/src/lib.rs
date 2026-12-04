@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use worker::wasm_bindgen::JsCast;
 use worker::*;
 
-use crate::routes::{Access, Call, Route};
+use crate::routes::{Access, Call, CatalogRequest, Route};
 
 /// An authenticated key. The raw key is kept only to sign and verify its own file links.
 pub(crate) struct Caller {
@@ -240,55 +240,66 @@ async fn handle(
         slot.release().await;
         return result;
     }
-    if matches!(route, Route::Match) {
-        let started = now_ms();
-        let result = matching::find(env, &url).await;
-        log.upstream_ms = now_ms().saturating_sub(started);
-        return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
-    }
-    let (call, resolved) = route.call(&url)?;
+    let request = route.catalog_request(&url)?;
     if route.access() == Access::Owner {
         // Owner account data never enters the shared cache.
+        let CatalogRequest::Upstream(call, _) = request else {
+            return Err(ApiError::INTERNAL);
+        };
         let started = now_ms();
         let result = owner_catalog(env, &call, &log.request_id).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
     }
-    let cache = Cache::default();
-    let key = call.cache_key(&url);
-    let cached = match cache.get(&key, false).await {
-        Ok(Some(mut response)) => response.json::<Value>().await.ok(),
-        _ => None,
-    };
-    let value = match cached {
-        Some(value) => {
-            log.cache_hit = true;
-            value
-        }
-        None => {
-            let started = now_ms();
-            let result = catalog(env, &call).await;
-            log.upstream_ms = now_ms().saturating_sub(started);
-            let value = result?;
-            if let Ok(mut response) = Response::from_json(&value) {
-                if response
-                    .headers_mut()
-                    .set("Cache-Control", &format!("public, max-age={}", call.ttl))
-                    .is_ok()
-                {
-                    ctx.wait_until(async move {
-                        let _ = cache.put(&key, response).await;
-                    });
-                }
-            }
-            value
+
+    let (key, ttl) = request.cache_entry(&url).ok_or(ApiError::INTERNAL)?;
+    let load = async {
+        match &request {
+            CatalogRequest::Upstream(call, _) => catalog(env, call).await,
+            CatalogRequest::Match(lookup) => lookup.find(env).await,
         }
     };
-    let value = match resolved {
-        Some(reference) => json!({ "type": reference.kind, "id": reference.id, "object": value }),
-        None => value,
+    let value = cached_catalog(ctx, log, key, ttl, load).await?;
+    let value = match request {
+        CatalogRequest::Upstream(_, Some(reference)) => {
+            json!({ "type": reference.kind, "id": reference.id, "object": value })
+        }
+        _ => value,
     };
     Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
+}
+
+async fn cached_catalog(
+    ctx: &Context,
+    log: &mut RequestLog,
+    key: String,
+    ttl: u32,
+    load: impl std::future::Future<Output = std::result::Result<Value, ApiError>>,
+) -> std::result::Result<Value, ApiError> {
+    let cache = Cache::default();
+    if let Ok(Some(mut response)) = cache.get(&key, false).await {
+        if let Ok(value) = response.json::<Value>().await {
+            log.cache_hit = true;
+            return Ok(value);
+        }
+    }
+
+    let started = now_ms();
+    let result = load.await;
+    log.upstream_ms = now_ms().saturating_sub(started);
+    let value = result?;
+    if let Ok(mut response) = Response::from_json(&value) {
+        if response
+            .headers_mut()
+            .set("Cache-Control", &format!("public, max-age={ttl}"))
+            .is_ok()
+        {
+            ctx.wait_until(async move {
+                let _ = cache.put(&key, response).await;
+            });
+        }
+    }
+    Ok(value)
 }
 
 fn authenticate(req: &Request, env: &Env, access: Access) -> std::result::Result<Caller, ApiError> {

@@ -2,7 +2,7 @@
 
 use catalog_core::catalog::{me::Me, meta::Meta, Resource};
 
-use crate::routes::{Call, Query};
+use crate::routes::{Call, Query, SEARCH_TTL};
 use crate::ApiError;
 
 /// Views that embed editorial playlists re-check visibility every 10 minutes,
@@ -83,7 +83,7 @@ impl<'a> Endpoint<'a> {
         let call = |path, view, ttl| Call::new(path, Resource::Meta(view), ttl);
         Ok(match self {
             Self::SearchCount => {
-                let mut count = call("catalog/count", Meta::Count, 600);
+                let mut count = call("catalog/count", Meta::Count, SEARCH_TTL);
                 count.arg("query", search_term(query)?);
                 count
             }
@@ -111,7 +111,8 @@ impl<'a> Endpoint<'a> {
                     PLAYLIST_VIEW_TTL,
                 );
                 if let Some(kind) = query.get("type") {
-                    if !matches!(kind, "albums" | "artists" | "playlists") {
+                    let kind = kind.to_ascii_lowercase();
+                    if !matches!(kind.as_str(), "albums" | "artists" | "playlists") {
                         return Err(ApiError::bad("invalid_featured_type"));
                     }
                     featured.arg("type", kind);
@@ -126,8 +127,11 @@ impl<'a> Endpoint<'a> {
                     Meta::FeaturedPlaylists,
                     PLAYLIST_VIEW_TTL,
                 );
-                let kind = query.get("type").unwrap_or("editor-picks");
-                if !matches!(kind, "editor-picks" | "last-created") {
+                let kind = query
+                    .get("type")
+                    .unwrap_or("editor-picks")
+                    .to_ascii_lowercase();
+                if !matches!(kind.as_str(), "editor-picks" | "last-created") {
                     return Err(ApiError::bad("invalid_featured_type"));
                 }
                 featured.arg("type", kind);
