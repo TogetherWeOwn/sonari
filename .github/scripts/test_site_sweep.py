@@ -80,11 +80,20 @@ class Cloudflare:
             if len(res) < 100 or (info.get("total_count") is not None and len(out) >= info["total_count"]):
                 return out
             page += 1
+    def kv_seen(self, ns_id, now):
+        """KV namespaces carry no timestamps: keep a first-seen marker inside the
+        namespace itself, so age and idle rules apply to it with no outside state."""
+        url = f"{CF}/accounts/{self.a}/storage/kv/namespaces/{ns_id}/values/__ts_sweep_seen"
+        code, body = self.http("GET", url, self.t)
+        if code == 200 and isinstance(body, dict) and body.get("seen"):
+            return ts(body["seen"])
+        self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
+        return now
     def delete(self, path):
         code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
         return code in (200, 204, 404), code, body
 
-def inventory(cf, prefix):
+def inventory(cf, prefix, now=None):
     """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
@@ -103,7 +112,8 @@ def inventory(cf, prefix):
                           "created": ts(q.get("created_on")), "modified": ts(q.get("modified_on"))})
     for k in cf.get_all("storage/kv/namespaces"):
         if k["title"].startswith(prefix):
-            items.append({"kind": "kv", "name": k["title"], "id": k["id"], "created": None, "modified": None})
+            seen = cf.kv_seen(k["id"], now or dt.datetime.now(dt.timezone.utc))
+            items.append({"kind": "kv", "name": k["title"], "id": k["id"], "created": seen, "modified": None})
     for h in cf.get_all("hyperdrive/configs"):
         if h["name"].startswith(prefix):
             items.append({"kind": "hyperdrive", "name": h["name"], "id": h["id"],
@@ -193,7 +203,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
         if a.apply:
             cf.delete(f"workers/domains/{d['id']}")
         rc = 2
-    items = inventory(cf, prefix)
+    items = inventory(cf, prefix, now)
     groups = {}
     for i in items:
         groups.setdefault(site_key(i["name"], prefix), []).append(i)

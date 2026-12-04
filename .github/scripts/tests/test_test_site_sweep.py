@@ -1,4 +1,4 @@
-import datetime as dt, io, contextlib, unittest
+import datetime as dt, io, contextlib, json, unittest
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import test_site_sweep as S
@@ -7,12 +7,15 @@ NOW = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)
 def iso(h): return (NOW - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
 class FakeCF:
-    def __init__(self, scripts=(), d1=(), r2=(), domains=(), r2_full=()):
+    def __init__(self, scripts=(), d1=(), r2=(), domains=(), r2_full=(), kv=(), kv_seen=None):
+        self.kv_marks = dict(kv_seen or {})
         self.data = {"workers/scripts": list(scripts), "d1/database": list(d1), "r2/buckets": list(r2),
-                     "queues": [], "storage/kv/namespaces": [], "hyperdrive/configs": [], "workers/domains": list(domains)}
+                     "queues": [], "storage/kv/namespaces": list(kv), "hyperdrive/configs": [], "workers/domains": list(domains)}
         self.deleted, self.r2_full, self.a, self.t = [], set(r2_full), "acct", "tok"
         self.http = lambda *a, **k: (200, {})
     def get_all(self, path, key=None): return self.data[path]
+    def kv_seen(self, ns_id, now):
+        return self.kv_marks.setdefault(ns_id, now)
     def delete(self, path):
         self.deleted.append(path)
         if path.startswith("r2/buckets/") and path.split("/")[-1] in self.r2_full:
@@ -64,6 +67,31 @@ class T(unittest.TestCase):
                              {"id": "ts-sonari-pr2-api", "created_on": iso(1), "modified_on": iso(1)}])
         run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed", 2: "closed"})
         self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
+
+class KV(unittest.TestCase):
+    def test_kv_only_site_marked_then_deleted_when_old(self):
+        cf = FakeCF(kv=[{"title": "ts-sonari-cache-kv", "id": "k1"}])
+        rc, out = run(cf, "--apply")  # first sight: marker written, kept
+        self.assertEqual(cf.deleted, []); self.assertIn("k1", cf.kv_marks)
+        cf.kv_marks["k1"] = NOW - dt.timedelta(hours=73)
+        run(cf, "--apply")
+        self.assertEqual(cf.deleted, ["storage/kv/namespaces/k1"])
+    def test_kv_of_merged_pr_deleted_with_worker(self):
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr4-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    kv=[{"title": "ts-sonari-pr4-kv", "id": "k4"}])
+        run(cf, "--apply", prs={4: "merged"})
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr4-api?force=true", "storage/kv/namespaces/k4"])
+    def test_kv_of_other_project_untouched(self):
+        cf = FakeCF(kv=[{"title": "sonari-credentials", "id": "k9"}, {"title": "ts-nntunev2-pr1-kv", "id": "k8"}])
+        run(cf, "--apply"); self.assertEqual(cf.deleted, []); self.assertEqual(cf.kv_marks, {})
+    def test_real_kv_marker_roundtrip(self):
+        store = {}
+        def http(m, url, tok, body=None, ctype=None):
+            if m == "PUT": store[url] = json.loads(body); return 200, {}
+            return (200, store[url]) if url in store else (404, {})
+        cf = S.Cloudflare("t", "a", http=http)
+        first = cf.kv_seen("n1", NOW)
+        self.assertEqual(cf.kv_seen("n1", NOW + dt.timedelta(hours=5)), first)
 
 class P(unittest.TestCase):
     def test_paging_follows_pages_and_cursor_and_stops_on_repeat(self):
