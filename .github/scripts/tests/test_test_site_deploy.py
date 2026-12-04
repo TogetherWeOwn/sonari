@@ -22,6 +22,7 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["routes"], [])
             self.assertTrue(config["workers_dev"])
             self.assertFalse(config["preview_urls"])
+            self.assertIn("global_fetch_strictly_public", config["compatibility_flags"])
             self.assertNotIn("triggers", config)
             self.assertNotIn("id", config["kv_namespaces"][0])
             self.assertEqual(config["r2_buckets"][0]["bucket_name"], f"{prefix}-downloads")
@@ -32,6 +33,7 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["vars"]["DEPLOY_COMMIT"], "a" * 40)
 
         self.assertEqual(staging["kv_namespaces"][0]["id"], "b" * 32)
+        self.assertNotIn("global_fetch_strictly_public", staging.get("compatibility_flags", []))
         self.assertEqual(staging["vars"]["DEPLOY_COMMIT"], "c" * 40)
         self.assertEqual(staging["vars"]["QOBUZ_MAX_CONCURRENCY"], "4")
         self.assertEqual(staging["queues"]["consumers"][0]["max_concurrency"], 4)
