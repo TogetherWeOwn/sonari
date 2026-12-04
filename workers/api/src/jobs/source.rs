@@ -6,6 +6,7 @@ use futures_util::stream::LocalBoxStream;
 use futures_util::StreamExt;
 use worker::{Env, Url};
 
+use super::CoverCache;
 use crate::download;
 use crate::routes::Query;
 
@@ -46,7 +47,12 @@ pub(crate) struct TaggedTrack {
 }
 
 pub(crate) trait TrackSource {
-    async fn open(&self, env: &Env, request: TrackRequest<'_>) -> Result<TaggedTrack, SourceError>;
+    async fn open(
+        &self,
+        env: &Env,
+        request: TrackRequest<'_>,
+        cache: &mut CoverCache<'_>,
+    ) -> Result<TaggedTrack, SourceError>;
 }
 
 /// Resolves the signed file for the owner session and streams it through the tagger, so job
@@ -54,7 +60,12 @@ pub(crate) trait TrackSource {
 pub(crate) struct TaggedSource;
 
 impl TrackSource for TaggedSource {
-    async fn open(&self, env: &Env, request: TrackRequest<'_>) -> Result<TaggedTrack, SourceError> {
+    async fn open(
+        &self,
+        env: &Env,
+        request: TrackRequest<'_>,
+        cache: &mut CoverCache<'_>,
+    ) -> Result<TaggedTrack, SourceError> {
         let track_id = request
             .track_id
             .parse()
@@ -63,7 +74,7 @@ impl TrackSource for TaggedSource {
             .map_err(|_| SourceError::fatal("internal_error"))?;
         let query = Query::parse(&lookup).map_err(|_| SourceError::fatal("internal_error"))?;
         // G1: errors carry codes only; the signed file URL never leaves the download module.
-        let tagged = download::tagged(env, track_id, request.quality, &query, None)
+        let tagged = download::tagged(env, track_id, request.quality, &query, None, Some(cache))
             .await
             .map_err(|error| SourceError {
                 code: error.code.to_owned(),

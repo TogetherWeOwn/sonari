@@ -296,7 +296,7 @@ enum Field {
 }
 
 /// Width and height of a JPEG or PNG, when the header says.
-fn picture_size(data: &[u8]) -> (u32, u32) {
+pub fn picture_size(data: &[u8]) -> (u32, u32) {
     if data.len() >= 24 && data.starts_with(b"\x89PNG\r\n\x1a\n") && &data[12..16] == b"IHDR" {
         let read =
             |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);

@@ -1,17 +1,17 @@
 //! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
 
 use catalog_core::jobs::{callback_signature, object_key, Outcome, Policies, R2Usage, StoredFile};
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::{
     console_log, AbortSignal, Env, Fetch, Headers, Message, MessageBatch, MessageExt, Method,
-    QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect,
+    QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
 use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, Notify};
 use super::source::{SourceError, TaggedSource, TrackRequest, TrackSource};
-use super::storage;
+use super::{storage, CoverCache};
 use crate::now_ms;
 
 /// Queue `max_retries`; a track still waiting for a slot near this gives up instead of
@@ -134,6 +134,7 @@ async fn run_track(
                     track_id: &task.track_id,
                     quality: job.quality,
                 },
+                &mut CoverCache::new(env, &bucket, &job.id, Some(index), &mut usage),
             )
             .await?;
         let name = format!("{}.{}", task.stem, track.format.extension());
@@ -265,7 +266,17 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
             catalog_core::jobs::AssetKind::Cover => "image/jpeg",
             catalog_core::jobs::AssetKind::Booklet => "application/pdf",
         };
-        let result = match fetch_public(&asset.source).await {
+        let body = if matches!(asset.kind, catalog_core::jobs::AssetKind::Cover) {
+            fetch_job_cover(
+                &asset.source,
+                &mut CoverCache::new(env, &bucket, id, None, &mut usage),
+                id,
+            )
+            .await
+        } else {
+            fetch_public(&asset.source).await
+        };
+        let result = match body {
             Ok(body) => storage::upload(
                 &bucket,
                 &object_key(&job.id, &asset.name),
@@ -310,7 +321,29 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
     }
 }
 
-/// Fetch a public cover or booklet from the store's image CDN.
+async fn fetch_job_cover(
+    raw: &str,
+    cache: &mut CoverCache<'_>,
+    job: &str,
+) -> Result<super::source::Chunks, SourceError> {
+    if let Ok(url) = Url::parse(raw) {
+        if url.scheme() == "https" {
+            if let Some(picture) = cache.picture(&url).await {
+                return Ok(stream::once(async { Ok(picture.data) }).boxed_local());
+            }
+            console_log!(
+                "{}",
+                json!({
+                    "event": "job_cover", "job": job, "track": null,
+                    "outcome": "asset_fallback", "cdn_fetches": 1,
+                })
+            );
+        }
+    }
+    fetch_public(raw).await
+}
+
+/// Stream a public cover or booklet from the store's image CDN.
 async fn fetch_public(url: &str) -> Result<super::source::Chunks, SourceError> {
     if !url.starts_with("https://") {
         return Err(SourceError::fatal("asset_url_invalid"));

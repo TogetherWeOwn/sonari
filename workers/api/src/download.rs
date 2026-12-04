@@ -11,6 +11,7 @@ use worker::{
     Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Url,
 };
 
+use crate::jobs::CoverCache;
 use crate::routes::{Call, Query};
 use crate::{now_ms, send_upstream, track_file, upstream_body, ApiError, RequestLog};
 
@@ -40,7 +41,7 @@ pub(crate) async fn route(
         _ => return Err(ApiError::bad("invalid_quality")),
     };
     let started = now_ms();
-    let tagged = tagged(env, track_id, quality, &query, Some(&log.request_id)).await?;
+    let tagged = tagged(env, track_id, quality, &query, Some(&log.request_id), None).await?;
     let (track, format, body) = (tagged.track, tagged.format, tagged.body);
     log.upstream_ms = now_ms().saturating_sub(started);
 
@@ -77,6 +78,7 @@ pub(crate) async fn tagged(
     quality: u8,
     query: &Query,
     request_id: Option<&str>,
+    mut cache: Option<&mut CoverCache<'_>>,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
     let id = track_id.to_string();
     let (file, metadata) = future::join(
@@ -85,7 +87,19 @@ pub(crate) async fn tagged(
     )
     .await;
     let (file, (track, mut tags)) = (file?, metadata?);
-    tags.cover = cover(&track).await;
+    for raw in cover_urls(&track, None) {
+        let Ok(url) = Url::parse(&raw) else { continue };
+        if url.scheme() != "https" {
+            continue;
+        }
+        tags.cover = match &mut cache {
+            Some(cache) => cache.picture(&url).await,
+            None => fetch_cover(&url).await,
+        };
+        if tags.cover.is_some() {
+            break;
+        }
+    }
     let source = open_file(file.url.expose()).await?;
     let (format, body) = start(source, tags).await?;
     Ok(TaggedFile {
@@ -114,40 +128,24 @@ async fn metadata(env: &Env, id: &str, query: &Query) -> Result<(Track, Tags), A
     Ok((track, tags))
 }
 
-/// The largest cover that fits a tag. A missing cover never fails the download.
-async fn cover(track: &Track) -> Option<Picture> {
-    for raw in cover_urls(track, None) {
-        let Ok(url) = Url::parse(&raw) else { continue };
-        if url.scheme() != "https" {
-            continue;
-        }
-        let Ok(request) = Request::new(url.as_str(), Method::Get) else {
-            continue;
-        };
-        let Ok(response) = send_upstream(request).await else {
-            continue;
-        };
-        if response.status_code() != 200 {
-            continue;
-        }
-        let mime = response
-            .headers()
-            .get("Content-Type")
-            .ok()
-            .flatten()
-            .filter(|mime| mime.starts_with("image/"))
-            .unwrap_or_else(|| "image/jpeg".into());
-        if declared_length(&response).is_some_and(|length| length > MAX_PICTURE_BYTES as u64) {
-            continue;
-        }
-        let Ok(body) = body_stream(&response) else {
-            continue;
-        };
-        if let Some(data) = read_capped(body, MAX_PICTURE_BYTES).await {
-            return Some(Picture { mime, data });
-        }
+/// Fetch one cover candidate, keeping only a complete body small enough for a tag.
+pub(crate) async fn fetch_cover(url: &Url) -> Option<Picture> {
+    let request = Request::new(url.as_str(), Method::Get).ok()?;
+    let response = send_upstream(request).await.ok()?;
+    if response.status_code() != 200
+        || declared_length(&response).is_some_and(|length| length > MAX_PICTURE_BYTES as u64)
+    {
+        return None;
     }
-    None
+    let mime = response
+        .headers()
+        .get("Content-Type")
+        .ok()
+        .flatten()
+        .filter(|mime| mime.starts_with("image/"))
+        .unwrap_or_else(|| "image/jpeg".into());
+    let data = read_capped(whole_body(&response)?, MAX_PICTURE_BYTES).await?;
+    Some(Picture { mime, data })
 }
 
 async fn open_file(
