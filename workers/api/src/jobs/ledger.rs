@@ -10,6 +10,7 @@ use catalog_core::jobs::{
 };
 use std::time::Duration;
 
+use futures_util::lock::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,7 +19,7 @@ use worker::{
     Method, Request, RequestInit, Response, Result, State, Storage,
 };
 
-use super::consumer::Task;
+use super::{consumer::Task, cover};
 use crate::{now_ms, ApiError};
 
 const META: &str = "meta";
@@ -152,14 +153,22 @@ pub(crate) async fn call<T: DeserializeOwned>(
 pub struct JobLedger {
     state: State,
     env: Env,
+    cover_fill: Mutex<()>,
 }
 
 impl DurableObject for JobLedger {
     fn new(state: State, env: Env) -> Self {
-        Self { state, env }
+        Self {
+            state,
+            env,
+            cover_fill: Mutex::new(()),
+        }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
+        if req.path() == cover::FILL_PATH {
+            return cover::serve_fill(&self.env, &self.cover_fill, req).await;
+        }
         let command: Command = req.json().await?;
         let storage = self.state.storage();
         let now = now_ms();

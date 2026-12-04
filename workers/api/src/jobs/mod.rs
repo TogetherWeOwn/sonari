@@ -2,6 +2,7 @@
 //! signed file links they hand out. Every route needs a key with the `download` scope.
 
 mod consumer;
+mod cover;
 mod file_range;
 pub(crate) mod ledger;
 mod playlist;
@@ -22,6 +23,7 @@ use worker::{
 };
 
 pub(crate) use consumer::Task;
+pub(crate) use cover::CoverCache;
 
 use crate::routes::{Query, Route};
 use crate::{now_ms, ApiError, Caller};
