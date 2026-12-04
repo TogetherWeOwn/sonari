@@ -18,7 +18,9 @@ def now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 def answers(url):
     try:
-        with urllib.request.urlopen(url, timeout=5) as r:
+        # Cloudflare rejects Python's default User-Agent with 403 / error 1010, so send our own.
+        req = urllib.request.Request(url, headers={"User-Agent": "sonari-test-site-selftest/1.0"})
+        with urllib.request.urlopen(req, timeout=5) as r:
             body = r.read()
             return body == b"test-site ok", f"{r.status} {body[:80]!r}"
     except Exception as e:
