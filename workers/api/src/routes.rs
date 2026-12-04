@@ -27,6 +27,8 @@ pub enum Route<'a> {
     TlsTrace,
     Meta(Endpoint<'a>),
     Match,
+    KeySelf,
+    KeyUsage,
     Jobs,
     Job(&'a str),
     JobFiles(&'a str),
@@ -48,6 +50,8 @@ impl<'a> Route<'a> {
             ["", "v1", "featured"] => Self::Featured,
             ["", "v1", "resolve"] => Self::Resolve,
             ["", "v1", "match"] => Self::Match,
+            ["", "v1", "keys", "self"] => Self::KeySelf,
+            ["", "v1", "keys", "usage"] => Self::KeyUsage,
             ["", "v1", "session", "status"] => Self::SessionStatus,
             ["", "v1", "ops", "tls"] => Self::TlsTrace,
             ["", "v1", "artists", id, "albums"] => Self::ArtistReleases(id),
@@ -89,6 +93,8 @@ impl<'a> Route<'a> {
             Self::TlsTrace => "/v1/ops/tls",
             Self::Meta(endpoint) => endpoint.name(),
             Self::Match => "/v1/match",
+            Self::KeySelf => "/v1/keys/self",
+            Self::KeyUsage => "/v1/keys/usage",
             Self::Jobs => "/v1/jobs",
             Self::Job(_) => "/v1/jobs/:id",
             Self::JobFiles(_) => "/v1/jobs/:id/files",
@@ -98,7 +104,8 @@ impl<'a> Route<'a> {
 
     pub fn access(self) -> Access {
         match self {
-            Self::SessionStatus | Self::TlsTrace => Access::Owner,
+            Self::SessionStatus | Self::TlsTrace | Self::KeyUsage => Access::Owner,
+            Self::KeySelf => Access::AnyKey,
             Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
             Self::TrackFile(_)
             | Self::TrackDownload(_)
@@ -211,6 +218,8 @@ impl<'a> Route<'a> {
             | Self::TrackFile(_)
             | Self::Match
             | Self::TrackDownload(_)
+            | Self::KeySelf
+            | Self::KeyUsage
             | Self::Jobs
             | Self::Job(_)
             | Self::JobFiles(_)
@@ -489,7 +498,7 @@ mod tests {
     fn match_keys_use_validated_queries_and_keep_modes_distinct() {
         let isrc = cache_key("/v1/match?limit=010&isrc=us-sm1-99-00543");
         assert_eq!(isrc, cache_key("/v1/match?isrc=USSM19900543&unused=caller"));
-        assert!(isrc.ends_with("/match?isrc=ussm19900543&limit=10"));
+        assert!(isrc.ends_with("/match/v2?isrc=ussm19900543&limit=10"));
         assert_ne!(isrc, cache_key("/v1/match?isrc=USSM19900543&limit=11"));
         assert_ne!(isrc, cache_key("/v1/search?type=isrc&q=USSM19900543"));
         assert_eq!(
@@ -504,10 +513,30 @@ mod tests {
             cache_key("/v1/match?artist=Two+Words&title=One"),
             cache_key("/v1/match?artist=Two&title=Words+One")
         );
+        assert_ne!(
+            cache_key("/v1/match?artist=Prince&title=Take+Me+%28With+U%29"),
+            cache_key("/v1/match?artist=Prince&title=Take+Me")
+        );
+        let canonical = cache_key("/v1/match?artist=Bjork&title=Joga&duration=200&explicit=false");
+        assert_eq!(
+            canonical,
+            cache_key("/v1/match?title=J%C3%B3ga+%282011+Remaster%29+%5BClean%5D&artist=BJ%C3%96RK+ft.+Guest&duration=0200")
+        );
+        for variant in [
+            "artist=Bjork&title=Joga&duration=201&explicit=false",
+            "artist=Bjork&title=Joga&duration=200",
+            "artist=Bjork&title=Joga&duration=200&explicit=true",
+            "artist=Bjork&title=Joga+%28Live%29&duration=200&explicit=false",
+        ] {
+            assert_ne!(canonical, cache_key(&format!("/v1/match?{variant}")));
+        }
         for query in [
             "isrc=USSM19900543&isrc=USSM19900543",
             "isrc=USSM19900543&limit=0",
             "isrc=USSM19900543&upc=886443927087",
+            "isrc=USSM19900543&duration=0",
+            "isrc=USSM19900543&duration=1.5",
+            "isrc=USSM19900543&explicit=maybe",
         ] {
             let url = Url::parse(&format!("https://example.test/v1/match?{query}")).unwrap();
             assert!(Route::Match.catalog_request(&url).is_err(), "{query}");
