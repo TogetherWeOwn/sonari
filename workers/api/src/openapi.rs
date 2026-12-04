@@ -64,6 +64,12 @@ mod tests {
             };
             let operation = &operations[&method];
             assert_eq!(operation["x-access"], access, "{template}");
+            let denial = if access == "catalog" { "401" } else { "403" };
+            assert_eq!(
+                operation["responses"][denial]["$ref"],
+                format!("#/components/responses/Error{denial}"),
+                "{template} must document the route's authentication failure"
+            );
             assert!(
                 operation.get("security").is_none(),
                 "{template} must inherit bearer auth"

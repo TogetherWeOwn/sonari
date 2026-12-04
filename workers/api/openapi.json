@@ -1140,7 +1140,7 @@
         "in": "path",
         "required": true,
         "description": "Identifier returned when the job was created.",
-        "schema": {"type": "string", "format": "uuid"}
+        "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
       },
       "SearchQuery": {
         "name": "q",
