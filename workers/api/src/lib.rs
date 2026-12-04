@@ -210,14 +210,7 @@ async fn handle(
             Route::KeyUsage => return keys::summary(env, caller).await,
             _ => {}
         }
-        // Metering failures must not interrupt existing API calls.
-        if let Err(error) = keys::record_request(env, caller).await {
-            console_log!(
-                "{}",
-                json!({"event": "key_usage_failed", "request_id": log.request_id,
-                       "key": caller.label, "error": error.code})
-            );
-        }
+        keys::record_request(env, ctx, caller, &log.request_id);
     }
     if matches!(route, Route::Health) {
         let configured = env.var("APP_NAME").ok().map(|value| value.to_string());

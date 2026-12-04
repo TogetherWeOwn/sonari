@@ -106,6 +106,8 @@ pub(crate) enum Command {
     },
     KeyRequest {
         hash: String,
+        /// When the Worker accepted the request, before any background dispatch.
+        at_ms: u64,
         /// When nonempty, read these credentials in the same command that counts the request.
         read: Vec<UsageKey>,
     },
@@ -362,8 +364,8 @@ impl DurableObject for JobLedger {
                 add_usage(&storage, usage, now).await?;
                 Response::from_json(&json!({}))
             }
-            Command::KeyRequest { hash, read } => {
-                let day = utc_day(now);
+            Command::KeyRequest { hash, at_ms, read } => {
+                let day = utc_day(at_ms);
                 let key = key_usage_key(&day, &hash);
                 let mut counts = key_counts(&storage, &key).await?;
                 counts.requests_today += 1;

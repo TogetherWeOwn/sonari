@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 
 use catalog_core::jobs::{hex, reader_label, Policies, Scope, OWNER};
 use serde::Serialize;
-use worker::{Env, Response};
+use serde_json::json;
+use worker::{console_log, Context, Env, Response};
 
 use crate::jobs::{
     ledger::{self, Command, UsageKey, UsageReport, UsageSnapshot},
     policies,
 };
-use crate::{reader_hashes, reader_keys, ApiError, Caller};
+use crate::{now_ms, reader_hashes, reader_keys, ApiError, Caller};
 
 #[derive(Serialize)]
 struct KeyUsage {
@@ -61,21 +62,28 @@ struct Summary {
 
 async fn count_request(
     env: &Env,
-    caller: &Caller,
+    hash: String,
+    at_ms: u64,
     read: Vec<UsageKey>,
 ) -> Result<UsageReport, ApiError> {
-    ledger::call(
-        env,
-        &Command::KeyRequest {
-            hash: caller.key_sha256(),
-            read,
-        },
-    )
-    .await
+    ledger::call(env, &Command::KeyRequest { hash, at_ms, read }).await
 }
 
-pub(crate) async fn record_request(env: &Env, caller: &Caller) -> Result<(), ApiError> {
-    count_request(env, caller, Vec::new()).await.map(|_| ())
+pub(crate) fn record_request(env: &Env, ctx: &Context, caller: &Caller, request_id: &str) {
+    let env = env.clone();
+    let hash = caller.key_sha256();
+    let label = caller.label.clone();
+    let request_id = request_id.to_owned();
+    let at_ms = now_ms();
+    ctx.wait_until(async move {
+        if let Err(error) = count_request(&env, hash, at_ms, Vec::new()).await {
+            console_log!(
+                "{}",
+                json!({"event": "key_usage_failed", "request_id": request_id,
+                       "key": label, "error": error.code})
+            );
+        }
+    });
 }
 
 pub(crate) async fn self_usage(env: &Env, caller: &Caller) -> Result<Response, ApiError> {
@@ -84,7 +92,8 @@ pub(crate) async fn self_usage(env: &Env, caller: &Caller) -> Result<Response, A
         label: caller.label.clone(),
         hash: caller.key_sha256(),
     }];
-    let UsageReport { day, mut snapshots } = count_request(env, caller, read).await?;
+    let UsageReport { day, mut snapshots } =
+        count_request(env, caller.key_sha256(), now_ms(), read).await?;
     let usage = snapshots.pop().ok_or(ApiError::INTERNAL)?;
     let key = KeyUsage::new(&policies, caller.label.clone(), false, usage);
     Response::from_json(&SelfUsage { day, key }).map_err(|_| ApiError::INTERNAL)
@@ -114,7 +123,8 @@ pub(crate) async fn summary(env: &Env, caller: &Caller) -> Result<Response, ApiE
             hash: hex(hash),
         })
         .collect();
-    let UsageReport { day, snapshots } = count_request(env, caller, read).await?;
+    let UsageReport { day, snapshots } =
+        count_request(env, caller.key_sha256(), now_ms(), read).await?;
     if snapshots.len() != configured.len() {
         return Err(ApiError::INTERNAL);
     }
