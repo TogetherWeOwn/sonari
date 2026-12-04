@@ -14,6 +14,8 @@ import time
 import tomllib
 import urllib.parse
 
+import pqc_check
+
 MAX_RESPONSE_BYTES = 1 << 20
 API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
 HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
@@ -467,6 +469,16 @@ def main():
         smoke(base_url, secrets["OWNER_API_KEY"], sha)
     except SmokeUnreachable:
         raise SystemExit(f"Smoke request to {base_url} failed") from None
+    # Post-quantum readiness is reported, not gated: Cloudflare owns both TLS stacks and
+    # classic X25519 stays as the fallback, so a classic result is a follow-up, not a rollback.
+    # Staging has no zone of its own, so both stages read the production zone's setting.
+    zone_host = tomllib.loads(Path("workers/api/wrangler.toml").read_text())["routes"][0]["pattern"]
+    checks = [
+        pqc_check.live(base_url, secrets["OWNER_API_KEY"]),
+        pqc_check.origin(zone_host, required("CLOUDFLARE_API_TOKEN")),
+    ]
+    for ok, message in checks:
+        print(message if ok else f"::warning::{message}")
 
 
 if __name__ == "__main__":

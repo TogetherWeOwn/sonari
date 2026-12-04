@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod resolve;
 pub mod session;
 pub mod tagger;
+pub mod tls_trace;
 pub mod track_file;
 
 /// Display name for the product, read from configuration (`APP_NAME`).

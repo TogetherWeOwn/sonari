@@ -218,6 +218,12 @@ async fn handle(
         log.upstream_ms = now_ms().saturating_sub(started);
         return status;
     }
+    if matches!(route, Route::TlsTrace) {
+        let started = now_ms();
+        let result = tls_trace().await;
+        log.upstream_ms = now_ms().saturating_sub(started);
+        return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
+    }
     let url = req
         .url()
         .map_err(|_| ApiError::bad("invalid_request_url"))?;
@@ -564,6 +570,18 @@ async fn send_upstream(request: Request) -> std::result::Result<Response, ApiErr
         .send_with_signal(&signal)
         .await
         .map_err(|_| ApiError::UPSTREAM)
+}
+
+/// Reports the key exchange this Worker's outbound fetch negotiates (release PQC check).
+async fn tls_trace() -> std::result::Result<catalog_core::tls_trace::TlsTrace, ApiError> {
+    let request = Request::new(catalog_core::tls_trace::TRACE_URL, Method::Get)
+        .map_err(|_| ApiError::UPSTREAM)?;
+    let mut response = send_upstream(request).await?;
+    if response.status_code() != 200 {
+        return Err(ApiError::UPSTREAM);
+    }
+    let body = response.text().await.map_err(|_| ApiError::UPSTREAM)?;
+    Ok(catalog_core::tls_trace::parse(&body))
 }
 
 fn now_ms() -> u64 {
