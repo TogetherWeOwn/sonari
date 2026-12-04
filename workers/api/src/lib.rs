@@ -1,3 +1,4 @@
+mod cost;
 mod credentials;
 mod download;
 mod jobs;
@@ -147,7 +148,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         version: env.var("DEPLOY_COMMIT").ok().map(|value| value.to_string()),
         ..RequestLog::default()
     };
-    let result = handle(&req, &env, &ctx, route, &mut log).await;
+    let (result, activity) = cost::measure(handle(&req, &env, &ctx, route, &mut log)).await;
     let (mut response, error) = match result {
         Ok(response) => (response, None),
         Err(error) => (error.response(&log.request_id)?, Some(error.code)),
@@ -162,21 +163,28 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .headers_mut()
         .set("X-Request-Id", &log.request_id)?;
     log.duration_ms = now_ms().saturating_sub(started);
-    console_log!("{}", log.entry(route, response.status_code(), error));
+    let mut entry = log.entry(route, response.status_code(), error);
+    entry["cost"] = activity.fields();
+    console_log!("{}", entry);
     Ok(response)
 }
 
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
-    jobs::sweep(&env).await;
-    session::hourly(&env).await;
-    credentials::hourly(&env).await;
-    jobs::daily_report(&env, event.schedule() as u64).await;
+    let ((), activity) = cost::measure(async {
+        jobs::sweep(&env).await;
+        session::hourly(&env).await;
+        credentials::hourly(&env).await;
+    })
+    .await;
+    activity.log("scheduled");
+    cost::daily(&env, event.schedule() as u64).await;
 }
 
 #[event(queue)]
 async fn queue(batch: MessageBatch<jobs::Task>, env: Env, _ctx: Context) -> Result<()> {
-    jobs::queue(batch, &env).await;
+    let ((), activity) = cost::measure(jobs::queue(batch, &env)).await;
+    activity.log("queue");
     Ok(())
 }
 
@@ -317,14 +325,17 @@ async fn cached_catalog(
                 .set("Content-Type", "application/json")
                 .map_err(|_| ApiError::INTERNAL)?;
             log.cache_hit = true;
+            cost::cache(true);
             return Ok(reply);
         }
         if let Ok(value) = response.json::<Value>().await {
             log.cache_hit = true;
+            cost::cache(true);
             return catalog_response(value, reference);
         }
     }
 
+    cost::cache(false);
     let started = now_ms();
     let result = load.await;
     log.upstream_ms = now_ms().saturating_sub(started);
@@ -632,6 +643,7 @@ async fn fetch_upstream(url: &Url, headers: Headers) -> std::result::Result<Resp
 
 async fn send_upstream(request: Request) -> std::result::Result<Response, ApiError> {
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(10_000));
+    cost::upstream();
     Fetch::Request(request)
         .send_with_signal(&signal)
         .await

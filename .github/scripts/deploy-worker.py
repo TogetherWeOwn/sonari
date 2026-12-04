@@ -40,6 +40,7 @@ def worker_config(stage, key=None):
     if stage:
         config.update(environments["staging"])
         config.pop("triggers")
+        config.pop("analytics_engine_datasets", None)
         if key is not None:
             validate_key(key)
             config.update(environments["test-site"])
@@ -607,7 +608,10 @@ def main():
         if value := os.environ.get(name):
             secrets[name] = value
     required("CLOUDFLARE_API_TOKEN")
-    required("CLOUDFLARE_ACCOUNT_ID")
+    account_id = required("CLOUDFLARE_ACCOUNT_ID")
+    if environment == "production":
+        secrets["COST_ANALYTICS_TOKEN"] = required("COST_ANALYTICS_TOKEN")
+        config["vars"].update(COST_ACCOUNT_ID=account_id, COST_WORKER_NAME=config["name"])
     sha = config["vars"]["DEPLOY_COMMIT"]
     workers_dev_url = f"https://{config['name']}.{subdomain}.workers.dev"
     hostname = config["routes"][0]["pattern"] if environment == "production" else None

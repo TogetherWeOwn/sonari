@@ -46,16 +46,20 @@ pub struct R2Inventory {
 }
 
 /// The daily log line Finance reads.
-pub fn daily_usage_entry(day: &str, inventory: Option<R2Inventory>, usage: R2Usage) -> Value {
+pub fn daily_usage_entry(
+    day: &str,
+    inventory: Option<R2Inventory>,
+    usage: Option<R2Usage>,
+) -> Value {
     json!({
         "event": "r2_daily_usage",
         "day": day,
         "inventory_complete": inventory.is_some(),
         "objects": inventory.as_ref().map(|totals| totals.objects),
         "stored_bytes": inventory.map(|totals| totals.stored_bytes),
-        "class_a_ops": usage.class_a,
-        "class_b_ops": usage.class_b,
-        "bytes_written": usage.bytes_written,
+        "class_a_ops": usage.map(|usage| usage.class_a),
+        "class_b_ops": usage.map(|usage| usage.class_b),
+        "bytes_written": usage.map(|usage| usage.bytes_written),
     })
 }
 
@@ -91,7 +95,7 @@ mod tests {
                 objects: 7,
                 stored_bytes: 99,
             }),
-            usage,
+            Some(usage),
         );
         assert_eq!(entry["inventory_complete"], true);
         assert_eq!(entry["objects"], 7);

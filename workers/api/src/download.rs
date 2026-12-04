@@ -165,6 +165,7 @@ async fn open_file(
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
     let fetch = Fetch::Request(request);
+    crate::cost::upstream();
     let signal = queued
         .then(|| AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(JOB_FILE_TIMEOUT_MS)));
     let send = std::pin::pin!(async {

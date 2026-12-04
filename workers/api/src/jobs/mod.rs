@@ -10,9 +10,8 @@ mod source;
 mod storage;
 
 use catalog_core::jobs::{
-    daily_usage_entry, link_signature, object_key, plan, utc_day, valid_file_name, valid_job_id,
-    verify_link, CreateRequest, Job, JobKind, Policies, R2Inventory, R2Usage, LINK_TTL_SECONDS,
-    OWNER,
+    link_signature, object_key, plan, valid_file_name, valid_job_id, verify_link, CreateRequest,
+    Job, JobKind, Policies, R2Inventory, R2Usage, LINK_TTL_SECONDS, OWNER,
 };
 use catalog_core::resolve::Kind;
 use serde::Deserialize;
@@ -300,6 +299,7 @@ pub(crate) async fn file(
         stored_file_response(object.ok_or(ApiError::NOT_FOUND)?, name, partial)
     }
     .await;
+    crate::cost::r2(usage);
     if usage.class_b > 0 {
         record_usage(env, ctx, usage);
     }
@@ -361,22 +361,19 @@ fn record_usage(env: &Env, ctx: &Context, usage: R2Usage) {
     });
 }
 
-/// Hourly cron: once a day, log yesterday's R2 operations plus current stored objects/bytes.
-pub(crate) async fn daily_report(env: &Env, scheduled_ms: u64) {
-    if !(scheduled_ms / 3_600_000).is_multiple_of(24) {
-        return;
-    }
-    let day = utc_day(scheduled_ms.saturating_sub(86_400_000));
-    let usage: R2Usage = match ledger::call(env, &Command::Report { day: day.clone() }).await {
-        Ok(usage) => usage,
-        Err(error) => {
-            console_log!(
-                "{}",
-                json!({"event": "r2_daily_usage_failed", "error": error.code})
-            );
-            return;
-        }
-    };
+/// Read the previous day's operation totals and scan the current inventory.
+pub(crate) async fn daily_r2_report(
+    env: &Env,
+    day: &str,
+) -> (Option<R2Inventory>, Option<R2Usage>) {
+    let usage = ledger::call(
+        env,
+        &Command::Report {
+            day: day.to_owned(),
+        },
+    )
+    .await
+    .ok();
     let (inventory, lists) = match env.bucket("DOWNLOADS") {
         Ok(bucket) => {
             scan_inventory(async |cursor| {
@@ -411,7 +408,7 @@ pub(crate) async fn daily_report(env: &Env, scheduled_ms: u64) {
         )
         .await;
     }
-    console_log!("{}", daily_usage_entry(&day, inventory, usage));
+    (inventory, usage)
 }
 
 struct InventoryPage {
@@ -580,7 +577,7 @@ mod inventory_tests {
             let (inventory, lists) = scan_two_pages(second);
             assert_eq!(lists, 2);
             assert_eq!(
-                daily_usage_entry("2026-12-03", inventory, usage),
+                catalog_core::jobs::daily_usage_entry("2026-12-03", inventory, Some(usage)),
                 json!({
                     "event": "r2_daily_usage",
                     "day": "2026-12-03",
