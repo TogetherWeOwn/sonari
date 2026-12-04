@@ -72,6 +72,20 @@ name = "catalog-api-staging"
 workers_dev = true
 routes = []
 
+# Sample every staging trace so one smoke request can verify redaction.
+[env.staging.observability]
+enabled = true
+head_sampling_rate = 1
+redact_query_string = true
+
+[env.staging.observability.logs]
+enabled = true
+invocation_logs = false
+
+[env.staging.observability.traces]
+enabled = true
+head_sampling_rate = 1
+
 [[env.staging.ratelimits]]
 name = "REQUEST_LIMIT"
 namespace_id = "783122402"

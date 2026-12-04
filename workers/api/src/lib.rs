@@ -96,6 +96,7 @@ impl ApiError {
 struct RequestLog {
     request_id: String,
     version: Option<String>,
+    /// Time until the response is ready, excluding consumption of a streamed body.
     duration_ms: u64,
     upstream_ms: u64,
     cache_hit: bool,
