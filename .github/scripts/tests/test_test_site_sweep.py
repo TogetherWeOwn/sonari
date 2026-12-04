@@ -160,7 +160,7 @@ class QueueCleanup(unittest.TestCase):
     def site(self):
         cf = FakeCF(scripts=[{"id": self.worker, "created_on": iso(1)}],
                     queues=[{"queue_name": self.queue, "queue_id": "q1",
-                             "consumers": [{"type": "worker", "script_name": self.worker, "consumer_id": "c1"}],
+                             "consumers": [{"type": "worker", "script": self.worker, "consumer_id": "c1"}],
                              "producers": [{"type": "worker", "script": self.worker}]}],
                     kv=[{"title": "ts-sonari-pr1-credentials", "id": "k1"}],
                     r2=[{"name": "ts-sonari-pr1-files"}])
@@ -214,6 +214,26 @@ class QueueCleanup(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("fixture patch failed", out)
         self.assertEqual(cf.deleted, [self.consumer_path])
+
+    def test_worker_consumer_name_variants(self):
+        for field in ("script_name", "service"):
+            with self.subTest(field=field):
+                cf = self.site()
+                consumer = cf.data["queues"][0]["consumers"][0]
+                consumer[field] = consumer.pop("script")
+                consumer["environment"] = "production"
+                rc, _ = run(cf, "--apply", prs={1: "closed"})
+                self.assertEqual(rc, 0)
+                self.assertEqual(cf.deleted[:2], [self.consumer_path, self.worker_path])
+
+    def test_other_consumer_environment_blocks_cleanup(self):
+        cf = self.site()
+        consumer = cf.data["queues"][0]["consumers"][0]
+        consumer["service"] = consumer.pop("script")
+        consumer["environment"] = "staging"
+        rc, _ = run(cf, "--apply", prs={1: "closed"})
+        self.assertEqual(rc, 1)
+        self.assertEqual(cf.deleted, [])
 
 class KVErr(unittest.TestCase):
     def test_read_error_keeps_clock_and_bad_marker_rewritten(self):

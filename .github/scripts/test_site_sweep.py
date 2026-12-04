@@ -210,7 +210,10 @@ def detach_queues(cf, items):
         readers, writers = queue_attachments(cf, queue)
         for reader in readers:
             consumer_id = reader.get("consumer_id")
-            if (reader.get("type") != "worker" or reader.get("script_name") not in workers
+            worker = reader.get("script_name") or reader.get("script")
+            if not worker and reader.get("environment") in (None, "production"):
+                worker = reader.get("service")
+            if (reader.get("type") != "worker" or worker not in workers
                     or not isinstance(consumer_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", consumer_id)):
                 raise RuntimeError(f"Unverified consumer on {queue['name']}")
             consumers.append((queue, consumer_id))
