@@ -16,14 +16,23 @@ pub struct TlsTrace {
     pub post_quantum: bool,
 }
 
+/// Trace values are short tokens like `TLSv1.3` or `http/2`; anything else is dropped.
+fn safe(value: &str) -> bool {
+    (1..=40).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
+}
+
 /// Keeps only the TLS fields; the trace's client IP and location are dropped.
 pub fn parse(body: &str) -> TlsTrace {
     let field = |name: &str| {
         body.lines()
             .filter_map(|line| line.split_once('='))
             .find(|(key, _)| key.trim() == name)
-            .map(|(_, value)| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
+            .map(|(_, value)| value.trim())
+            .filter(|value| safe(value))
+            .map(str::to_owned)
     };
     let kex = field("kex");
     TlsTrace {
@@ -61,5 +70,7 @@ mod tests {
         let missing = parse("tls=off\nkex=\n");
         assert_eq!(missing.kex, None);
         assert!(!missing.post_quantum);
+        let hostile = parse("tls=TLSv1.3\nkex=X25519MLKEM768 ::warning::x\nhttp=a\u{1b}b\n");
+        assert_eq!((hostile.kex, hostile.http), (None, None));
     }
 }

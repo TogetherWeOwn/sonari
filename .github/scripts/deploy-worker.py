@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -471,14 +472,35 @@ def main():
         raise SystemExit(f"Smoke request to {base_url} failed") from None
     # Post-quantum readiness is reported, not gated: Cloudflare owns both TLS stacks and
     # classic X25519 stays as the fallback, so a classic result is a follow-up, not a rollback.
+    report_pqc(base_url, secrets["OWNER_API_KEY"])
+
+
+def pqc_deadline(signum, frame):
+    raise TimeoutError
+
+
+def report_pqc(base_url, owner):
+    """Post-quantum readiness, reported but never fatal once the Worker is live."""
     # Staging has no zone of its own, so both stages read the production zone's setting.
     zone_host = tomllib.loads(Path("workers/api/wrangler.toml").read_text())["routes"][0]["pattern"]
-    checks = [
-        pqc_check.live(base_url, secrets["OWNER_API_KEY"]),
-        pqc_check.origin(zone_host, required("CLOUDFLARE_API_TOKEN")),
-    ]
-    for ok, message in checks:
-        print(message if ok else f"::warning::{message}")
+    checks = (
+        lambda: pqc_check.live(base_url, owner),
+        lambda: pqc_check.origin(zone_host, required("CLOUDFLARE_API_TOKEN")),
+    )
+    previous = signal.signal(signal.SIGALRM, pqc_deadline)
+    try:
+        for check in checks:
+            signal.alarm(90)
+            try:
+                ok, message = check()
+            except Exception:
+                # Never echo the exception: it can carry request headers.
+                ok, message = False, "PQC check did not finish"
+            finally:
+                signal.alarm(0)
+            print(message if ok else f"::warning::{message}")
+    finally:
+        signal.signal(signal.SIGALRM, previous)
 
 
 if __name__ == "__main__":

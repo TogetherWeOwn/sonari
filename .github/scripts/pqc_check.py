@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import urllib.parse
 from contextlib import closing
 from http.client import HTTPException, HTTPSConnection
@@ -63,18 +64,40 @@ def get_json(host, path, token):
         return None, {}
     try:
         value = json.loads(body) if len(body) <= MAX_BYTES else {}
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
         value = {}
     return status, value if isinstance(value, dict) else {}
 
 
+# Only these values are ever printed; anything else from a response becomes a fixed label.
+KEX_LABELS = {"X25519MLKEM768", "X25519Kyber768Draft00", "X25519", "P-256", "P-384", "P-521"}
+TLS_LABELS = {"TLSv1.3", "TLSv1.2"}
+ORIGIN_LABELS = {"supported", "preferred", "off"}
+
+
+def label(value, allowed):
+    return value if isinstance(value, str) and value in allowed else "unexpected"
+
+
+def owner_hosts():
+    """The deployed Worker's own hosts: the production domain and any workers.dev address."""
+    config = tomllib.loads((ROOT / "workers/api/wrangler.toml").read_text())
+    return {route["pattern"] for route in config.get("routes", [])}
+
+
 def live(base_url, owner):
     """Returns (ok, message) for the Worker's outbound key exchange."""
-    host = urllib.parse.urlsplit(base_url).netloc
+    parts = urllib.parse.urlsplit(base_url)
+    host = parts.hostname or ""
+    # The owner key only goes to this Worker's own production domain or a workers.dev host.
+    if parts.scheme != "https" or parts.port or not (
+        host in owner_hosts() or re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev", host)
+    ):
+        return False, "PQC live: base URL is not this Worker's https host"
     status, trace = get_json(host, "/v1/ops/tls", owner)
     if status != 200:
-        return False, f"PQC live: {base_url}/v1/ops/tls failed (HTTP {status})"
-    kex, tls = trace.get("kex"), trace.get("tls")
+        return False, f"PQC live: /v1/ops/tls failed (HTTP {status if isinstance(status, int) else 'none'})"
+    kex, tls = label(trace.get("kex"), KEX_LABELS), label(trace.get("tls"), TLS_LABELS)
     if trace.get("post_quantum") is not True:
         return False, f"PQC live: CLASSIC-ONLY Worker fetch kex={kex} tls={tls}"
     return True, f"PQC live: Worker fetch kex={kex} tls={tls}"
@@ -97,9 +120,10 @@ def origin(hostname, token):
     status, reply = get_json("api.cloudflare.com", path, token)
     value = reply.get("result", {}).get("value") if isinstance(reply.get("result"), dict) else None
     if status != 200 or value is None:
-        return False, f"PQC origin: setting not readable (HTTP {status})"
+        return False, "PQC origin: setting not readable"
     if value not in ("supported", "preferred"):
-        return False, f"PQC origin: CLASSIC-ONLY origin_post_quantum_encryption={value}"
+        shown = label(value, ORIGIN_LABELS)
+        return False, f"PQC origin: CLASSIC-ONLY origin_post_quantum_encryption={shown}"
     return True, f"PQC origin: origin_post_quantum_encryption={value}"
 
 

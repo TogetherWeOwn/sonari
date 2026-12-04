@@ -177,12 +177,8 @@ async fn handle(
     if matches!(route, Route::Unknown) {
         return Err(ApiError::NOT_FOUND);
     }
-    let allowed = if route.method() == "POST" {
-        Method::Post
-    } else {
-        Method::Get
-    };
-    if req.method() != allowed {
+    // The raw method: workers-rs reads unknown extension methods as GET.
+    if req.inner().method() != route.method() {
         return Err(ApiError::new(405, "method_not_allowed"));
     }
     // Only routed requests spend the key's request budget.
@@ -574,13 +570,23 @@ async fn send_upstream(request: Request) -> std::result::Result<Response, ApiErr
 
 /// Reports the key exchange this Worker's outbound fetch negotiates (release PQC check).
 async fn tls_trace() -> std::result::Result<catalog_core::tls_trace::TlsTrace, ApiError> {
-    let request = Request::new(catalog_core::tls_trace::TRACE_URL, Method::Get)
-        .map_err(|_| ApiError::UPSTREAM)?;
-    let mut response = send_upstream(request).await?;
+    use futures_util::StreamExt;
+    const MAX_TRACE_BYTES: usize = 4096;
+    let url = Url::parse(catalog_core::tls_trace::TRACE_URL).map_err(|_| ApiError::INTERNAL)?;
+    // Manual redirects: a 3xx is a failure, never another host's trace.
+    let mut response = fetch_upstream(&url, Headers::new()).await?;
     if response.status_code() != 200 {
         return Err(ApiError::UPSTREAM);
     }
-    let body = response.text().await.map_err(|_| ApiError::UPSTREAM)?;
+    let mut body = Vec::new();
+    let mut chunks = response.stream().map_err(|_| ApiError::UPSTREAM)?;
+    while let Some(chunk) = chunks.next().await {
+        body.extend(chunk.map_err(|_| ApiError::UPSTREAM)?);
+        if body.len() > MAX_TRACE_BYTES {
+            return Err(ApiError::UPSTREAM);
+        }
+    }
+    let body = String::from_utf8(body).map_err(|_| ApiError::UPSTREAM)?;
     Ok(catalog_core::tls_trace::parse(&body))
 }
 
