@@ -5,7 +5,7 @@ use std::time::Duration;
 use catalog_core::credentials::{bundle_version, parse_bundle, Credentials};
 use worker::{console_error, Delay, Env, Headers, Url};
 
-use crate::{fetch_upstream, now_ms, ApiError};
+use crate::{fetch_upstream, now_ms, ApiError, Upstream};
 
 const LOGIN: &str = "https://play.qobuz.com/login";
 const KV_KEY: &str = "upstream-credentials-v1";
@@ -166,7 +166,7 @@ async fn update(env: &Env, check: Check) -> Result<Credentials, ApiError> {
 
 async fn text(url: &str) -> Result<String, ApiError> {
     let url = Url::parse(url).map_err(|_| ApiError::CREDENTIALS)?;
-    let mut res = fetch_upstream(&url, Headers::new())
+    let mut res = fetch_upstream(&url, Headers::new(), Upstream::Credentials)
         .await
         .map_err(|_| ApiError::CREDENTIALS)?;
     if res.status_code() != 200 {

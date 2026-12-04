@@ -99,7 +99,7 @@ struct RequestLog {
     /// Time until the response is ready, excluding consumption of a streamed body.
     duration_ms: u64,
     upstream_ms: u64,
-    cache_hit: bool,
+    cache_hit: Option<bool>,
     /// Audit trail: which configured key called (label only, never the key) and which job.
     key: Option<String>,
     job: Option<String>,
@@ -113,7 +113,8 @@ impl RequestLog {
             "version": self.version,
             "duration_ms": self.duration_ms,
             "upstream_ms": self.upstream_ms,
-            "cache_hit": self.cache_hit,
+            "cache_hit": self.cache_hit == Some(true),
+            "cache": self.cache_hit.map(|hit| if hit { "hit" } else { "miss" }),
             "request_id": self.request_id,
             "error": error,
             "key": self.key,
@@ -260,11 +261,9 @@ async fn handle(
         Ok(Some(mut response)) => response.json::<Value>().await.ok(),
         _ => None,
     };
+    log.cache_hit = Some(cached.is_some());
     let value = match cached {
-        Some(value) => {
-            log.cache_hit = true;
-            value
-        }
+        Some(value) => value,
         None => {
             let started = now_ms();
             let result = catalog(env, &call).await;
@@ -522,7 +521,7 @@ async fn request_catalog(
             .set("X-User-Auth-Token", token)
             .map_err(|_| ApiError::INTERNAL)?;
     }
-    let mut response = fetch_upstream(&url, headers).await?;
+    let mut response = fetch_upstream(&url, headers, Upstream::Catalog).await?;
     let status = response.status_code();
     match status {
         200 => {
@@ -560,16 +559,45 @@ async fn request_catalog(
     }
 }
 
-async fn fetch_upstream(url: &Url, headers: Headers) -> std::result::Result<Response, ApiError> {
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Upstream {
+    Catalog,
+    Credentials,
+    Session,
+    Signing,
+    Cover,
+    Media,
+    Asset,
+    Callback,
+    TlsCheck,
+}
+
+impl Upstream {
+    /// Count fetch attempts, including retries and failures, using a fixed label only.
+    fn log_attempt(self) {
+        console_log!("{}", json!({"event": "upstream_fetch", "upstream": self}));
+    }
+}
+
+async fn fetch_upstream(
+    url: &Url,
+    headers: Headers,
+    upstream: Upstream,
+) -> std::result::Result<Response, ApiError> {
     let mut init = RequestInit::new();
     init.with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
-    send_upstream(request).await
+    send_upstream(request, upstream).await
 }
 
-async fn send_upstream(request: Request) -> std::result::Result<Response, ApiError> {
+async fn send_upstream(
+    request: Request,
+    upstream: Upstream,
+) -> std::result::Result<Response, ApiError> {
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(10_000));
+    upstream.log_attempt();
     Fetch::Request(request)
         .send_with_signal(&signal)
         .await
@@ -582,7 +610,7 @@ async fn tls_trace() -> std::result::Result<catalog_core::tls_trace::TlsTrace, A
     const MAX_TRACE_BYTES: usize = 4096;
     let url = Url::parse(catalog_core::tls_trace::TRACE_URL).map_err(|_| ApiError::INTERNAL)?;
     // Manual redirects: a 3xx is a failure, never another host's trace.
-    let mut response = fetch_upstream(&url, Headers::new()).await?;
+    let mut response = fetch_upstream(&url, Headers::new(), Upstream::TlsCheck).await?;
     if response.status_code() != 200 {
         return Err(ApiError::UPSTREAM);
     }
@@ -640,6 +668,23 @@ mod tests {
         assert_eq!(entry["version"], "example-commit");
         assert_eq!(entry["duration_ms"], 12);
         assert_eq!(entry["error"], "unauthorized");
+    }
+
+    #[test]
+    fn request_log_distinguishes_cache_misses_from_skipped_lookups() {
+        for (cache_hit, outcome) in [
+            (None, None),
+            (Some(false), Some("miss")),
+            (Some(true), Some("hit")),
+        ] {
+            let log = RequestLog {
+                cache_hit,
+                ..RequestLog::default()
+            };
+            let entry = log.entry(Route::Search, 200, None);
+            assert_eq!(entry["cache"], json!(outcome));
+            assert_eq!(entry["cache_hit"], json!(cache_hit == Some(true)));
+        }
     }
 
     fn hex_sha(key: &str) -> String {

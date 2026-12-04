@@ -12,7 +12,7 @@ use worker::{
 };
 
 use crate::routes::{Call, Query};
-use crate::{now_ms, send_upstream, track_file, upstream_body, ApiError, RequestLog};
+use crate::{now_ms, send_upstream, track_file, upstream_body, ApiError, RequestLog, Upstream};
 
 /// How long the file host may take to start answering. The body itself has no deadline.
 const FILE_HEADERS_TIMEOUT_MS: u64 = 30_000;
@@ -124,7 +124,7 @@ async fn cover(track: &Track) -> Option<Picture> {
         let Ok(request) = Request::new(url.as_str(), Method::Get) else {
             continue;
         };
-        let Ok(response) = send_upstream(request).await else {
+        let Ok(response) = send_upstream(request, Upstream::Cover).await else {
             continue;
         };
         if response.status_code() != 200 {
@@ -162,6 +162,7 @@ async fn open_file(
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
     let fetch = Fetch::Request(request);
+    Upstream::Media.log_attempt();
     let send = std::pin::pin!(fetch.send());
     let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_millis(
         FILE_HEADERS_TIMEOUT_MS

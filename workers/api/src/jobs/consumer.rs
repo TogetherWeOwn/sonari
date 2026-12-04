@@ -320,6 +320,7 @@ async fn fetch_public(url: &str) -> Result<super::source::Chunks, SourceError> {
     let request =
         Request::new_with_init(url, &init).map_err(|_| SourceError::fatal("asset_url_invalid"))?;
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(120_000));
+    crate::Upstream::Asset.log_attempt();
     let response = Fetch::Request(request)
         .send_with_signal(&signal)
         .await
@@ -419,6 +420,7 @@ async fn post_callback(url: &str, signing_key: &str, body: &str, sent_at: u64) -
         .with_redirect(RequestRedirect::Manual);
     let request = Request::new_with_init(url, &init).ok()?;
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(15_000));
+    crate::Upstream::Callback.log_attempt();
     let response = Fetch::Request(request)
         .send_with_signal(&signal)
         .await

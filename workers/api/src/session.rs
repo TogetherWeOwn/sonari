@@ -12,7 +12,7 @@ use worker::{
     RequestRedirect, Response,
 };
 
-use crate::{credentials, now_ms, send_upstream, ApiError};
+use crate::{credentials, now_ms, send_upstream, ApiError, Upstream};
 
 const API: &str = "https://www.qobuz.com/api.json/0.2/";
 // Leave room for cron and upstream latency between hourly keep-alives.
@@ -331,7 +331,7 @@ async fn request(
     init.with_headers(headers);
     let request = Request::new_with_init(&format!("{API}{path}"), &init)
         .map_err(|_| SessionError::Upstream)?;
-    send_upstream(request)
+    send_upstream(request, Upstream::Session)
         .await
         .map_err(|_| SessionError::Upstream)
 }
