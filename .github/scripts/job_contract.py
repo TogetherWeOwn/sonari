@@ -174,8 +174,12 @@ def poll(api, key, job_id, *, callback=False):
         require(job.get("id") == job_id, f"poll returned the wrong job ID rid={rid}")
         state = job.get("status")
         delivery = obj(job.get("callback"))
-        if state not in ("queued", "running", "done") or delivery.get("status") == "failed":
-            raise ContractError(f"job or callback failed rid={rid}")
+        if state not in ("queued", "running", "done"):
+            raise ContractError(f"job failed rid={rid}")
+        if delivery.get("status") == "failed":
+            status = delivery.get("last_status")
+            status = status if type(status) is int and 100 <= status <= 599 else "unavailable"
+            raise ContractError(f"callback failed receiver_status={status} rid={rid}")
         if state == "done" and (not callback or delivery.get("status") == "delivered"):
             print(f"poll completed job={job_id} HTTP 200 rid={rid}", flush=True)
             progress = obj(job.get("progress"))

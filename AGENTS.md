@@ -45,6 +45,8 @@ same `TEST_SITE_SHA`, `WORKERS_DEV_SUBDOMAIN`, `OWNER_API_KEY`, and Cloudflare
 account and token as the site deploy. The check installs and revokes its own
 service key and prints request IDs. Main CI deploys and deletes its own site
 for each attempt, and production requires the successful main run.
+Test sites use public fetch routing to reach the callback receiver on the same
+workers.dev zone.
 
 After recording proof, dispatch the same workflow with the same `key` and
 `delete=true`. Check that it reports zero remaining resources. The hourly sweep
