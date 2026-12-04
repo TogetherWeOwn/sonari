@@ -1,4 +1,5 @@
 import datetime as dt, io, contextlib, json, unittest
+from unittest.mock import Mock
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import test_site_sweep as S
@@ -12,12 +13,27 @@ class FakeCF:
         self.data = {"workers/scripts": list(scripts), "d1/database": list(d1), "r2/buckets": list(r2),
                      "queues": list(queues), "storage/kv/namespaces": list(kv), "hyperdrive/configs": list(hyperdrive), "workers/domains": list(domains)}
         self.deleted, self.r2_full, self.a, self.t = [], set(r2_full), "acct", "tok"
+        self.bindings, self.patched, self.failures = {}, [], set()
         self.http = lambda *a, **k: (200, {})
     def get_all(self, path, key=None): return self.data[path]
+    def read(self, path):
+        if path.startswith("queues/"):
+            return next((queue for queue in self.data["queues"] if queue["queue_id"] == path.split("/")[1]), None)
+        return {"bindings": self.bindings[path.split("/")[2]]}
+    def patch_bindings(self, path, bindings):
+        self.patched.append((path, bindings, list(self.deleted)))
+        for queue in self.data["queues"]:
+            queue.pop("producers", None)
     def kv_seen(self, ns_id, now):
         return self.kv_marks.setdefault(ns_id, now)
     def delete(self, path):
         self.deleted.append(path)
+        if path in self.failures:
+            return False, 403, {}
+        if "/consumers/" in path:
+            queue_path, consumer_id = path.rsplit("/consumers/", 1)
+            queue = self.read(queue_path)
+            queue["consumers"] = [entry for entry in queue["consumers"] if entry["consumer_id"] != consumer_id]
         if path.startswith("r2/buckets/") and path.split("/")[-1] in self.r2_full:
             return False, 409, {}
         return True, 200, {}
@@ -133,6 +149,90 @@ class ImmediateDelete(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api"}])
         with self.assertRaises(SystemExit):
             run(cf, "--apply", "--delete-key", "pr1-api")
+        self.assertEqual(cf.deleted, [])
+
+class QueueCleanup(unittest.TestCase):
+    worker = "ts-sonari-pr1-api"
+    queue = "ts-sonari-pr1-jobs"
+    consumer_path = "queues/q1/consumers/c1"
+    worker_path = f"workers/scripts/{worker}?force=true"
+
+    def site(self):
+        cf = FakeCF(scripts=[{"id": self.worker, "created_on": iso(1)}],
+                    queues=[{"queue_name": self.queue, "queue_id": "q1",
+                             "consumers": [{"type": "worker", "script": self.worker, "consumer_id": "c1"}],
+                             "producers": [{"type": "worker", "script": self.worker}]}],
+                    kv=[{"title": "ts-sonari-pr1-credentials", "id": "k1"}],
+                    r2=[{"name": "ts-sonari-pr1-files"}])
+        cf.bindings[self.worker] = [
+            {"type": "secret_text", "name": "OWNER_API_KEY", "text": "fixture-secret"},
+            {"type": "queue", "name": "JOBS", "queue_name": self.queue},
+            {"type": "queue", "name": "OTHER", "queue_name": "ts-sonari-pr10-jobs"},
+        ]
+        return cf
+
+    def test_keyed_and_sweep_detach_before_deleting_and_can_retry(self):
+        for args in ([], ["--delete-key", "pr1"]):
+            with self.subTest(args=args):
+                cf = self.site()
+                _, out = run(cf, "--apply", *args, prs={1: "closed"})
+                self.assertIn("detached consumer", out)
+                self.assertEqual(cf.patched, [(f"workers/scripts/{self.worker}/settings", [
+                    {"type": "inherit", "name": "OWNER_API_KEY"}, {"type": "inherit", "name": "OTHER"},
+                ], [self.consumer_path])])
+                ordered = [self.worker_path, "queues/q1", "storage/kv/namespaces/k1", "r2/buckets/ts-sonari-pr1-files"]
+                self.assertEqual(cf.deleted, [self.consumer_path, *ordered])
+                cf.deleted.clear()
+                run(cf, "--apply", *args, prs={1: "closed"})
+                self.assertEqual(cf.deleted, ordered)
+                self.assertEqual(len(cf.patched), 1)
+
+    def test_failed_detach_or_delete_stops_later_phases(self):
+        for failed, expected in ((self.consumer_path, [self.consumer_path]),
+                                 (self.worker_path, [self.consumer_path, self.worker_path]),
+                                 ("queues/q1", [self.consumer_path, self.worker_path, "queues/q1"])):
+            with self.subTest(failed=failed):
+                cf = self.site()
+                cf.failures.add(failed)
+                rc, _ = run(cf, "--apply", prs={1: "closed"})
+                self.assertEqual(rc, 1)
+                self.assertEqual(cf.deleted, expected)
+
+    def test_foreign_producer_blocks_all_site_changes(self):
+        cf = self.site()
+        cf.data["queues"][0]["producers"][0]["script"] = "ts-sonari-pr10-api"
+        rc, out = run(cf, "--apply", "--delete-key", "pr1")
+        self.assertEqual(rc, 1)
+        self.assertIn("Unverified producer", out)
+        self.assertEqual(cf.deleted, [])
+        self.assertEqual(cf.patched, [])
+
+    def test_failed_producer_detach_preserves_site_for_retry(self):
+        cf = self.site()
+        cf.patch_bindings = Mock(side_effect=RuntimeError("fixture patch failed"))
+        rc, out = run(cf, "--apply", prs={1: "closed"})
+        self.assertEqual(rc, 1)
+        self.assertIn("fixture patch failed", out)
+        self.assertEqual(cf.deleted, [self.consumer_path])
+
+    def test_worker_consumer_name_variants(self):
+        for field in ("script_name", "service"):
+            with self.subTest(field=field):
+                cf = self.site()
+                consumer = cf.data["queues"][0]["consumers"][0]
+                consumer[field] = consumer.pop("script")
+                consumer["environment"] = "production"
+                rc, _ = run(cf, "--apply", prs={1: "closed"})
+                self.assertEqual(rc, 0)
+                self.assertEqual(cf.deleted[:2], [self.consumer_path, self.worker_path])
+
+    def test_other_consumer_environment_blocks_cleanup(self):
+        cf = self.site()
+        consumer = cf.data["queues"][0]["consumers"][0]
+        consumer["service"] = consumer.pop("script")
+        consumer["environment"] = "staging"
+        rc, _ = run(cf, "--apply", prs={1: "closed"})
+        self.assertEqual(rc, 1)
         self.assertEqual(cf.deleted, [])
 
 class KVErr(unittest.TestCase):

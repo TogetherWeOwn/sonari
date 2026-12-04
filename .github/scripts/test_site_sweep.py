@@ -26,7 +26,7 @@ Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
 GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
 first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
 """
-import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request, uuid
 
 CF = "https://api.cloudflare.com/client/v4"
 
@@ -67,7 +67,7 @@ class Cloudflare:
             sep = "&" if "?" in path else "?"
             q = f"cursor={urllib.parse.quote(cursor)}" if cursor else f"page={page}"
             code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}{sep}{q}&per_page=100", self.t)
-            if code != 200:
+            if code != 200 or body.get("success") is False:
                 raise RuntimeError(f"GET {path}: {code} {str(body)[:200]}")
             res = body.get("result") or []
             if isinstance(res, dict):  # R2 buckets
@@ -100,7 +100,32 @@ class Cloudflare:
         return now if c == 200 else None
     def delete(self, path):
         code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
-        return code in (200, 204, 404), code, body
+        if path.startswith("workers/scripts/") and script_missing(body):
+            return True, code, body
+        return code == 404 or (code in (200, 204) and body.get("success") is not False), code, body
+
+    def read(self, path):
+        code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}", self.t)
+        if code == 404 or (path.startswith("workers/scripts/") and script_missing(body)):
+            return None
+        if code != 200 or body.get("success") is False or not isinstance(body.get("result"), dict):
+            raise RuntimeError(f"GET {path} failed ({code})")
+        return body["result"]
+
+    def patch_bindings(self, path, bindings):
+        boundary = uuid.uuid4().hex
+        settings = json.dumps({"bindings": bindings})
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"settings\"\r\n"
+                f"Content-Type: application/json\r\n\r\n{settings}\r\n--{boundary}--\r\n").encode()
+        code, response = self.http("PATCH", f"{CF}/accounts/{self.a}/{path}", self.t, body,
+                                   f"multipart/form-data; boundary={boundary}")
+        if code == 404 or script_missing(response):
+            return
+        if code != 200 or response.get("success") is not True:
+            raise RuntimeError(f"PATCH {path} failed ({code})")
+
+def script_missing(body):
+    return any(error.get("code") == 10007 for error in body.get("errors") or [])
 
 def inventory(cf, prefix, now=None, *, mark_kv=True, include_databases=True):
     """All ts- resources: list of dicts kind/name/id/time."""
@@ -162,6 +187,70 @@ def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
 
 ORDER = {"worker": 0, "queue": 1, "hyperdrive": 2, "kv": 3, "d1": 4, "r2": 5}
 
+def queue_attachments(cf, item):
+    queue = cf.read(f"queues/{item['id']}")
+    if queue is None:
+        return [], []
+    if queue.get("queue_name") != item["name"] or queue.get("queue_id") != item["id"]:
+        raise RuntimeError(f"Queue identity changed for {item['name']}")
+    attachments = []
+    for kind in ("consumers", "producers"):
+        entries = queue.get(kind, [])
+        if (not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries)
+                or queue.get(f"{kind}_total_count", len(entries)) != len(entries)):
+            raise RuntimeError(f"Incomplete queue {kind} for {item['name']}")
+        attachments.append(entries)
+    return attachments
+
+def detach_queues(cf, items):
+    workers = {item["name"] for item in items if item["kind"] == "worker"}
+    queues = [item for item in items if item["kind"] == "queue"]
+    consumers, producers = [], {}
+    for queue in queues:
+        readers, writers = queue_attachments(cf, queue)
+        for reader in readers:
+            consumer_id = reader.get("consumer_id")
+            worker = reader.get("script_name") or reader.get("script")
+            if not worker and reader.get("environment") in (None, "production"):
+                worker = reader.get("service")
+            if (reader.get("type") != "worker" or worker not in workers
+                    or not isinstance(consumer_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", consumer_id)):
+                raise RuntimeError(f"Unverified consumer on {queue['name']}")
+            consumers.append((queue, consumer_id))
+        for writer in writers:
+            worker = writer.get("script")
+            if writer.get("type") != "worker" or worker not in workers:
+                raise RuntimeError(f"Unverified producer on {queue['name']}")
+            producers.setdefault(worker, set()).add(queue["name"])
+
+    for queue, consumer_id in consumers:
+        ok, code, _ = cf.delete(f"queues/{queue['id']}/consumers/{consumer_id}")
+        if not ok:
+            raise RuntimeError(f"Consumer detach failed on {queue['name']} ({code})")
+        print(f"  detached consumer from {queue['name']} ({code})")
+
+    for worker, queue_names in producers.items():
+        path = f"workers/scripts/{worker}/settings"
+        settings = cf.read(path)
+        if settings is None:
+            continue
+        bindings = settings.get("bindings")
+        if not isinstance(bindings, list) or not all(
+            isinstance(binding, dict) and isinstance(binding.get("name"), str)
+            and isinstance(binding.get("type"), str) for binding in bindings
+        ):
+            raise RuntimeError(f"Invalid bindings for {worker}")
+        # Inherit retained bindings by name, including secrets, without sending their values.
+        retained = [{"name": binding["name"], "type": "inherit"} for binding in bindings
+                    if not (binding["type"] == "queue" and binding.get("queue_name") in queue_names)]
+        if len(retained) != len(bindings):
+            cf.patch_bindings(path, retained)
+            print(f"  detached queue producer bindings from {worker}")
+
+    for queue in queues:
+        if any(queue_attachments(cf, queue)):
+            raise RuntimeError(f"Queue attachments remain on {queue['name']}")
+
 def remove(cf, item):
     k = item["kind"]
     if k == "worker":
@@ -192,16 +281,19 @@ def custom_domain_breaches(cf, prefix):
         return []
     return [d for d in doms if str(d.get("service", "")).startswith(prefix)]
 
-def delete_site(cf, prefix, key, include_databases):
-    target = prefix + key
-
-    def resources():
-        return [item for item in inventory(cf, prefix, mark_kv=False, include_databases=include_databases)
-                if site_key(item["name"], prefix) == target]
-
-    for item in sorted(resources(), key=lambda item: ORDER[item["kind"]]):
+def cleanup(cf, key, items, *, empty_buckets=False):
+    try:
+        detach_queues(cf, items)
+    except (RuntimeError, OSError) as exc:
+        print(f"  FAILED queue detach for {key}: {exc}")
+        return 0, 1
+    deleted = 0
+    for item in sorted(items, key=lambda item: ORDER[item["kind"]]):
         ok, code, _ = remove(cf, item)
         if item["kind"] == "r2" and code == 409:
+            if not empty_buckets:
+                print(f"  pending r2 {item['name']}: not empty, set to expire in 1 day; next sweep deletes it")
+                continue
             path = f"r2/buckets/{item['id']}/objects"
             for entry in cf.get_all(path, key="objects"):
                 object_key = entry.get("key")
@@ -210,9 +302,22 @@ def delete_site(cf, prefix, key, include_databases):
                 cf.delete(f"{path}/{urllib.parse.quote(object_key, safe='')}")
             ok, code, _ = remove(cf, item)
         print(f"  {'deleted' if ok else 'FAILED'} {item['kind']} {item['name']} ({code})")
+        if not ok:
+            return deleted, 1
+        deleted += 1
+    return deleted, 0
+
+def delete_site(cf, prefix, key, include_databases):
+    target = prefix + key
+
+    def resources():
+        return [item for item in inventory(cf, prefix, mark_kv=False, include_databases=include_databases)
+                if site_key(item["name"], prefix) == target]
+
+    _, failed = cleanup(cf, target, resources(), empty_buckets=True)
     remaining = resources()
     print(f"{target}: {len(remaining)} resources remaining")
-    return 1 if remaining else 0
+    return 1 if failed or remaining else 0
 
 def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap = argparse.ArgumentParser()
@@ -254,17 +359,14 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     for key in sorted(groups):
         print(f"{key}: {len(groups[key])} resources, " + (f"DELETE ({doomed[key]})" if key in doomed else "keep"))
     deleted = failed = 0
-    for key, reason in doomed.items():
-        for it in sorted(groups[key], key=lambda i: ORDER[i["kind"]]):
-            if not a.apply:
+    for key in doomed:
+        if a.apply:
+            site_deleted, site_failed = cleanup(cf, key, groups[key])
+            deleted += site_deleted
+            failed += site_failed
+        else:
+            for it in sorted(groups[key], key=lambda i: ORDER[i["kind"]]):
                 print(f"  would delete {it['kind']} {it['name']}")
-                continue
-            ok, code, body = remove(cf, it)
-            if not ok and it["kind"] == "r2" and code == 409:
-                print(f"  pending r2 {it['name']}: not empty, set to expire in 1 day; next sweep deletes it")
-                continue
-            print(f"  {'deleted' if ok else 'FAILED'} {it['kind']} {it['name']} ({code})")
-            deleted += ok; failed += (not ok)
     print(f"summary: {len(groups)} test sites, {len(doomed)} due, {deleted} resources deleted, {failed} failed")
     if failed:
         rc = rc or 1
