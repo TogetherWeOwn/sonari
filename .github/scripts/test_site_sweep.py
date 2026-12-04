@@ -17,7 +17,8 @@ share the `ts-<project>-<key>` prefix, so deleting a key deletes all of it
 A key is deleted when ANY of:
   * its PR is merged or closed;
   * nothing under it changed for --idle-hours (default 24);
-  * it is older than --max-hours (default 72) — renew by redeploying.
+  * it is older than --max-hours (default 72), counted from first creation;
+    a longer-lived site is deleted and recreated, never kept.
 A ts- Worker with a custom domain breaks the workers.dev-only rule: the domain
 is detached, the site deleted, and the run exits 2 so it shows red.
 
@@ -134,8 +135,6 @@ def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
             out[key] = f"older than {max_h} h"
         elif times_m and now - max(times_m) > dt.timedelta(hours=idle_h):
             out[key] = f"idle over {idle_h} h"
-        elif not times_m and not m:
-            out[key] = "no timestamp and no PR (orphan)"
     return out
 
 ORDER = {"worker": 0, "queue": 1, "hyperdrive": 2, "kv": 3, "d1": 4, "r2": 5}
@@ -165,7 +164,8 @@ def remove(cf, item):
 def custom_domain_breaches(cf, prefix):
     try:
         doms = cf.get_all("workers/domains")
-    except RuntimeError:
+    except RuntimeError as e:
+        print(f"::warning::custom-domain check could not run: {e}")
         return []
     return [d for d in doms if str(d.get("service", "")).startswith(prefix)]
 
