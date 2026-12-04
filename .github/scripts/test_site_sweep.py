@@ -7,7 +7,9 @@ are cleaned up automatically. Canonical copy:
 
 Owner tag = name prefix. Every test-site resource is named
     ts-<project>-<key>[-<role>]
-where <key> is `pr<N>` for a pull request or a lower-case row slug. The Worker
+where <key> is `pr<N>` for a pull request or a row slug of lower-case
+letters and digits only (no hyphens: the first hyphen after the key starts
+the role). The Worker
 and its D1 databases, R2 buckets, queues, KV namespaces and Hyperdrive configs
 share the `ts-<project>-<key>` prefix, so deleting a key deletes all of it
 (Worker secrets go with the Worker).
@@ -48,24 +50,33 @@ def ts(s):
         return None
     s = s.replace("Z", "+00:00")
     s = re.sub(r"\.(\d{6})\d+", r".\1", s)
-    return dt.datetime.fromisoformat(s)
+    d = dt.datetime.fromisoformat(s)
+    return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
 
 class Cloudflare:
     def __init__(self, token, account, http=http):
         self.t, self.a, self.http = token, account, http
     def get_all(self, path, key=None):
-        out, page = [], 1
+        out, page, cursor, seen = [], 1, None, set()
         while True:
             sep = "&" if "?" in path else "?"
-            code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}{sep}page={page}&per_page=100", self.t)
+            q = f"cursor={urllib.parse.quote(cursor)}" if cursor else f"page={page}"
+            code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}{sep}{q}&per_page=100", self.t)
             if code != 200:
                 raise RuntimeError(f"GET {path}: {code} {str(body)[:200]}")
             res = body.get("result") or []
             if isinstance(res, dict):  # R2 buckets
                 res = res.get(key or "buckets", [])
+            first = json.dumps(res[0], sort_keys=True) if res else None
+            if not res or first in seen:  # empty, or an endpoint that ignores paging
+                return out
+            seen.add(first)
             out += res
             info = body.get("result_info") or {}
-            if not res or len(res) < 100 or page >= info.get("total_pages", page):
+            cursor = info.get("cursor")
+            if cursor:
+                continue
+            if len(res) < 100 or (info.get("total_count") is not None and len(out) >= info["total_count"]):
                 return out
             page += 1
     def delete(self, path):
@@ -99,9 +110,7 @@ def inventory(cf, prefix):
     return items
 
 def site_key(name, prefix):
-    rest = name[len(prefix):]
-    m = re.match(r"(pr\d+)", rest)
-    return prefix + (m.group(1) if m else rest.split("-")[0])
+    return prefix + name[len(prefix):].split("-")[0]
 
 def pr_state(repo, number, token, http=http):
     code, body = http("GET", f"https://api.github.com/repos/{repo}/pulls/{number}", token)
@@ -117,7 +126,7 @@ def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
             continue
         times_c = [i["created"] for i in items if i["created"]]
         times_m = [i["modified"] or i["created"] for i in items if (i["modified"] or i["created"])]
-        m = re.search(r"-pr(\d+)$", key)
+        m = re.search(r"-pr(\d+)$", key)  # key has no hyphen after the prefix
         state = pr_lookup(int(m.group(1))) if m else None
         if state in ("merged", "closed"):
             out[key] = f"PR {state}"
@@ -178,6 +187,8 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
         pr_lookup = (lambda n: pr_state(repo, n, gh)) if repo and gh else (lambda n: None)
     rc = 0
     for d in custom_domain_breaches(cf, prefix):
+        if a.only and site_key(str(d.get("service")), prefix) != site_key(a.only, prefix):
+            continue
         print(f"BREACH workers.dev-only: {d.get('service')} has custom domain {d.get('hostname')}; detaching")
         if a.apply:
             cf.delete(f"workers/domains/{d['id']}")

@@ -29,8 +29,21 @@ for i in range(20):
     time.sleep(3)
 else:
     raise SystemExit(f"test site never answered at {url}")
-rc = S.main(["--project", "sonari", "--apply", "--only", name, "--max-hours", "0"])
-assert rc == 0, f"sweep rc {rc}"
-c, _ = S.http("GET", f"{base}/workers/scripts/{name}/settings", tok)
-assert c == 404, f"worker still there after sweep: {c}"
-print(f"SELFTEST PASS: sweep deleted {name}")
+try:
+    rc = S.main(["--project", "sonari", "--apply", "--only", name, "--max-hours", "0"])
+    assert rc == 0, f"sweep rc {rc}"
+    c, _ = S.http("GET", f"{base}/workers/scripts/{name}/settings", tok)
+    assert c == 404, f"worker still there after sweep: {c}"
+    for i in range(20):
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                if r.read() != b"test-site ok":
+                    break
+        except Exception:
+            break
+        time.sleep(3)
+    else:
+        raise SystemExit(f"{url} still answers after delete")
+finally:
+    S.http("DELETE", f"{base}/workers/scripts/{name}?force=true", tok)
+print(f"SELFTEST PASS: sweep deleted {name}; its workers.dev address no longer answers")

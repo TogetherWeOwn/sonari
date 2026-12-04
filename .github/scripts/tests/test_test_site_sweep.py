@@ -65,5 +65,34 @@ class T(unittest.TestCase):
         run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed", 2: "closed"})
         self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
 
+class P(unittest.TestCase):
+    def test_paging_follows_pages_and_cursor_and_stops_on_repeat(self):
+        calls = []
+        def http(m, url, tok, body=None, ctype=None):
+            calls.append(url)
+            if "r2/buckets" in url:
+                if "cursor=c1" in url:
+                    return 200, {"result": {"buckets": [{"name": "b2"}]}, "result_info": {}}
+                return 200, {"result": {"buckets": [{"name": "b1"}]}, "result_info": {"cursor": "c1"}}
+            n = int(url.split("page=")[1].split("&")[0])
+            if "d1" in url:  # 150 dbs, no total_pages
+                return 200, {"result": [{"name": f"d{i}"} for i in range((n-1)*100, min(n*100, 150))], "result_info": {"total_count": 150}}
+            return 200, {"result": [{"id": "same"}] * 100}  # ignores paging
+        cf = S.Cloudflare("t", "a", http=http)
+        self.assertEqual(len(cf.get_all("d1/database")), 150)
+        self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])
+        self.assertEqual(len(cf.get_all("workers/scripts")), 100)
+    def test_keys_never_merge(self):
+        p = "ts-sonari-"
+        self.assertEqual(S.site_key("ts-sonari-pr1abc-api", p), "ts-sonari-pr1abc")
+        self.assertNotEqual(S.site_key("ts-sonari-loginflow-api", p), S.site_key("ts-sonari-loginv2-api", p))
+    def test_naive_timestamp_is_utc(self):
+        self.assertIsNotNone(S.ts("2026-12-04T10:00:00").tzinfo)
+    def test_only_ignores_unrelated_domain_breach(self):
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    domains=[{"id": "d9", "service": "ts-sonari-pr8-api", "hostname": "x.example.com"}])
+        rc, out = run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed"})
+        self.assertEqual(rc, 0); self.assertNotIn("workers/domains/d9", cf.deleted)
+
 if __name__ == "__main__":
     unittest.main()
