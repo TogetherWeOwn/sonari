@@ -504,6 +504,10 @@ mod tests {
             cache_key("/v1/match?artist=Two+Words&title=One"),
             cache_key("/v1/match?artist=Two&title=Words+One")
         );
+        assert_ne!(
+            cache_key("/v1/match?artist=Prince&title=Take+Me+%28With+U%29"),
+            cache_key("/v1/match?artist=Prince&title=Take+Me")
+        );
         let canonical = cache_key("/v1/match?artist=Bjork&title=Joga&duration=200&explicit=false");
         assert_eq!(
             canonical,

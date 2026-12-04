@@ -62,6 +62,9 @@ fn retrieval_drops_reissue_noise_and_can_search_for_a_specific_recording() {
     );
     assert_eq!(credit.search_term(), "daft punk get lucky");
     assert_eq!(credit.fallback_term(), "daft punk get lucky live");
+    let credit = Credit::new("Sleeping With Sirens", "Signal (Part II)");
+    assert_eq!(credit.search_term(), "sleeping with sirens signal part ii");
+    assert_eq!(credit.fallback_term(), "sleeping signal part ii");
 }
 
 #[test]

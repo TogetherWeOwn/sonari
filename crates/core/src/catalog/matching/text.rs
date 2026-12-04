@@ -9,6 +9,7 @@ static FEATURED: LazyLock<Regex> =
 static BRACKETED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*(?:\(([^()]*)\)|\[([^\[\]]*)\])$").unwrap());
 static DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[-‐‑‒–—−]\s+").unwrap());
+static ARTIST_JOIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",\s+|\s+[+/×xX]\s+").unwrap());
 static EDITION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^(?:(?:\d{4} |digitally )*remaster(?:ed)?(?: in)?(?: \d{4})?(?: version)?|",
@@ -55,7 +56,7 @@ fn fold(text: &str) -> String {
                 'ß' => result.push_str("ss"),
                 _ => result.push(character),
             }
-            keep_mark = !character.is_ascii();
+            keep_mark = result.ends_with(|last: char| !last.is_ascii());
             separator = false;
         }
     }
@@ -147,6 +148,7 @@ struct Title {
     base: String,
     recording: Option<Recording>,
     explicit: Option<bool>,
+    subtitle: Option<String>,
 }
 
 impl Title {
@@ -155,6 +157,7 @@ impl Title {
             base: String::new(),
             recording: None,
             explicit: None,
+            subtitle: None,
         };
         let mut remaining = title.trim();
         while let Some((base, suffix)) = suffix(remaining) {
@@ -165,7 +168,10 @@ impl Title {
         }
         if let Some(version) = version {
             for tag in DASH.split(version) {
-                result.apply_tag(&fold(tag));
+                let tag = fold(tag);
+                if !tag.is_empty() && !result.apply_tag(&tag) {
+                    result.subtitle.get_or_insert(tag);
+                }
             }
         }
         result.base = without_feature(&fold(remaining)).to_owned();
@@ -181,7 +187,7 @@ impl Title {
             "explicit" | "explicit version" | "uncensored" => {
                 self.explicit.get_or_insert(true);
             }
-            _ if tag.starts_with("with ") || FEATURED.is_match(tag) || EDITION.is_match(tag) => (),
+            _ if FEATURED.is_match(tag) || EDITION.is_match(tag) => (),
             _ => {
                 let Some(recording) = Recording::parse(tag) else {
                     return false;
@@ -238,7 +244,7 @@ impl Credit {
     }
 
     pub fn search_term(&self) -> String {
-        format!("{} {}", main_credit(&self.artist), self.title())
+        format!("{} {}", self.artist(), self.title())
     }
 
     pub fn fallback_term(&self) -> String {
@@ -246,29 +252,28 @@ impl Credit {
             return format!("{} {} {version}", self.artist(), self.title());
         }
         if main_credit(&self.artist) != self.artist() {
-            return format!("{} {}", self.artist(), self.title());
+            return format!("{} {}", main_credit(self.artist()), self.title());
+        }
+        if let Some((title, _)) = self.title().split_once(" with ") {
+            return format!("{} {title}", self.artist());
         }
         self.title().to_owned()
     }
 
     fn artist_points(&self, item: &Value) -> (u8, &'static str) {
-        let points = item["artists"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|credit| {
-                credit["name"]
-                    .as_str()
-                    .map(|name| (fold(name), &credit["role"]))
-            })
-            .map(|(name, role)| {
+        let points = artist_names(item)
+            .map(|(raw_name, role)| {
+                let name = fold(raw_name);
                 if name == self.artist && role != "featured" {
                     25
                 } else if !name.is_empty()
                     && (main_credit(&name) == main_credit(&self.artist)
                         || name
                             .split_once(" and ")
-                            .is_some_and(|(main, _)| main == self.artist))
+                            .is_some_and(|(main, _)| main == self.artist)
+                        || ARTIST_JOIN
+                            .find(raw_name)
+                            .is_some_and(|join| fold(&raw_name[..join.start()]) == self.artist))
                 {
                     15
                 } else {
@@ -285,12 +290,35 @@ impl Credit {
         (points, reason)
     }
 
+    fn title_matches(&self, title: &Title, item: &Value) -> bool {
+        let query = self.title();
+        if query == title.base {
+            return true;
+        }
+        if title.subtitle.as_ref().is_some_and(|subtitle| {
+            query
+                .strip_prefix(title.base.as_str())
+                .and_then(|suffix| suffix.strip_prefix(' '))
+                == Some(subtitle.as_str())
+        }) {
+            return true;
+        }
+        // A trailing "with ..." may be a guest credit or part of the song name.
+        // Compare both forms when the catalog credits corroborate the guest.
+        let with_guest = |full: &str, base: &str| {
+            full.strip_prefix(base)
+                .and_then(|suffix| suffix.strip_prefix(" with "))
+                .is_some_and(|guest| artist_names(item).any(|(name, _)| fold(name) == guest))
+        };
+        with_guest(query, &title.base) || with_guest(&title.base, query)
+    }
+
     pub(super) fn score(&self, item: &Value) -> (u8, Vec<&'static str>, Option<bool>) {
         let title = item_title(item);
         let (artist_points, artist_reason) = self.artist_points(item);
         let mut reasons = vec!["title differs", artist_reason];
         let explicit = item["explicit"].as_bool().or(title.explicit);
-        if title.base != self.title.base {
+        if !self.title_matches(&title, item) {
             return (artist_points, reasons, explicit);
         }
         reasons[0] = "title matches";
@@ -310,6 +338,14 @@ impl Credit {
         };
         (50 + artist_points + version_points, reasons, explicit)
     }
+}
+
+fn artist_names(item: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    item["artists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|credit| credit["name"].as_str().map(|name| (name, &credit["role"])))
 }
 
 fn item_title(item: &Value) -> Title {

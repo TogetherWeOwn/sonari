@@ -110,6 +110,61 @@
     "reason": "title matches, artist matches"
   },
   {
+    "name": "an ambiguous with suffix stays in a literal title",
+    "artist": "Prince",
+    "title": "Take Me (With U)",
+    "tracks": [
+      {"id": 1, "title": "Take Me", "performer": {"name": "Prince"}},
+      {"id": 2, "title": "Take Me With U", "performer": {"name": "Prince"}}
+    ],
+    "order": ["2", "1"],
+    "reason": "title matches, artist matches"
+  },
+  {
+    "name": "a corroborated with suffix can be a guest credit",
+    "artist": "Headliner",
+    "title": "Signal (with Guest)",
+    "tracks": [
+      {"id": 1, "title": "Signal", "performer": {"name": "Headliner"}},
+      {"id": 2, "title": "Signal", "performer": {"name": "Headliner"}, "artists": [{"name": "Guest", "is_featured": true}]}
+    ],
+    "order": ["2", "1"],
+    "reason": "title matches, artist matches"
+  },
+  {
+    "name": "a subtitle can be stored in a separate version field",
+    "artist": "Artist",
+    "title": "Signal - From the Movie",
+    "tracks": [
+      {"id": 1, "title": "Signal", "performer": {"name": "Artist"}},
+      {"id": 2, "title": "Signal", "version": "From the Movie", "performer": {"name": "Artist"}}
+    ],
+    "order": ["2", "1"],
+    "reason": "title matches, artist matches"
+  },
+  {
+    "name": "a collaboration can be joined with a plus sign",
+    "artist": "Queen",
+    "title": "Signal",
+    "tracks": [
+      {"id": 1, "title": "Signal", "performer": {"name": "Queen Latifah"}},
+      {"id": 2, "title": "Signal", "performer": {"name": "Queen + Guest"}},
+      {"id": 3, "title": "Signal", "performer": {"name": "Queen"}}
+    ],
+    "order": ["3", "2", "1"],
+    "reason": "title matches, artist matches"
+  },
+  {
+    "name": "accented Latin ligatures fold with the unaccented form",
+    "artist": "Ǽsir",
+    "title": "Signal",
+    "tracks": [
+      {"id": 1, "title": "Signal", "performer": {"name": "Æsir"}}
+    ],
+    "order": ["1"],
+    "reason": "title matches, artist matches"
+  },
+  {
     "name": "Japanese voiced consonants remain distinct",
     "artist": "Example",
     "title": "ガラス",
