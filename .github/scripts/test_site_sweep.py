@@ -102,14 +102,14 @@ class Cloudflare:
         code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
         return code in (200, 204, 404), code, body
 
-def inventory(cf, prefix, now=None):
+def inventory(cf, prefix, now=None, *, mark_kv=True, include_databases=True):
     """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
         if w["id"].startswith(prefix):
             items.append({"kind": "worker", "name": w["id"], "id": w["id"],
                           "created": ts(w.get("created_on")), "modified": ts(w.get("modified_on"))})
-    for d in cf.get_all("d1/database"):
+    for d in cf.get_all("d1/database") if include_databases else ():
         if d["name"].startswith(prefix):
             items.append({"kind": "d1", "name": d["name"], "id": d["uuid"], "created": ts(d.get("created_at")), "modified": None})
     for b in cf.get_all("r2/buckets"):
@@ -121,9 +121,9 @@ def inventory(cf, prefix, now=None):
                           "created": ts(q.get("created_on")), "modified": ts(q.get("modified_on"))})
     for k in cf.get_all("storage/kv/namespaces"):
         if k["title"].startswith(prefix):
-            seen = cf.kv_seen(k["id"], now or dt.datetime.now(dt.timezone.utc))
+            seen = cf.kv_seen(k["id"], now or dt.datetime.now(dt.timezone.utc)) if mark_kv else None
             items.append({"kind": "kv", "name": k["title"], "id": k["id"], "created": seen, "modified": None})
-    for h in cf.get_all("hyperdrive/configs"):
+    for h in cf.get_all("hyperdrive/configs") if include_databases else ():
         if h["name"].startswith(prefix):
             items.append({"kind": "hyperdrive", "name": h["name"], "id": h["id"],
                           "created": ts(h.get("created_on")), "modified": ts(h.get("modified_on"))})
@@ -131,6 +131,10 @@ def inventory(cf, prefix, now=None):
 
 def site_key(name, prefix):
     return prefix + name[len(prefix):].split("-")[0]
+
+def validate_key(key):
+    if not re.fullmatch(r"[a-z0-9]{1,40}", key):
+        raise SystemExit("Test-site key must contain 1-40 lower-case letters or digits")
 
 def pr_state(repo, number, token, http=http):
     code, body = http("GET", f"https://api.github.com/repos/{repo}/pulls/{number}", token)
@@ -188,6 +192,28 @@ def custom_domain_breaches(cf, prefix):
         return []
     return [d for d in doms if str(d.get("service", "")).startswith(prefix)]
 
+def delete_site(cf, prefix, key, include_databases):
+    target = prefix + key
+
+    def resources():
+        return [item for item in inventory(cf, prefix, mark_kv=False, include_databases=include_databases)
+                if site_key(item["name"], prefix) == target]
+
+    for item in sorted(resources(), key=lambda item: ORDER[item["kind"]]):
+        ok, code, _ = remove(cf, item)
+        if item["kind"] == "r2" and code == 409:
+            path = f"r2/buckets/{item['id']}/objects"
+            for entry in cf.get_all(path, key="objects"):
+                object_key = entry.get("key")
+                if not isinstance(object_key, str) or object_key in ("", ".", ".."):
+                    raise SystemExit("Invalid test-site R2 object key")
+                cf.delete(f"{path}/{urllib.parse.quote(object_key, safe='')}")
+            ok, code, _ = remove(cf, item)
+        print(f"  {'deleted' if ok else 'FAILED'} {item['kind']} {item['name']} ({code})")
+    remaining = resources()
+    print(f"{target}: {len(remaining)} resources remaining")
+    return 1 if remaining else 0
+
 def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--project", required=True)
@@ -195,11 +221,19 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap.add_argument("--idle-hours", type=float, default=24)
     ap.add_argument("--max-hours", type=float, default=72)
     ap.add_argument("--only", help="limit to one site key or resource name")
+    ap.add_argument("--delete-key", help="delete one site immediately and check that all its resources are gone")
+    ap.add_argument("--no-databases", action="store_true", help="skip D1 and Hyperdrive for Workers-only sites")
     a = ap.parse_args(argv)
     if not re.fullmatch(r"[a-z0-9]{2,20}", a.project):
         raise SystemExit("project must be 2-20 lower-case letters/digits")
     prefix = f"ts-{a.project}-"
+    if a.delete_key is not None:
+        validate_key(a.delete_key)
+        if not a.apply or a.only:
+            ap.error("--delete-key requires --apply and cannot be used with --only")
     cf = cf or Cloudflare(os.environ["CLOUDFLARE_API_TOKEN"], os.environ["CLOUDFLARE_ACCOUNT_ID"])
+    if a.delete_key is not None:
+        return delete_site(cf, prefix, a.delete_key, not a.no_databases)
     now = now or dt.datetime.now(dt.timezone.utc)
     if pr_lookup is None:
         repo, gh = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")
@@ -212,7 +246,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
         if a.apply:
             cf.delete(f"workers/domains/{d['id']}")
         rc = 2
-    items = inventory(cf, prefix, now)
+    items = inventory(cf, prefix, now, include_databases=not a.no_databases)
     groups = {}
     for i in items:
         groups.setdefault(site_key(i["name"], prefix), []).append(i)

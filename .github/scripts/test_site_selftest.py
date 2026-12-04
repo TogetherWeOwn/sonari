@@ -1,6 +1,6 @@
 """Live proof for the test-site sweep: create one throwaway workers.dev test
 site, check it answers, let the sweep delete it, check it is gone. No AI."""
-import json, os, sys, time, urllib.request, uuid
+import json, os, re, sys, time, urllib.request, uuid
 sys.path.insert(0, os.path.dirname(__file__))
 import test_site_sweep as S
 
@@ -33,7 +33,7 @@ assert sub, f"no workers.dev subdomain: API {c}, WORKERS_DEV_SUBDOMAIN unset"
 url = f"https://{name}.{sub}.workers.dev/"
 # Remove throwaways an earlier failed self-test may have left behind.
 for w in S.Cloudflare(tok, acct).get_all("workers/scripts"):
-    if w["id"].startswith("ts-sonari-selftest") and w["id"] != name:
+    if re.fullmatch(r"ts-sonari-selftest(?:[0-9]+|[0-9a-f]{8})", w["id"]) and w["id"] != name:
         c, _ = S.http("DELETE", f"{base}/workers/scripts/{w['id']}?force=true", tok)
         print(f"{now()} removed earlier self-test leftover {w['id']} ({c})")
 try:
@@ -51,7 +51,7 @@ try:
         time.sleep(5)
     else:
         raise SystemExit(f"{now()} test site never answered at {url} (last: {last})")
-    rc = S.main(["--project", "sonari", "--apply", "--only", name, "--max-hours", "0"])
+    rc = S.main(["--project", "sonari", "--apply", "--no-databases", "--only", name, "--max-hours", "0"])
     assert rc == 0, f"sweep rc {rc}"
     c, _ = S.http("GET", f"{base}/workers/scripts/{name}/settings", tok)
     assert c == 404, f"worker still there after sweep: {c}"

@@ -29,3 +29,20 @@ A private Rust Worker API over a music store's catalog: search, album/track/arti
 ## Engineering discipline
 - Follow `/home/ubuntu/t3-handoff/T3-WORKING-MODEL.md` for task execution, reviews and the release gate.
 - Run `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` and the wasm32 build locally before pushing. Keep CI lean with concurrency cancellation.
+
+## Test sites
+
+Dispatch `test-site-sweep.yml` on `main` with the full PR head SHA as `sha` and a
+`key` such as `pr42` or a lowercase alphanumeric row slug. The run packages the
+PR checkout without secrets and uses the deployment scripts from `main`. It
+reports the site URL, deployed commit, and smoke results. Use the staging owner
+key for requests. Each site permits one queued job transfer at a time. Sites
+share the upstream account, so queued transfers can overlap across sites.
+
+After recording proof, dispatch the same workflow with the same `key` and
+`delete=true`. Check that it reports zero remaining resources. The hourly sweep
+is the fallback for abandoned sites.
+
+The `test-sites` Actions environment accepts deployments from `main`. It holds
+the staging Worker secret values and an account token for Workers Scripts,
+Workers KV Storage, Workers R2 Storage, Queues, and Account Settings Read.

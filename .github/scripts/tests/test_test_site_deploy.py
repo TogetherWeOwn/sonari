@@ -1,0 +1,65 @@
+import importlib
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+deploy = importlib.import_module("deploy-worker")
+
+
+class TestSiteDeploy(unittest.TestCase):
+    @patch.dict(os.environ, {
+        "GITHUB_SHA": "c" * 40, "TEST_SITE_SHA": "a" * 40, "CREDENTIALS_KV_ID": "b" * 32,
+    })
+    def test_sites_are_isolated_from_each_other_and_main_staging(self):
+        first = deploy.worker_config(True, "pr42")
+        second = deploy.worker_config(True, "row42")
+        staging = deploy.worker_config(True)
+        for config, prefix in ((first, "ts-sonari-pr42"), (second, "ts-sonari-row42")):
+            self.assertEqual(config["name"], f"{prefix}-api")
+            self.assertEqual(config["routes"], [])
+            self.assertTrue(config["workers_dev"])
+            self.assertFalse(config["preview_urls"])
+            self.assertNotIn("triggers", config)
+            self.assertNotIn("id", config["kv_namespaces"][0])
+            self.assertEqual(config["r2_buckets"][0]["bucket_name"], f"{prefix}-downloads")
+            self.assertEqual(config["queues"]["producers"][0]["queue"], f"{prefix}-jobs")
+            self.assertEqual(config["queues"]["consumers"][0]["queue"], f"{prefix}-jobs")
+            self.assertEqual(config["queues"]["consumers"][0]["max_concurrency"], 1)
+            self.assertEqual(config["vars"]["QOBUZ_MAX_CONCURRENCY"], "1")
+            self.assertEqual(config["vars"]["DEPLOY_COMMIT"], "a" * 40)
+
+        self.assertEqual(staging["kv_namespaces"][0]["id"], "b" * 32)
+        self.assertEqual(staging["vars"]["DEPLOY_COMMIT"], "c" * 40)
+        self.assertEqual(staging["vars"]["QOBUZ_MAX_CONCURRENCY"], "4")
+        self.assertEqual(staging["queues"]["consumers"][0]["max_concurrency"], 4)
+        self.assertEqual(len({config["ratelimits"][0]["namespace_id"] for config in (first, second, staging)}), 3)
+
+    @patch.dict(os.environ, {
+        "TEST_SITE_SHA": "a" * 40, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
+    })
+    @patch.object(deploy, "cloudflare_write")
+    @patch.object(deploy, "Cloudflare")
+    def test_kv_reuses_exact_site_match_or_creates_it(self, cloudflare, write):
+        config = deploy.worker_config(True, "pr42")
+        same = {"title": "ts-sonari-pr42-credentials", "id": "b" * 32}
+        other = {"title": "ts-sonari-pr420-credentials", "id": "c" * 32}
+        namespaces = cloudflare.return_value.get_all
+        namespaces.return_value = [other, same]
+        deploy.provision_site_kv(config)
+        self.assertEqual(config["kv_namespaces"][0]["id"], same["id"])
+        write.assert_not_called()
+
+        namespaces.return_value = [other]
+        write.return_value = same
+        deploy.provision_site_kv(config)
+        write.assert_called_once_with(
+            "POST", "/accounts/account/storage/kv/namespaces", {"title": same["title"]}
+        )
+        self.assertEqual(config["kv_namespaces"][0]["id"], same["id"])
+
+
+if __name__ == "__main__":
+    unittest.main()
