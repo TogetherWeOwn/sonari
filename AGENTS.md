@@ -12,7 +12,7 @@
 - **Credential refresh:** the production Worker checks the player bundle version hourly and stores credentials in one KV namespace. Each isolate coalesces its own refreshes. Isolates can fetch concurrently before KV propagates a new bundle. [`workers/api/wrangler.toml:35`] `binding = "CREDENTIALS"` [`workers/api/wrangler.toml:68`] `crons = ["0 * * * *"]`
 - **Rate limit:** 60 catalog requests per key per minute at each Cloudflare location. [`workers/api/wrangler.toml:40`] `simple = { limit = 60, period = 60 }`
 - **Download jobs:** owner jobs run on one Queue (one message per track, up to 4 consumers at once) and one SQLite-backed Durable Object that holds job state, per-key job caps and the account-wide transfer cap (`QOBUZ_MAX_CONCURRENCY`, default 4). Tagged files go to a private R2 bucket under `jobs/<job>/`; the deploy script creates the bucket and queue, sets lifecycle rules (tmp 1 d, cache 7 d, jobs 30 d, stale multipart uploads 1 d) and fails if the bucket has r2.dev or custom-domain access. Consumers may use up to 5 minutes of CPU. [`workers/api/wrangler.toml:26`] `QOBUZ_MAX_CONCURRENCY = "4"` [`workers/api/wrangler.toml:32`] `cpu_ms = 300000` [`workers/api/wrangler.toml:46`] `bucket_name = "catalog-api-downloads"` [`workers/api/wrangler.toml:57`] `max_concurrency = 4` [`workers/api/wrangler.toml:65`] `new_sqlite_classes = ["JobLedger"]`
-- **Deploy path:** CI runs fmt, Clippy, tests and the wasm32 build on PRs and main pushes. Main pushes stage the Worker and smoke-test its catalog and auth. Production deploys the resulting artifact from the reviewed main commit after release approval, then smoke-tests `/health` (commit SHA), owner search, anonymous 401s and that its workers.dev address is off. Both stages also report, without gating, the Worker fetch key exchange (`/v1/ops/tls`, `.github/scripts/pqc_check.py`). [`.github/workflows/ci.yml:6`] `branches: [main]` [`.github/workflows/ci.yml:68`] `name: Stage and smoke-test Worker` [`.github/workflows/ci.yml:105`] `name: Deploy reviewed Worker to production`
+- **Deploy path:** CI runs fmt, Clippy, tests and the wasm32 build on PRs and main pushes. Main pushes stage the Worker, smoke-test its catalog and auth, and check its job contract on a disposable test site. Production deploys the resulting artifact from the reviewed main commit after release approval and successful main CI, then smoke-tests `/health` (commit SHA), owner search, anonymous 401s and that its workers.dev address is off. Both stages also report, without gating, the Worker fetch key exchange (`/v1/ops/tls`, `.github/scripts/pqc_check.py`). [`.github/workflows/ci.yml:6`] `branches: [main]` [`.github/workflows/ci.yml:70`] `name: Stage and smoke-test Worker` [`.github/workflows/ci.yml:107`] `name: Verify the job contract on a test site` [`.github/workflows/ci.yml:146`] `name: Deploy reviewed Worker to production`
 
 ## What this project is
 A private Rust Worker API over a music store's catalog: search, album/track/artist/playlist/label/genre metadata with normalised credits, ISRC/UPC, quality info and cover URLs. Later rows add the owner's personal download side (signed file URLs, tagged downloads, R2 album jobs). Design and rows: `/home/ubuntu/t3-handoff/progress/sonari.design.md` and `progress/sonari.queue.md`.
@@ -38,6 +38,13 @@ PR checkout without secrets and uses the deployment scripts from `main`. It
 reports the site URL, deployed commit, and smoke results. Use the staging owner
 key for requests. Each site permits one queued job transfer at a time. Sites
 share the upstream account, so queued transfers can overlap across sites.
+
+Run the job contract against a fresh site dedicated to the check with
+`python3 .github/scripts/deploy-worker.py test-site-contract <key>`. Supply the
+same `TEST_SITE_SHA`, `WORKERS_DEV_SUBDOMAIN`, `OWNER_API_KEY`, and Cloudflare
+account and token as the site deploy. The check installs and revokes its own
+service key and prints request IDs. Main CI deploys and deletes its own site
+for each attempt, and production requires the successful main run.
 
 After recording proof, dispatch the same workflow with the same `key` and
 `delete=true`. Check that it reports zero remaining resources. The hourly sweep
