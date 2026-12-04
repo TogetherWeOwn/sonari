@@ -1,0 +1,29 @@
+# Daily cost metrics
+
+The Worker emits a single `daily_cost` record at 01:00 UTC and writes a summary
+and one point per observed route to Analytics Engine. The report covers the
+preceding UTC day. Inventory is a snapshot taken during the report. The first
+report after deployment can cover a partial day of request activity.
+
+Run `python3 scripts/cost-readback.py --days 7` with
+`CLOUDFLARE_ACCOUNT_ID` and an account-scoped `CLOUDFLARE_API_TOKEN` with
+**Account Analytics Read**. The script prints one JSON record per completed
+UTC day, with explicit missing days. It selects the latest report for a day
+when the cron is retried.
+
+| Metric | Measurement |
+|---|---|
+| Invocations and upstream calls | Completed route, queue, and scheduled activity records. Calls count Worker-initiated external fetch attempts, including retries. Callback delivery and the collector's own analytics queries are excluded. |
+| Cache hit ratio | Usable catalog Cache API responses divided by catalog lookups. A route without lookups has a null ratio. |
+| CPU ms p50 and p95 | Cloudflare Workers trace CPU, grouped by the route's path pattern or invocation type. Production traces sample 5%. See `cpu_samples` before using a percentile and expect nulls on quiet routes. Unmatched URLs have no route percentile. |
+| R2 Class A/B and bytes written | The existing R2 ledger supplies bucket totals. Route counters attribute job-file reads to the file route and upload and cover-cache activity to the queue. Inventory scans contribute to bucket totals on the day they run. |
+| Stored bytes and objects | Complete bucket inventory at report time. Both are null after an interrupted scan. |
+
+`routes_complete` indicates whether the activity aggregation succeeded.
+Unavailable telemetry is represented as null or a missing report. A successful
+CPU query with no samples reports zero samples and null percentiles.
+
+`COST_ANALYTICS_TOKEN` is a deployment secret with **Workers Observability
+Read** on the Worker account. Only the scheduled collector uses it.
+Invocation logs stay disabled. Route templates and numeric aggregates are the
+only request-derived fields in the report.
