@@ -23,7 +23,8 @@ A ts- Worker with a custom domain breaks the workers.dev-only rule: the domain
 is detached, the site deleted, and the run exits 2 so it shows red.
 
 Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
-GITHUB_REPOSITORY. Dry run unless --apply.
+GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
+first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
 """
 import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
@@ -38,7 +39,10 @@ def http(method, url, token, body=None, ctype="application/json"):
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             raw = r.read()
-            return r.status, (json.loads(raw) if raw else {})
+            try:
+                return r.status, (json.loads(raw) if raw else {})
+            except ValueError:
+                return r.status, {"raw": raw[:300].decode(errors="replace")}
     except urllib.error.HTTPError as e:
         raw = e.read()
         try:
@@ -85,10 +89,15 @@ class Cloudflare:
         namespace itself, so age and idle rules apply to it with no outside state."""
         url = f"{CF}/accounts/{self.a}/storage/kv/namespaces/{ns_id}/values/__ts_sweep_seen"
         code, body = self.http("GET", url, self.t)
-        if code == 200 and isinstance(body, dict) and body.get("seen"):
-            return ts(body["seen"])
-        self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
-        return now
+        if code == 200:
+            try:
+                return ts(body["seen"])
+            except Exception:
+                pass  # unreadable marker: rewrite it below
+        elif code != 404:
+            return None  # cannot read: age unknown, keep it this run
+        c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
+        return now if c == 200 else None
     def delete(self, path):
         code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
         return code in (200, 204, 404), code, body

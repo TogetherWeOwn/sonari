@@ -93,6 +93,16 @@ class KV(unittest.TestCase):
         first = cf.kv_seen("n1", NOW)
         self.assertEqual(cf.kv_seen("n1", NOW + dt.timedelta(hours=5)), first)
 
+class KVErr(unittest.TestCase):
+    def test_read_error_keeps_clock_and_bad_marker_rewritten(self):
+        calls = []
+        def http(m, url, tok, body=None, ctype=None):
+            calls.append(m)
+            return (503, {}) if m == "GET" else (200, {})
+        self.assertIsNone(S.Cloudflare("t", "a", http=http).kv_seen("n", NOW)); self.assertEqual(calls, ["GET"])
+        http2 = lambda m, url, tok, body=None, ctype=None: (200, {"raw": "junk"}) if m == "GET" else (200, {})
+        self.assertEqual(S.Cloudflare("t", "a", http=http2).kv_seen("n", NOW), NOW)
+
 class P(unittest.TestCase):
     def test_paging_follows_pages_and_cursor_and_stops_on_repeat(self):
         calls = []
