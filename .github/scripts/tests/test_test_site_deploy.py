@@ -10,7 +10,9 @@ deploy = importlib.import_module("deploy-worker")
 
 
 class TestSiteDeploy(unittest.TestCase):
-    @patch.dict(os.environ, {"GITHUB_SHA": "a" * 40, "CREDENTIALS_KV_ID": "b" * 32})
+    @patch.dict(os.environ, {
+        "GITHUB_SHA": "c" * 40, "TEST_SITE_SHA": "a" * 40, "CREDENTIALS_KV_ID": "b" * 32,
+    })
     def test_sites_are_isolated_from_each_other_and_main_staging(self):
         first = deploy.worker_config(True, "pr42")
         second = deploy.worker_config(True, "row42")
@@ -30,12 +32,13 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["vars"]["DEPLOY_COMMIT"], "a" * 40)
 
         self.assertEqual(staging["kv_namespaces"][0]["id"], "b" * 32)
+        self.assertEqual(staging["vars"]["DEPLOY_COMMIT"], "c" * 40)
         self.assertEqual(staging["vars"]["QOBUZ_MAX_CONCURRENCY"], "4")
         self.assertEqual(staging["queues"]["consumers"][0]["max_concurrency"], 4)
         self.assertEqual(len({config["ratelimits"][0]["namespace_id"] for config in (first, second, staging)}), 3)
 
     @patch.dict(os.environ, {
-        "GITHUB_SHA": "a" * 40, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
+        "TEST_SITE_SHA": "a" * 40, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
     })
     @patch.object(deploy, "cloudflare_write")
     @patch.object(deploy, "Cloudflare")

@@ -1,8 +1,8 @@
 name: test-site-sweep
 
 # Owner rule 2026-12-04: parallel test sites live on *.workers.dev only and are
-# deleted automatically. Deletes every `ts-sonari-<key>` Worker with its D1, R2,
-# queues, KV and Hyperdrive once its PR is merged/closed, it is idle 24 h, or it
+# deleted automatically. Deletes every `ts-sonari-<key>` Worker with its R2,
+# queues and KV once its PR is merged/closed, it is idle 24 h, or it
 # is 72 h old. Deterministic, no AI. Canonical copy:
 # /home/ubuntu/t3-handoff/tools/test-site-sweep/ (same file in every project).
 
@@ -16,7 +16,10 @@ on:
         type: boolean
         default: false
       key:
-        description: Deploy the selected branch to this test site (pr<N> or a lowercase alphanumeric row slug)
+        description: Test-site key (pr<N> or a lowercase alphanumeric row slug)
+        type: string
+      sha:
+        description: Full commit SHA of the Worker to deploy to the keyed site
         type: string
       delete:
         description: Delete the keyed test site after recording proof
@@ -37,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
-      name: staging
+      name: test-sites
       deployment: false
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -55,10 +58,10 @@ jobs:
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
         run: python3 .github/scripts/test_site_selftest.py
       - name: Sweep
-        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply
+        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases
 
   package:
-    if: github.event_name == 'workflow_dispatch' && inputs.key && !inputs.delete && github.ref_type == 'branch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.key && !inputs.delete
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -67,17 +70,31 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Validate key and run deployment tests
+      - name: Validate site key and commit
         env:
           TEST_SITE_KEY: ${{ inputs.key }}
+          TEST_SITE_SHA: ${{ inputs.sha }}
           PYTHONPATH: .github/scripts
         run: |
+          [[ "$TEST_SITE_SHA" =~ ^[0-9a-f]{40}$ ]]
           python3 -c 'import os; from test_site_sweep import validate_key; validate_key(os.environ["TEST_SITE_KEY"])'
-          python3 -m unittest discover -s .github/scripts/tests
+      - name: Test deployment scripts
+        run: python3 -m unittest discover -s .github/scripts/tests
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.sha }}
+          path: source
+          persist-credentials: false
+      - name: Verify source checkout
+        working-directory: source
+        env:
+          TEST_SITE_SHA: ${{ inputs.sha }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$TEST_SITE_SHA" ]]
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
       - name: Package Worker
-        working-directory: workers/api
+        working-directory: source/workers/api
         run: |
           cargo +stable install worker-build --version 0.9.0 --locked
           RUSTUP_TOOLCHAIN=stable worker-build --release
@@ -85,10 +102,10 @@ jobs:
         id: package
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: test-worker-${{ github.sha }}-${{ github.run_attempt }}
+          name: test-worker-${{ inputs.sha }}-${{ github.run_attempt }}
           path: |
-            workers/api/build/index.js
-            workers/api/build/index_bg.wasm
+            source/workers/api/build/index.js
+            source/workers/api/build/index_bg.wasm
           if-no-files-found: error
 
   deploy:
@@ -97,7 +114,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
-      name: staging
+      name: test-sites
       deployment: false
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -110,6 +127,7 @@ jobs:
       - name: Deploy exact SHA to test site
         env:
           TEST_SITE_KEY: ${{ inputs.key }}
+          TEST_SITE_SHA: ${{ inputs.sha }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
@@ -121,12 +139,12 @@ jobs:
         run: python3 .github/scripts/deploy-worker.py test-site "$TEST_SITE_KEY"
 
   delete:
-    if: github.event_name == 'workflow_dispatch' && inputs.delete && github.ref_type == 'branch'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.delete
     name: Delete and verify test site
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment:
-      name: staging
+      name: test-sites
       deployment: false
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -137,4 +155,4 @@ jobs:
           TEST_SITE_KEY: ${{ inputs.key }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --delete-key "$TEST_SITE_KEY"
+        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases --delete-key "$TEST_SITE_KEY"

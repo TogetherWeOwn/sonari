@@ -49,7 +49,7 @@ def worker_config(stage, key=None):
             config["vars"]["QOBUZ_MAX_CONCURRENCY"] = "1"
             # Rate limit counters are keyed by this numeric ID, even across scripts.
             digest = hashlib.sha256(site.encode()).digest()
-            config["ratelimits"][0]["namespace_id"] = str(int.from_bytes(digest[:6]) + 2**48)
+            config["ratelimits"][0]["namespace_id"] = str(2**30 + int.from_bytes(digest[:4]) % 2**30)
         if config.get("workers_dev") is not True or config.get("routes") != []:
             raise SystemExit("Staging must serve only its workers.dev address")
     else:
@@ -66,7 +66,10 @@ def worker_config(stage, key=None):
     config["find_additional_modules"] = True
     if key is None:
         set_kv_id(config, required("CREDENTIALS_KV_ID"))
-    config["vars"]["DEPLOY_COMMIT"] = required("GITHUB_SHA")
+    sha = required("GITHUB_SHA" if key is None else "TEST_SITE_SHA")
+    if key is not None and not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise SystemExit("Test-site deploy requires a full commit SHA")
+    config["vars"]["DEPLOY_COMMIT"] = sha
     return config
 
 
