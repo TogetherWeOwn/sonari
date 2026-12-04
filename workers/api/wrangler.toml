@@ -120,7 +120,3 @@ routes = []
 [[analytics_engine_datasets]]
 binding = "COST_DAILY"
 dataset = "catalog_api_cost_daily"
-
-[[env.staging.analytics_engine_datasets]]
-binding = "COST_DAILY"
-dataset = "catalog_api_staging_cost_daily"

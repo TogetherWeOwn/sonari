@@ -26,10 +26,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def dataset_for(environment):
+def production_dataset():
     config = tomllib.loads(CONFIG.read_text())
-    if environment == "staging":
-        config = config["env"]["staging"]
     return next(
         entry["dataset"]
         for entry in config["analytics_engine_datasets"]
@@ -106,13 +104,12 @@ def reports(rows, start, end):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=7, help="completed UTC days, 1–90")
-    parser.add_argument("--environment", choices=("production", "staging"), default="production")
     args = parser.parse_args()
     if not 1 <= args.days <= 90:
         parser.error("--days must be in 1–90")
     end = dt.datetime.now(dt.timezone.utc).date()
     start = end - dt.timedelta(days=args.days)
-    for report in reports(query(dataset_for(args.environment), start, end), start, end):
+    for report in reports(query(production_dataset(), start, end), start, end):
         print(json.dumps(report, sort_keys=True))
 
 

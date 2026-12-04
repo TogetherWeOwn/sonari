@@ -23,6 +23,7 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertTrue(config["workers_dev"])
             self.assertFalse(config["preview_urls"])
             self.assertNotIn("triggers", config)
+            self.assertNotIn("analytics_engine_datasets", config)
             self.assertNotIn("id", config["kv_namespaces"][0])
             self.assertEqual(config["r2_buckets"][0]["bucket_name"], f"{prefix}-downloads")
             self.assertEqual(config["queues"]["producers"][0]["queue"], f"{prefix}-jobs")
@@ -31,6 +32,7 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["vars"]["QOBUZ_MAX_CONCURRENCY"], "1")
             self.assertEqual(config["vars"]["DEPLOY_COMMIT"], "a" * 40)
 
+        self.assertNotIn("analytics_engine_datasets", staging)
         self.assertEqual(staging["kv_namespaces"][0]["id"], "b" * 32)
         self.assertEqual(staging["vars"]["DEPLOY_COMMIT"], "c" * 40)
         self.assertEqual(staging["vars"]["QOBUZ_MAX_CONCURRENCY"], "4")
