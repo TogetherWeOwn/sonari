@@ -38,6 +38,14 @@ pub async fn read(env: &Env) -> Result<Rc<Credentials>, ApiError> {
     access(env, Check::Read).await
 }
 
+pub fn rejects_app_id(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("invalid app id")
+        || message.contains("invalid app_id")
+        || message.contains("invalid or missing app_id")
+        || message.contains("invalid application id")
+}
+
 pub async fn recover(env: &Env, rejected: &Credentials) -> Result<Rc<Credentials>, ApiError> {
     REFRESH.with_borrow_mut(|state| {
         state.rejected_at = state.rejected_at.max(Some(rejected.fetched_at));

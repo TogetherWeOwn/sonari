@@ -12,7 +12,7 @@ use worker::{
     RequestRedirect, Response,
 };
 
-use crate::{credentials, now_ms, send_upstream, ApiError};
+use crate::{credentials, now_ms, send_upstream, ApiError, UpstreamError};
 
 const API: &str = "https://www.qobuz.com/api.json/0.2/";
 // Leave room for cron and upstream latency between hourly keep-alives.
@@ -26,6 +26,7 @@ thread_local! {
     // KV can be stale across isolates. Each isolate runs one refresh and
     // checks KV before starting a login to reuse newer results it can see.
     static FLIGHT: RefCell<Flight> = RefCell::new(Flight::default());
+    static REJECTED_CONFIGURED_APP_ID: RefCell<Option<Secret>> = const { RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -128,12 +129,8 @@ pub async fn hourly(env: &Env) {
 
 pub async fn status(env: &Env, request_id: &str) -> Result<Response, ApiError> {
     let refreshed_at = with_session(env, Some(request_id), async |session, refreshed_at| {
-        let app_id = app_id(env).await?;
-        let response = request("user/get", &app_id, Some(&session.token), None).await?;
-        match response.status_code() {
-            200 => Ok(refreshed_at),
-            status => Err(SessionError::from_upstream_status(status)),
-        }
+        request(env, "user/get", Some(&session.token), None).await?;
+        Ok(refreshed_at)
     })
     .await?;
     Response::from_json(&json!({"active": true, "refreshed_at_ms": refreshed_at}))
@@ -251,9 +248,8 @@ async fn update(
         .fallback
         .as_ref()
         .map(|(email, password)| (email, password));
-    let app_id = app_id(env).await?;
     let session = match login(token, fallback, async |login| {
-        request_login(&app_id, login).await
+        request_login(env, login).await
     })
     .await
     {
@@ -285,23 +281,78 @@ async fn update(
     Ok(record)
 }
 
-async fn request_login(app_id: &Secret, login: Login<'_>) -> Result<Session, SessionError> {
+async fn request_login(env: &Env, login: Login<'_>) -> Result<Session, SessionError> {
     let token = match &login {
         Login::Token(token) => Some(*token),
         Login::Password { .. } => None,
     };
     let form = login.form();
-    let mut response = request("user/login", app_id, token, Some(&form)).await?;
-    match response.status_code() {
-        200 => {
-            let body = response.text().await.map_err(|_| SessionError::Upstream)?;
-            Session::from_login_body(&body)
-        }
-        status => Err(SessionError::from_upstream_status(status)),
-    }
+    let mut response = request(env, "user/login", token, Some(&form)).await?;
+    let body = response.text().await.map_err(|_| SessionError::Upstream)?;
+    Session::from_login_body(&body)
 }
 
 async fn request(
+    env: &Env,
+    path: &str,
+    token: Option<&Secret>,
+    form: Option<&Secret>,
+) -> Result<Response, SessionError> {
+    retry_rejected_app(
+        app_id(env).await?,
+        async |app_id| {
+            let mut response = send_request(path, app_id, token, form).await?;
+            let status = response.status_code();
+            let error = if matches!(status, 400 | 401) {
+                response.json::<UpstreamError>().await.ok()
+            } else {
+                None
+            };
+            check_status(status, error.and_then(|error| error.message).as_deref())?;
+            Ok(response)
+        },
+        async |rejected| recover_app_id(env, rejected).await,
+    )
+    .await
+}
+
+enum RequestError {
+    RejectedApp,
+    Session(SessionError),
+}
+
+impl From<SessionError> for RequestError {
+    fn from(error: SessionError) -> Self {
+        Self::Session(error)
+    }
+}
+
+fn check_status(status: u16, message: Option<&str>) -> Result<(), RequestError> {
+    match status {
+        200 => Ok(()),
+        400 | 401 if message.is_some_and(credentials::rejects_app_id) => {
+            Err(RequestError::RejectedApp)
+        }
+        _ => Err(SessionError::from_upstream_status(status).into()),
+    }
+}
+
+async fn retry_rejected_app<T>(
+    app_id: Secret,
+    attempt: impl AsyncFn(&Secret) -> Result<T, RequestError>,
+    recover: impl AsyncFnOnce(&Secret) -> Result<Secret, SessionError>,
+) -> Result<T, SessionError> {
+    let result = match attempt(&app_id).await {
+        Err(RequestError::RejectedApp) => attempt(&recover(&app_id).await?).await,
+        result => result,
+    };
+    result.map_err(|error| match error {
+        RequestError::RejectedApp => SessionError::Unavailable,
+        RequestError::Session(error) => error,
+    })
+}
+
+async fn send_request(
     path: &str,
     app_id: &Secret,
     token: Option<&Secret>,
@@ -338,12 +389,40 @@ async fn request(
 
 async fn app_id(env: &Env) -> Result<Secret, SessionError> {
     if let Some(app_id) = secret(env, "QOBUZ_APP_ID") {
-        return Ok(app_id);
+        let rejected = REJECTED_CONFIGURED_APP_ID.with_borrow(|rejected| {
+            rejected
+                .as_ref()
+                .is_some_and(|id| id.expose() == app_id.expose())
+        });
+        if !rejected {
+            return Ok(app_id);
+        }
     }
     let app_id = credentials::read(env)
         .await
         .map_err(|_| SessionError::Unavailable)?;
     Secret::new(app_id.app_id.clone()).ok_or(SessionError::Unavailable)
+}
+
+async fn recover_app_id(env: &Env, rejected: &Secret) -> Result<Secret, SessionError> {
+    let cached = credentials::read(env)
+        .await
+        .map_err(|_| SessionError::Unavailable)?;
+    // The catalog or cron may already have discovered the replacement.
+    let replacement = if cached.app_id == rejected.expose() {
+        credentials::recover(env, &cached)
+            .await
+            .map_err(|_| SessionError::Unavailable)?
+    } else {
+        cached
+    };
+    let replacement = Secret::new(replacement.app_id.clone()).ok_or(SessionError::Unavailable)?;
+    if replacement.expose() != rejected.expose()
+        && secret(env, "QOBUZ_APP_ID").is_some_and(|id| id.expose() == rejected.expose())
+    {
+        REJECTED_CONFIGURED_APP_ID.with_borrow_mut(|id| *id = Some(rejected.clone()));
+    }
+    Ok(replacement)
 }
 
 fn secret(env: &Env, name: &str) -> Option<Secret> {
@@ -389,6 +468,70 @@ mod tests {
     }
 
     #[test]
+    fn rejected_app_id_retries_the_same_token_once() {
+        let token = Secret::new("fake-owner-token".into()).unwrap();
+        let stale = Secret::new("fake-stale-app".into()).unwrap();
+        let fresh = Secret::new("fake-fresh-app".into()).unwrap();
+        let login_body = json!({"user_auth_token": token.expose()}).to_string();
+
+        for (status, message, retry_status, retry_message, expected, recoveries) in [
+            (400, "Invalid or missing app_id", 200, "", Ok(()), 1),
+            (401, "Invalid Application ID", 200, "", Ok(()), 1),
+            (401, "Invalid token", 200, "", Err(SessionError::Expired), 0),
+            (
+                401,
+                "Invalid app id",
+                401,
+                "Invalid token",
+                Err(SessionError::Expired),
+                1,
+            ),
+            (
+                401,
+                "Invalid app id",
+                401,
+                "Invalid app id",
+                Err(SessionError::Unavailable),
+                1,
+            ),
+        ] {
+            let recovered = Cell::new(0);
+            let calls = RefCell::new(Vec::new());
+            let result = ready(login(Some(&token), None, async |login| {
+                let Login::Token(presented) = login else {
+                    panic!("expected token sign-in");
+                };
+                retry_rejected_app(
+                    stale.clone(),
+                    async |app_id| {
+                        assert_eq!(presented.expose(), token.expose());
+                        calls.borrow_mut().push(app_id.expose().to_owned());
+                        if app_id.expose() == stale.expose() {
+                            check_status(status, Some(message))?;
+                        } else {
+                            check_status(retry_status, Some(retry_message))?;
+                        }
+                        Session::from_login_body(&login_body).map_err(Into::into)
+                    },
+                    async |rejected| {
+                        assert_eq!(rejected.expose(), stale.expose());
+                        recovered.set(recovered.get() + 1);
+                        Ok(fresh.clone())
+                    },
+                )
+                .await
+            }));
+            assert_eq!(
+                result.map(|session| assert_eq!(session.token.expose(), token.expose())),
+                expected
+            );
+            assert_eq!(recovered.get(), recoveries);
+            let expected_ids = [stale.expose(), fresh.expose()];
+            assert_eq!(calls.into_inner(), expected_ids[..=recoveries]);
+        }
+    }
+
+    #[test]
     fn session_failure_logs_and_response_bodies_omit_credentials() {
         let examples = [
             "fake-owner-token",
@@ -406,15 +549,18 @@ mod tests {
         let captured = RefCell::new(Vec::new());
 
         assert_eq!(Login::Token(&token).form().expose(), "extra=partner");
-        for (status, expected, login_calls) in [
-            (401, SessionError::Expired, 2),
-            (400, SessionError::Upstream, 1),
-            (403, SessionError::Upstream, 1),
-            (429, SessionError::RateLimited, 1),
-            (500, SessionError::Upstream, 1),
-            (200, SessionError::Upstream, 1),
+        let app_id = Secret::new(examples[3].into()).unwrap();
+        for (status, rejection, expected, login_calls) in [
+            (401, "Invalid token", SessionError::Expired, 2),
+            (401, "Invalid app ID", SessionError::Unavailable, 1),
+            (400, "Invalid request", SessionError::Upstream, 1),
+            (403, "Forbidden", SessionError::Upstream, 1),
+            (429, "Rate limited", SessionError::RateLimited, 1),
+            (500, "Internal error", SessionError::Upstream, 1),
+            (200, "", SessionError::Upstream, 1),
         ] {
             let calls = Cell::new(0);
+            let message = format!("{rejection} {upstream_echo}");
             let result = ready(retry_unauthorized(
                 (),
                 async |_| Err::<(), _>(SessionError::Expired),
@@ -424,10 +570,15 @@ mod tests {
                         captured
                             .borrow_mut()
                             .push(format!("{attempt:?} {:?}", attempt.form()));
-                        if status == 200 {
-                            return Session::from_login_body(&upstream_echo);
-                        }
-                        Err(SessionError::from_upstream_status(status))
+                        retry_rejected_app(
+                            app_id.clone(),
+                            async |_| {
+                                check_status(status, Some(&message))?;
+                                Session::from_login_body(&upstream_echo).map_err(Into::into)
+                            },
+                            async |_| Ok(Secret::new("fake-replacement".into()).unwrap()),
+                        )
+                        .await
                     })
                     .await
                     .map(|_| ())
