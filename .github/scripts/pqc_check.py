@@ -82,24 +82,28 @@ def label(value, allowed):
 
 
 def owner_hosts():
-    """The deployed Worker's own hosts: the production domain and any workers.dev address."""
+    """This Worker's own hosts: the production domain and, when WORKERS_DEV_SUBDOMAIN is set,
+    the staging Worker's exact workers.dev address."""
     config = tomllib.loads((ROOT / "workers/api/wrangler.toml").read_text())
-    return {route["pattern"] for route in config.get("routes", [])}
+    hosts = {route["pattern"] for route in config.get("routes", [])}
+    subdomain = os.environ.get("WORKERS_DEV_SUBDOMAIN", "")
+    if re.fullmatch(r"[a-z0-9-]+", subdomain):
+        hosts.add(f"{config['env']['staging']['name']}.{subdomain}.workers.dev")
+    return hosts
 
 
 def live(base_url, owner):
     """Returns (ok, message) for the Worker's outbound key exchange."""
     parts = urllib.parse.urlsplit(base_url)
     host = parts.hostname or ""
-    # The owner key only goes to this Worker's own production domain or a workers.dev host.
-    if parts.scheme != "https" or parts.port or not (
-        host in owner_hosts() or re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev", host)
-    ):
-        return False, "PQC live: base URL is not this Worker's https host"
+    # The owner key only goes to this Worker's own hosts: no userinfo, no port, no other Worker.
+    if parts.scheme != "https" or parts.netloc != host or host not in owner_hosts():
+        return False, "PQC live: base URL is not an owned Worker host"
     status, trace = get_json(host, "/v1/ops/tls", owner)
     if status != 200:
         return False, f"PQC live: /v1/ops/tls failed (HTTP {status if isinstance(status, int) else 'none'})"
-    kex, tls = trace.get("kex"), label(trace.get("tls"), TLS_LABELS)
+    kex = label(trace.get("kex"), PQ_KEX | CLASSIC_KEX)
+    tls = label(trace.get("tls"), TLS_LABELS)
     if kex in PQ_KEX and trace.get("post_quantum") is True:
         return True, f"PQC live: Worker fetch kex={kex} tls={tls}"
     if kex in CLASSIC_KEX:

@@ -7,15 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
 import urllib.parse
-
-import pqc_check
 
 MAX_RESPONSE_BYTES = 1 << 20
 API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
@@ -475,22 +472,23 @@ def main():
     report_pqc(base_url, secrets["OWNER_API_KEY"])
 
 
-def pqc_deadline(signum, frame):
-    raise TimeoutError
+PQC_LINE = re.compile(r"PQC live: [A-Za-z0-9 =./:()_-]{1,120}")
 
 
 def report_pqc(base_url, owner):
     """The Worker's outbound key exchange, reported but never fatal once the Worker is live."""
-    previous = signal.signal(signal.SIGALRM, pqc_deadline)
-    signal.alarm(90)
+    env = {**os.environ, "OWNER_API_KEY": owner}
     try:
-        ok, message = pqc_check.live(base_url, owner)
-    except Exception:
-        # Never echo the exception: it can carry request headers.
+        # A child process with a hard timeout: nothing it does can fail or stall this deploy.
+        result = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).with_name("pqc_check.py")), "live", base_url],
+            env=env, capture_output=True, text=True, timeout=90,
+        )
+        lines = result.stdout.strip().splitlines()
+        message = lines[-1] if lines and PQC_LINE.fullmatch(lines[-1]) else "PQC check did not finish"
+        ok = result.returncode == 0
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         ok, message = False, "PQC check did not finish"
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
     print(message if ok else f"::warning::{message}")
 
 

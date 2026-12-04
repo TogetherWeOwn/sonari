@@ -581,10 +581,11 @@ async fn tls_trace() -> std::result::Result<catalog_core::tls_trace::TlsTrace, A
     let mut body = Vec::new();
     let mut chunks = response.stream().map_err(|_| ApiError::UPSTREAM)?;
     while let Some(chunk) = chunks.next().await {
-        body.extend(chunk.map_err(|_| ApiError::UPSTREAM)?);
-        if body.len() > MAX_TRACE_BYTES {
+        let chunk = chunk.map_err(|_| ApiError::UPSTREAM)?;
+        if body.len() + chunk.len() > MAX_TRACE_BYTES {
             return Err(ApiError::UPSTREAM);
         }
+        body.extend(chunk);
     }
     let body = String::from_utf8(body).map_err(|_| ApiError::UPSTREAM)?;
     Ok(catalog_core::tls_trace::parse(&body))
