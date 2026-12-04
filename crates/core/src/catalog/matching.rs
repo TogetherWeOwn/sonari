@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use super::track_with_album;
 use super::upstream::{Album, Page, Track};
 
+mod text;
+pub use text::Credit;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Match {
     /// `track/search` results.
@@ -32,6 +35,7 @@ pub fn candidate(track: &Track, album: Option<&Album>) -> Value {
         "disc_number": full["disc_number"],
         "track_number": full["track_number"],
         "duration": full["duration"],
+        "explicit": full["explicit"],
         "album": full["album"],
         "quality": full["quality"],
     })
@@ -88,21 +92,6 @@ pub fn upc(input: &str) -> Option<String> {
     }
 }
 
-/// How strongly a credited name matches the requested artist: 2 for the same name, 1 when
-/// the credit starts with the whole name ("Daft Punk feat. X"), 0 otherwise ("Queens ..."
-/// does not credit "Queen").
-fn credit_score(credit: &str, artist: &str) -> u8 {
-    if credit == artist {
-        return 2;
-    }
-    let whole_name = credit.strip_prefix(artist).is_some_and(|rest| {
-        rest.chars()
-            .next()
-            .is_some_and(|next| !next.is_alphanumeric())
-    });
-    u8::from(whole_name)
-}
-
 /// Restores the leading zeros of a numeric UPC so it reads as the 13-digit code `upc()` accepts.
 fn canonical_upc(value: &str) -> String {
     if value.len() < 13 && !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -122,26 +111,69 @@ pub fn same_upc(upstream: &str, code: &str) -> bool {
         && upstream.trim_start_matches('0') == code.trim_start_matches('0')
 }
 
-/// Orders free-text candidates: exact title first, then by how well the artist is credited.
-/// The sort is stable, so upstream relevance breaks ties.
-pub fn rank(items: &mut [Value], artist: &str, title: &str) {
-    let fold = |text: &str| text.trim().to_lowercase();
-    let (artist, title) = (fold(artist), fold(title));
-    let score = |item: &Value| {
-        let exact_title = item["title"]
-            .as_str()
-            .is_some_and(|name| fold(name) == title);
-        let credited = item["artists"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|credit| credit["name"].as_str())
-            .map(|name| credit_score(&fold(name), &artist))
-            .max()
-            .unwrap_or(0);
-        u8::from(exact_title) * 4 + credited
-    };
-    items.sort_by_key(|item| std::cmp::Reverse(score(item)));
+#[derive(Clone, Copy)]
+pub enum Identity<'a> {
+    Isrc,
+    Upc,
+    Credit(&'a Credit),
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Preferences {
+    pub duration: Option<u32>,
+    pub explicit: Option<bool>,
+}
+
+impl Preferences {
+    fn duration_score(self, duration: Option<u64>) -> (u8, &'static str) {
+        let Some(expected) = self.duration.map(u64::from) else {
+            return (7, "");
+        };
+        let Some(actual) = duration.filter(|&value| value > 0) else {
+            return (1, "duration unavailable");
+        };
+        let difference = expected.abs_diff(actual);
+        let tolerance = (expected * 3 / 100).clamp(3, 10);
+        match difference {
+            0..=2 => (7, "duration matches"),
+            delta if delta <= tolerance => (5, "duration within tolerance"),
+            delta if delta <= tolerance * 2 => (2, "duration differs"),
+            _ => (0, "duration differs"),
+        }
+    }
+
+    fn explicit_score(self, explicit: Option<bool>) -> (u8, &'static str) {
+        match (self.explicit, explicit) {
+            (None, _) => (3, ""),
+            (Some(false), Some(false)) => (3, "clean preference matches"),
+            (Some(true), Some(true)) => (3, "explicit preference matches"),
+            (Some(_), None) => (1, "explicitness unavailable"),
+            (Some(_), Some(_)) => (0, "explicitness differs"),
+        }
+    }
+}
+
+/// Adds a heuristic confidence from 0 to 100 and an explanation, then orders candidates.
+/// Upstream relevance and track order break ties. UPC confidence identifies the release.
+pub fn rank(items: &mut [Value], identity: Identity<'_>, preferences: Preferences) {
+    for item in items.iter_mut() {
+        let (points, mut reasons, explicit) = match identity {
+            Identity::Isrc => (90, vec!["ISRC matches"], text::explicit(item)),
+            Identity::Upc => (90, vec!["release UPC matches"], text::explicit(item)),
+            Identity::Credit(credit) => credit.score(item),
+        };
+        let (duration_points, duration_reason) =
+            preferences.duration_score(item["duration"].as_u64());
+        let (explicit_points, explicit_reason) = preferences.explicit_score(explicit);
+        reasons.extend(
+            [duration_reason, explicit_reason]
+                .into_iter()
+                .filter(|reason| !reason.is_empty()),
+        );
+        item["confidence"] = (points + duration_points + explicit_points).into();
+        item["reason"] = reasons.join(", ").into();
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item["confidence"].as_u64()));
 }
 
 #[cfg(test)]
@@ -219,7 +251,11 @@ mod tests {
             json!({"title": "Get Lucky", "artists": [{"name": "Someone"}]}),
             json!({"title": "get lucky", "artists": [{"name": "Daft Punk feat. Guest"}]}),
         ];
-        rank(&mut items, "daft punk", "Get Lucky");
+        rank(
+            &mut items,
+            Identity::Credit(&Credit::new("daft punk", "Get Lucky")),
+            Preferences::default(),
+        );
         assert_eq!(items[0]["artists"][0]["name"], "Daft Punk feat. Guest");
         assert_eq!(items[1]["artists"][0]["name"], "Someone");
     }
@@ -231,7 +267,11 @@ mod tests {
             json!({"title": "Song", "artists": [{"name": "Queen & Guest"}]}),
             json!({"title": "Song", "artists": [{"name": "Queen"}]}),
         ];
-        rank(&mut items, "Queen", "song");
+        rank(
+            &mut items,
+            Identity::Credit(&Credit::new("Queen", "song")),
+            Preferences::default(),
+        );
         assert_eq!(items[0]["artists"][0]["name"], "Queen");
         assert_eq!(items[1]["artists"][0]["name"], "Queen & Guest");
         assert_eq!(items[2]["artists"][0]["name"], "Queens of the Stone Age");
