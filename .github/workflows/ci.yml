@@ -35,6 +35,8 @@ jobs:
           persist-credentials: false
       - name: No own TLS client (PQC)
         run: python3 .github/scripts/pqc_check.py static
+      - name: Test deployment scripts
+        run: python3 -m unittest discover -s .github/scripts/tests
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
       - name: Format
