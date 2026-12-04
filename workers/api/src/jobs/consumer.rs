@@ -219,7 +219,7 @@ async fn finish_track(
     }
 }
 
-async fn enqueue_callback(env: &Env, id: &str) {
+pub(super) async fn enqueue_callback(env: &Env, id: &str) {
     let sent = match env.queue("JOBS") {
         Ok(queue) => queue
             .send(Task::Callback { job: id.to_owned() })

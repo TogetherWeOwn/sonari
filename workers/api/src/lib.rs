@@ -113,7 +113,12 @@ impl RequestLog {
     fn record_caller(&mut self, caller: &Caller, route: Route<'_>) {
         self.key = Some(caller.label.clone());
         match route {
-            Route::Job(id) | Route::JobFiles(id) | Route::JobFile(id, _) if valid_job_id(id) => {
+            Route::Job(id)
+            | Route::JobRedeliver(id)
+            | Route::JobFiles(id)
+            | Route::JobFile(id, _)
+                if valid_job_id(id) =>
+            {
                 self.job = Some(id.to_owned());
             }
             _ => {}
@@ -219,6 +224,7 @@ async fn handle(
         match route {
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) => return jobs::status(env, id, caller).await,
+            Route::JobRedeliver(id) => return jobs::redeliver(env, id, caller).await,
             Route::JobFiles(id) => return jobs::files(req, env, id, caller).await,
             Route::JobFile(id, name) => return jobs::file(req, env, ctx, id, name, caller).await,
             _ => {}
@@ -704,6 +710,11 @@ mod tests {
         let cases = [
             (Route::Search, "/v1/search", None),
             (Route::Job(id), "/v1/jobs/:id", Some(id)),
+            (
+                Route::JobRedeliver(id),
+                "/v1/jobs/:id/callback/redeliver",
+                Some(id),
+            ),
             (Route::JobFiles(id), "/v1/jobs/:id/files", Some(id)),
             (
                 Route::JobFile(id, file_name),

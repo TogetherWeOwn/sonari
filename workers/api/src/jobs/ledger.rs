@@ -75,6 +75,10 @@ pub(crate) enum Command {
         token: u64,
         status: Option<u16>,
     },
+    RedeliverCallback {
+        id: String,
+        key_sha256: String,
+    },
     Usage {
         usage: R2Usage,
     },
@@ -200,11 +204,9 @@ impl DurableObject for JobLedger {
                 Response::from_json(&created)
             }
             Command::Get { id, key_sha256 } => {
-                let job = load(&storage, &id).await?.filter(|job| {
-                    key_sha256
-                        .as_ref()
-                        .is_none_or(|key| !job.key_sha256.is_empty() && &job.key_sha256 == key)
-                });
+                let job = load(&storage, &id)
+                    .await?
+                    .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
                 Response::from_json(&job)
             }
             Command::Acquire {
@@ -309,6 +311,14 @@ impl DurableObject for JobLedger {
                         CallbackNext::Stop => None,
                     },
                 })
+            }
+            Command::RedeliverCallback { id, key_sha256 } => {
+                let accepted = update(&storage, &id, None, |meta, job| {
+                    job.owned_by(&key_sha256)
+                        .then(|| meta.redeliver_callback(job, now))
+                })
+                .await?;
+                Response::from_json(&accepted)
             }
             Command::Slot { max_concurrency } => {
                 let mut meta = meta(&storage).await?;

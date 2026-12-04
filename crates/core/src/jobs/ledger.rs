@@ -318,12 +318,25 @@ impl Job {
         value["callback"] = match self.callback.state {
             CallbackState::None if self.callback_url.is_none() => Value::Null,
             _ => json!({
-                "status": self.callback.state,
+                "status": if self.callback.state == CallbackState::Failed
+                    && self.callback.attempts >= CALLBACK_ATTEMPTS
+                {
+                    json!("dead_lettered")
+                } else {
+                    json!(self.callback.state)
+                },
                 "attempts": self.callback.attempts,
                 "last_status": self.callback.last_status,
+                "next_retry_at": self.callback.next_at.filter(|_| {
+                    self.callback.state == CallbackState::Pending && self.callback.claim_token.is_none()
+                }),
             }),
         };
         value
+    }
+
+    pub fn owned_by(&self, key_sha256: &str) -> bool {
+        !self.key_sha256.is_empty() && self.key_sha256 == key_sha256
     }
 }
 
@@ -651,8 +664,15 @@ impl Meta {
         if let Some(until) = callback.claimed_until.filter(|&until| until > now) {
             return Claim::Later(seconds_until(until, now));
         }
-        // Allow a little early arrival from queue delay rounding.
-        if let Some(due) = callback.next_at.filter(|&due| due > now + 5_000) {
+        // The receiver may have seen the request before the consumer lost its claim.
+        // Spend that attempt even if its outcome never reached the ledger.
+        if let Some(token) = callback.claim_token {
+            return match self.record_callback(job, token, None, now) {
+                CallbackNext::Stop => Claim::Drop,
+                CallbackNext::Retry { delay_seconds } => Claim::Later(delay_seconds),
+            };
+        }
+        if let Some(due) = callback.next_at.filter(|&due| due > now) {
             return Claim::Later(seconds_until(due, now));
         }
         self.next_token += 1;
@@ -696,9 +716,21 @@ impl Meta {
             CallbackNext::Retry { delay_seconds }
         };
         if next == CallbackNext::Stop {
+            // The terminal record is the dead letter when the delivery budget is exhausted.
+            // Keep it with the key-owned job for redelivery and remove it from dispatch.
+            callback.next_at = None;
             self.callbacks.retain(|id| id != &job.id);
         }
         next
+    }
+
+    /// Reopen a failed delivery with a fresh budget, without reopening the job itself.
+    pub fn redeliver_callback(&mut self, job: &mut Job, now: u64) -> bool {
+        if job.callback.state != CallbackState::Failed || job.callback_url.is_none() {
+            return false;
+        }
+        self.arm_callback(job, now);
+        true
     }
 
     /// Find work that was lost (queue messages dropped or never sent) and decide what to resend.
@@ -754,12 +786,19 @@ impl Meta {
             }
         }
         if job.callback_url.is_some() {
-            job.callback.state = CallbackState::Pending;
-            job.callback.next_at = Some(now);
-            self.callbacks.push(job.id.clone());
+            self.arm_callback(job, now);
             return true;
         }
         false
+    }
+
+    fn arm_callback(&mut self, job: &mut Job, now: u64) {
+        job.callback = Callback {
+            state: CallbackState::Pending,
+            next_at: Some(now),
+            ..Callback::default()
+        };
+        self.callbacks.push(job.id.clone());
     }
 }
 
@@ -996,7 +1035,12 @@ mod tests {
             meta.record_callback(&mut album, first, Some(503), 2_000),
             CallbackNext::Retry { delay_seconds: 60 }
         );
+        assert_eq!(
+            album.detail()["callback"],
+            json!({"status": "pending", "attempts": 1, "last_status": 503, "next_retry_at": 62_000})
+        );
         assert_eq!(meta.claim_callback(&mut album, 3_000), Claim::Later(59));
+        assert_eq!(meta.claim_callback(&mut album, 61_999), Claim::Later(1));
         let second = claim(&mut meta, &mut album, 62_000);
         assert_eq!(
             meta.record_callback(&mut album, second, Some(204), 63_000),
@@ -1004,6 +1048,7 @@ mod tests {
         );
         assert_eq!(album.callback.state, CallbackState::Delivered);
         assert_eq!(album.callback.attempts, 2);
+        assert_eq!(album.detail()["callback"]["next_retry_at"], Value::Null);
         assert!(meta.callbacks.is_empty());
         assert_eq!(meta.claim_callback(&mut album, 70_000), Claim::Drop);
 
@@ -1024,16 +1069,80 @@ mod tests {
         let mut album = job("j1", 1, true);
         album.callback.state = CallbackState::Pending;
         let stale = claim(&mut meta, &mut album, 0);
-        // The first claim expires; a second delivery takes over and succeeds.
-        let current = claim(&mut meta, &mut album, CALLBACK_CLAIM_MS + 1);
+        // The first claim expires and consumes an attempt. A later delivery succeeds.
         assert_eq!(
-            meta.record_callback(&mut album, stale, Some(500), CALLBACK_CLAIM_MS + 2),
+            meta.claim_callback(&mut album, CALLBACK_CLAIM_MS),
+            Claim::Later(60)
+        );
+        let next_at = CALLBACK_CLAIM_MS + 60_000;
+        let current = claim(&mut meta, &mut album, next_at);
+        assert_eq!(
+            meta.record_callback(&mut album, stale, Some(500), next_at + 1),
             CallbackNext::Stop
         );
         assert_eq!(album.callback.state, CallbackState::Pending);
-        assert_eq!(album.callback.attempts, 0);
-        meta.record_callback(&mut album, current, Some(200), CALLBACK_CLAIM_MS + 3);
+        assert_eq!(album.callback.attempts, 1);
+        meta.record_callback(&mut album, current, Some(200), next_at + 2);
         assert_eq!(album.callback.state, CallbackState::Delivered);
+    }
+
+    #[test]
+    fn exhausted_callbacks_stay_dead_lettered_until_redelivery() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 1, true);
+        assert!(!meta.redeliver_callback(&mut album, 0));
+        assert!(meta.abandon(&mut album, "source_unavailable", 0));
+        let mut now = 0;
+        for attempt in 1..=CALLBACK_ATTEMPTS {
+            let token = claim(&mut meta, &mut album, now);
+            let next = meta.record_callback(&mut album, token, Some(500), now);
+            assert_eq!(album.callback.attempts, attempt);
+            match next {
+                CallbackNext::Retry { delay_seconds } => now += u64::from(delay_seconds) * 1_000,
+                CallbackNext::Stop => assert_eq!(attempt, CALLBACK_ATTEMPTS),
+            }
+        }
+        assert_eq!(
+            album.detail()["callback"],
+            json!({
+                "status": "dead_lettered", "attempts": CALLBACK_ATTEMPTS,
+                "last_status": 500, "next_retry_at": null,
+            })
+        );
+        assert!(meta.watched().is_empty());
+        assert!(
+            !meta
+                .reconcile(&mut album, now + CALLBACK_REDRIVE_MS)
+                .callback
+        );
+        assert_eq!(meta.claim_callback(&mut album, now), Claim::Drop);
+
+        // The persisted record survives a Worker restart and can be reopened once.
+        let mut album: Job = serde_json::from_value(serde_json::to_value(album).unwrap()).unwrap();
+        assert!(meta.redeliver_callback(&mut album, now));
+        assert!(!meta.redeliver_callback(&mut album, now));
+        assert_eq!(meta.watched(), ["j1"]);
+        assert_eq!(album.status(), JobStatus::Failed);
+        let token = claim(&mut meta, &mut album, now);
+        meta.record_callback(&mut album, token, Some(204), now);
+        assert_eq!(album.callback.attempts, 1);
+        assert!(!meta.redeliver_callback(&mut album, now));
+    }
+
+    #[test]
+    fn an_expired_final_claim_exhausts_the_budget() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 1, true);
+        assert!(meta.abandon(&mut album, "source_unavailable", 0));
+        album.callback.attempts = CALLBACK_ATTEMPTS - 1;
+        claim(&mut meta, &mut album, 0);
+        assert_eq!(
+            meta.claim_callback(&mut album, CALLBACK_CLAIM_MS),
+            Claim::Drop
+        );
+        assert_eq!(album.detail()["callback"]["status"], "dead_lettered");
+        assert_eq!(album.callback.attempts, CALLBACK_ATTEMPTS);
+        assert_eq!(album.callback.last_status, None);
     }
 
     #[test]
