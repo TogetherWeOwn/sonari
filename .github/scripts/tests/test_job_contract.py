@@ -17,7 +17,7 @@ class JobContractTests(unittest.TestCase):
             return len(value).to_bytes(4, "little") + value
 
         comments = (string(b"fixture") + (2).to_bytes(4, "little")
-                    + string(b"ISRC=USQX91300101") + string(b"UPC=3618116394219"))
+                    + string(f"ISRC={contract.ISRC}".encode()) + string(f"UPC={contract.UPC}".encode()))
         file = b"fLaC\x84" + len(comments).to_bytes(3, "big") + comments
         self.assertEqual(contract.flac_comments(io.BytesIO(file)), {
             "ISRC": {contract.ISRC}, "UPC": {contract.UPC},

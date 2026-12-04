@@ -507,7 +507,9 @@ def deploy(config, secrets, sha, *, quiet=False):
                 capture_output=quiet,
                 timeout=180 if quiet else None,
             )
-        except (OSError, subprocess.SubprocessError):
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(f"Worker upload failed for {config['name']} (exit {error.returncode})") from None
+        except (OSError, subprocess.TimeoutExpired):
             raise SystemExit(f"Worker upload failed for {config['name']}") from None
 
 
@@ -554,14 +556,21 @@ def test_site_contract(config, base_url, owner, sha):
 
     api.request("test key before activation", f"/v1/match?isrc={job_contract.ISRC}", service_key,
                 (401,), error="unauthorized")
-    policy(False)
+    revoked = False
+
+    def revoke():
+        nonlocal revoked
+        policy(True)
+        revoked = True
+
     try:
+        policy(False)
         job_contract.wait_for_status(api, "test key activated", f"/v1/match?isrc={job_contract.ISRC}",
                                      service_key, 200)
-        job_contract.run(api, owner, service_key, receiver, receipt_key, lambda: policy(True))
-    except job_contract.ContractError:
-        policy(True)
-        raise
+        job_contract.run(api, owner, service_key, receiver, receipt_key, revoke)
+    finally:
+        if not revoked:
+            revoke()
     print(f"Generic job contract passed for {sha} at {base_url}", flush=True)
 
 

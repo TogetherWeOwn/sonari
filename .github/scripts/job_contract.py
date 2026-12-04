@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 # Small, known catalog fixtures. Write both jobs at CD quality to bound transfer size.
 ISRC = "USQX91300101"
-UPC = "3618116394219"
+UPC = "0724389721157"
 RID = re.compile(r"[A-Za-z0-9-]{1,128}")
 JOB_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CATALOG_ID = re.compile(r"[A-Za-z0-9]{1,64}")
@@ -208,7 +208,7 @@ def signed_file(api, key, owner, job):
     files = body.get("files")
     expires = body.get("expires_at")
     require(body.get("job") == job_id and body.get("status") == "done"
-            and type(expires) is int and 0 < expires - int(time.time()) <= 960
+            and type(expires) is int and 840 <= expires - int(time.time()) <= 960
             and isinstance(files, list) and all(isinstance(item, dict) for item in files),
             "file listing returned the wrong job, files, or expiry")
     by_name = {item.get("name"): item for item in files if isinstance(item.get("name"), str)}
