@@ -118,3 +118,5 @@ name = "ts-sonari"
 workers_dev = true
 preview_urls = false
 routes = []
+# The contract receiver is another Worker on the same workers.dev zone.
+compatibility_flags = ["global_fetch_strictly_public"]
