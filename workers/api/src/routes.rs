@@ -21,6 +21,7 @@ pub enum Route<'a> {
     Featured,
     Resolve,
     SessionStatus,
+    TlsTrace,
     Meta(Endpoint<'a>),
     Match,
     Jobs,
@@ -45,6 +46,7 @@ impl<'a> Route<'a> {
             ["", "v1", "resolve"] => Self::Resolve,
             ["", "v1", "match"] => Self::Match,
             ["", "v1", "session", "status"] => Self::SessionStatus,
+            ["", "v1", "ops", "tls"] => Self::TlsTrace,
             ["", "v1", "artists", id, "albums"] => Self::ArtistReleases(id),
             ["", "v1", "tracks", id, "file"] => Self::TrackFile(id),
             ["", "v1", "tracks", id, "download"] => Self::TrackDownload(id),
@@ -81,6 +83,7 @@ impl<'a> Route<'a> {
             Self::Featured => "/v1/featured",
             Self::Resolve => "/v1/resolve",
             Self::SessionStatus => "/v1/session/status",
+            Self::TlsTrace => "/v1/ops/tls",
             Self::Meta(endpoint) => endpoint.name(),
             Self::Match => "/v1/match",
             Self::Jobs => "/v1/jobs",
@@ -92,7 +95,7 @@ impl<'a> Route<'a> {
 
     pub fn access(self) -> Access {
         match self {
-            Self::SessionStatus => Access::Owner,
+            Self::SessionStatus | Self::TlsTrace => Access::Owner,
             Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
             Self::TrackFile(_)
             | Self::TrackDownload(_)
@@ -192,6 +195,7 @@ impl<'a> Route<'a> {
             }
             Self::Health
             | Self::SessionStatus
+            | Self::TlsTrace
             | Self::TrackFile(_)
             | Self::Match
             | Self::TrackDownload(_)
@@ -361,6 +365,8 @@ mod tests {
             Route::from_path("/v1/session/status").access(),
             Access::Owner
         );
+        let tls = Route::from_path("/v1/ops/tls");
+        assert_eq!((tls.name(), tls.access()), ("/v1/ops/tls", Access::Owner));
         assert_eq!(Route::from_path("/v1/albums/1").access(), Access::Catalog);
         assert_eq!(Route::from_path("/v1/jobs/a/files/b/c").name(), "unmatched");
     }

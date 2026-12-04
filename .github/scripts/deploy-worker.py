@@ -467,6 +467,29 @@ def main():
         smoke(base_url, secrets["OWNER_API_KEY"], sha)
     except SmokeUnreachable:
         raise SystemExit(f"Smoke request to {base_url} failed") from None
+    # Post-quantum readiness is reported, not gated: Cloudflare owns both TLS stacks and
+    # classic X25519 stays as the fallback, so a classic result is a follow-up, not a rollback.
+    report_pqc(base_url, secrets["OWNER_API_KEY"])
+
+
+PQC_LINE = re.compile(r"PQC live: [A-Za-z0-9 =./:()_-]{1,120}")
+
+
+def report_pqc(base_url, owner):
+    """The Worker's outbound key exchange, reported but never fatal once the Worker is live."""
+    env = {**os.environ, "OWNER_API_KEY": owner}
+    try:
+        # A child process with a hard timeout: nothing it does can fail or stall this deploy.
+        result = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).with_name("pqc_check.py")), "live", base_url],
+            env=env, capture_output=True, text=True, timeout=90,
+        )
+        lines = result.stdout.strip().splitlines()
+        message = lines[-1] if lines and PQC_LINE.fullmatch(lines[-1]) else "PQC check did not finish"
+        ok = result.returncode == 0
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        ok, message = False, "PQC check did not finish"
+    print(message if ok else f"::warning::{message}")
 
 
 if __name__ == "__main__":

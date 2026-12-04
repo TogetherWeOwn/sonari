@@ -177,12 +177,8 @@ async fn handle(
     if matches!(route, Route::Unknown) {
         return Err(ApiError::NOT_FOUND);
     }
-    let allowed = if route.method() == "POST" {
-        Method::Post
-    } else {
-        Method::Get
-    };
-    if req.method() != allowed {
+    // The raw method: workers-rs reads unknown extension methods as GET.
+    if req.inner().method() != route.method() {
         return Err(ApiError::new(405, "method_not_allowed"));
     }
     // Only routed requests spend the key's request budget.
@@ -217,6 +213,12 @@ async fn handle(
         let status = session::status(env).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         return status;
+    }
+    if matches!(route, Route::TlsTrace) {
+        let started = now_ms();
+        let result = tls_trace().await;
+        log.upstream_ms = now_ms().saturating_sub(started);
+        return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
     }
     let url = req
         .url()
@@ -564,6 +566,29 @@ async fn send_upstream(request: Request) -> std::result::Result<Response, ApiErr
         .send_with_signal(&signal)
         .await
         .map_err(|_| ApiError::UPSTREAM)
+}
+
+/// Reports the key exchange this Worker's outbound fetch negotiates (release PQC check).
+async fn tls_trace() -> std::result::Result<catalog_core::tls_trace::TlsTrace, ApiError> {
+    use futures_util::StreamExt;
+    const MAX_TRACE_BYTES: usize = 4096;
+    let url = Url::parse(catalog_core::tls_trace::TRACE_URL).map_err(|_| ApiError::INTERNAL)?;
+    // Manual redirects: a 3xx is a failure, never another host's trace.
+    let mut response = fetch_upstream(&url, Headers::new()).await?;
+    if response.status_code() != 200 {
+        return Err(ApiError::UPSTREAM);
+    }
+    let mut body = Vec::new();
+    let mut chunks = response.stream().map_err(|_| ApiError::UPSTREAM)?;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| ApiError::UPSTREAM)?;
+        if body.len() + chunk.len() > MAX_TRACE_BYTES {
+            return Err(ApiError::UPSTREAM);
+        }
+        body.extend(chunk);
+    }
+    let body = String::from_utf8(body).map_err(|_| ApiError::UPSTREAM)?;
+    Ok(catalog_core::tls_trace::parse(&body))
 }
 
 fn now_ms() -> u64 {
