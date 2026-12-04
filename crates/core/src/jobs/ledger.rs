@@ -419,21 +419,28 @@ pub struct Reconcile {
 }
 
 impl Meta {
-    pub fn admit(&mut self, job: &Job, max_jobs_in_flight: u32, now: u64) -> Admission {
-        let active = self.active.entry(job.key.clone()).or_default();
-        // Stale jobs stop counting against the key but stay indexed until reconciliation
-        // records their failure and arms their callback.
-        let in_flight = active
-            .iter()
+    /// Stale jobs stop counting against the cap while they await reconciliation.
+    pub fn jobs_in_flight(&self, label: &str, now: u64) -> usize {
+        self.active
+            .get(label)
+            .into_iter()
+            .flatten()
             .filter(|open| now.saturating_sub(open.since) < STALE_JOB_MS)
-            .count();
+            .count()
+    }
+
+    pub fn admit(&mut self, job: &Job, max_jobs_in_flight: u32, now: u64) -> Admission {
+        let in_flight = self.jobs_in_flight(&job.key, now);
         if in_flight >= max_jobs_in_flight as usize {
             return Admission::Busy { in_flight };
         }
-        active.push(ActiveJob {
-            id: job.id.clone(),
-            since: now,
-        });
+        self.active
+            .entry(job.key.clone())
+            .or_default()
+            .push(ActiveJob {
+                id: job.id.clone(),
+                since: now,
+            });
         Admission::Admitted
     }
 
@@ -1072,6 +1079,8 @@ mod tests {
         let mut meta = Meta::default();
         let mut old = job("j1", 1, true);
         meta.admit(&old, 1, 0);
+        assert_eq!(meta.jobs_in_flight(&old.key, STALE_JOB_MS - 1), 1);
+        assert_eq!(meta.jobs_in_flight(&old.key, STALE_JOB_MS), 0);
         let fresh = job("j2", 1, false);
         assert_eq!(meta.admit(&fresh, 1, STALE_JOB_MS), Admission::Admitted);
         assert!(meta.watched().contains(&"j1".to_owned()));
