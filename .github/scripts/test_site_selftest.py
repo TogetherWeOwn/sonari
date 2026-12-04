@@ -64,5 +64,8 @@ try:
         raise SystemExit(f"{url} still answers after delete")
     print(f"{now()} {url} no longer answers ({last})")
 finally:
-    S.http("DELETE", f"{base}/workers/scripts/{name}?force=true", tok)  # never leave the throwaway behind
+    c, b = S.http("DELETE", f"{base}/workers/scripts/{name}?force=true", tok)  # never leave the throwaway behind
+    if c not in (200, 404):  # 404 = the sweep already deleted it
+        print(f"::error::{now()} cleanup DELETE of {name} failed: {c} {str(b)[:200]}; the hourly sweep removes it within 24 h")
+        raise SystemExit(1)
 print(f"{now()} SELFTEST PASS: sweep deleted {name}; its workers.dev address no longer answers")
