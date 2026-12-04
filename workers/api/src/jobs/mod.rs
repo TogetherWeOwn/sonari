@@ -2,6 +2,7 @@
 //! signed file links they hand out. Every route needs a key with the `download` scope.
 
 mod consumer;
+mod file_range;
 pub(crate) mod ledger;
 mod source;
 mod storage;
@@ -14,13 +15,15 @@ use catalog_core::resolve::Kind;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::{
-    console_log, BatchMessageBuilder, Context, Delay, Env, MessageBatch, Request, Response, Url,
+    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch, Range,
+    Request, Response, Url,
 };
 
 pub(crate) use consumer::Task;
 
 use crate::routes::{Query, Route};
 use crate::{now_ms, ApiError, Caller};
+use file_range::FileRange;
 use ledger::{Command, Created, Notify};
 
 const MAX_BODY_BYTES: usize = 4 * 1024;
@@ -222,38 +225,94 @@ pub(crate) async fn file(
     if !job.files().any(|file| file.name == name) {
         return Err(ApiError::NOT_FOUND);
     }
-    let bucket = env
-        .bucket("DOWNLOADS")
-        .map_err(|_| ApiError::new(503, "storage_unavailable"))?;
-    let object = bucket
-        .get(object_key(id, name))
-        .execute()
-        .await
-        .map_err(|_| ApiError::new(503, "storage_unavailable"))?;
-    record_usage(
-        env,
-        ctx,
-        R2Usage {
-            class_b: 1,
-            ..R2Usage::default()
-        },
-    );
-    let object = object.ok_or(ApiError::NOT_FOUND)?;
+    let unavailable = || ApiError::new(503, "storage_unavailable");
+    let bucket = env.bucket("DOWNLOADS").map_err(|_| unavailable())?;
+    let key = object_key(id, name);
+    let range = req.headers().get("Range").map_err(|_| ApiError::INTERNAL)?;
+    let mut get = bucket.get(&key);
+    let mut partial = None;
+    let mut usage = R2Usage::default();
+    let result = async {
+        if let Some(range) = range.as_deref().and_then(FileRange::parse) {
+            let metadata = bucket.head(&key).await.map_err(|_| unavailable())?;
+            usage.class_b += 1;
+            let metadata = metadata.ok_or(ApiError::NOT_FOUND)?;
+            let if_range = req
+                .headers()
+                .get("If-Range")
+                .map_err(|_| ApiError::INTERNAL)?;
+            // ETag is the only validator this route sends. A mismatch calls for a full GET.
+            if if_range.is_none_or(|value| value == metadata.http_etag()) {
+                let Ok(bytes) = range.resolve(metadata.size()) else {
+                    let mut response = Response::builder().with_status(416).empty();
+                    let headers = response.headers_mut();
+                    headers
+                        .set("Accept-Ranges", "bytes")
+                        .and_then(|_| {
+                            headers.set("Content-Range", &format!("bytes */{}", metadata.size()))
+                        })
+                        .map_err(|_| ApiError::INTERNAL)?;
+                    return Ok(response);
+                };
+                get = get
+                    .range(Range::OffsetWithLength {
+                        offset: bytes.start,
+                        length: bytes.end - bytes.start,
+                    })
+                    .only_if(Conditional {
+                        etag_matches: Some(metadata.etag()),
+                        ..Conditional::default()
+                    });
+                partial = Some(bytes);
+            }
+        }
+        let object = get.execute().await.map_err(|_| unavailable())?;
+        usage.class_b += 1;
+        stored_file_response(object.ok_or(ApiError::NOT_FOUND)?, name, partial)
+    }
+    .await;
+    if usage.class_b > 0 {
+        record_usage(env, ctx, usage);
+    }
+    result
+}
+
+fn stored_file_response(
+    object: worker::Object,
+    name: &str,
+    partial: Option<std::ops::Range<u64>>,
+) -> Result<Response, ApiError> {
     let size = object.size();
     let content_type = object
         .http_metadata()
         .content_type
         .unwrap_or_else(|| "application/octet-stream".into());
-    let stream = object
+    // R2 returns metadata alone if the object changed between the HEAD and ranged GET.
+    let body = object
         .body()
-        .ok_or(ApiError::NOT_FOUND)?
-        .stream()
+        .ok_or_else(|| ApiError::new(503, "storage_unavailable"))?
+        .response_body()
         .map_err(|_| ApiError::INTERNAL)?;
-    let mut response = Response::from_stream(stream).map_err(|_| ApiError::INTERNAL)?;
+    let mut response = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
+    let length = if let Some(bytes) = partial {
+        response = response.with_status(206);
+        response
+            .headers_mut()
+            .set(
+                "Content-Range",
+                &format!("bytes {}-{}/{size}", bytes.start, bytes.end - 1),
+            )
+            .map_err(|_| ApiError::INTERNAL)?;
+        bytes.end - bytes.start
+    } else {
+        size
+    };
     let headers = response.headers_mut();
     for (header, value) in [
+        ("Accept-Ranges", "bytes".into()),
+        ("ETag", object.http_etag()),
         ("Content-Type", content_type),
-        ("Content-Length", size.to_string()),
+        ("Content-Length", length.to_string()),
         (
             "Content-Disposition",
             format!("attachment; filename=\"{name}\""),
