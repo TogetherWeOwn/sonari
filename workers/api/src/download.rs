@@ -40,7 +40,7 @@ pub(crate) async fn route(
         _ => return Err(ApiError::bad("invalid_quality")),
     };
     let started = now_ms();
-    let tagged = tagged(env, track_id, quality, &query).await?;
+    let tagged = tagged(env, track_id, quality, &query, Some(&log.request_id)).await?;
     let (track, format, body) = (tagged.track, tagged.format, tagged.body);
     log.upstream_ms = now_ms().saturating_sub(started);
 
@@ -76,10 +76,11 @@ pub(crate) async fn tagged(
     track_id: u64,
     quality: u8,
     query: &Query,
+    request_id: Option<&str>,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
     let id = track_id.to_string();
     let (file, metadata) = future::join(
-        track_file::resolve(env, track_id, quality),
+        track_file::resolve(env, track_id, quality, request_id),
         metadata(env, &id, query),
     )
     .await;
@@ -453,12 +454,7 @@ mod tests {
             let output = format!(
                 "{} {}",
                 error.body("test-request-id"),
-                RequestLog::default().entry(
-                    route,
-                    error.status,
-                    "test-request-id",
-                    Some(error.code)
-                )
+                RequestLog::default().entry(route, error.status, Some(error.code))
             );
             assert!(!output.contains(FILE_URL) && !output.contains("FakeFileSignature"));
         }
@@ -471,7 +467,7 @@ mod tests {
         };
         let error = ready(body.try_collect::<Vec<Vec<u8>>>()).unwrap_err();
         assert!(!error.to_string().contains("FakeFileSignature"));
-        let log = RequestLog::default().entry(route, 200, "test-request-id", None);
+        let log = RequestLog::default().entry(route, 200, None);
         assert!(!log.to_string().contains("FakeFileSignature"));
         assert!(!format!(
             "{:?}",

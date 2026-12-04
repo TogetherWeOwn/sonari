@@ -119,15 +119,15 @@ impl Drop for RefreshGuard {
 }
 
 pub async fn hourly(env: &Env) {
-    if let Err(error) = access(env, None).await {
+    if let Err(error) = access(env, None, None).await {
         if error != SessionError::Unconfigured {
-            log_error("session_keep_alive", error);
+            log_error("session_keep_alive", error, None);
         }
     }
 }
 
-pub async fn status(env: &Env) -> Result<Response, ApiError> {
-    let refreshed_at = with_session(env, async |session, refreshed_at| {
+pub async fn status(env: &Env, request_id: &str) -> Result<Response, ApiError> {
+    let refreshed_at = with_session(env, Some(request_id), async |session, refreshed_at| {
         let app_id = app_id(env).await?;
         let response = request("user/get", &app_id, Some(&session.token), None).await?;
         match response.status_code() {
@@ -143,21 +143,26 @@ pub async fn status(env: &Env) -> Result<Response, ApiError> {
 /// Run an owner-scoped upstream call and replay it once if its user token is rejected.
 pub async fn with_session<T>(
     env: &Env,
+    request_id: Option<&str>,
     attempt: impl AsyncFn(&Session, u64) -> Result<T, SessionError>,
 ) -> Result<T, SessionError> {
-    let record = access(env, None).await?;
+    let record = access(env, None, request_id).await?;
     retry_unauthorized(
         record,
         async |record| {
             let session = record.session.as_ref().ok_or(SessionError::Expired)?;
             attempt(session, record.refreshed_at).await
         },
-        async |rejected| access(env, Some(rejected.refreshed_at)).await,
+        async |rejected| access(env, Some(rejected.refreshed_at), request_id).await,
     )
     .await
 }
 
-async fn access(env: &Env, rejected_at: Option<u64>) -> Result<Rc<Record>, SessionError> {
+async fn access(
+    env: &Env,
+    rejected_at: Option<u64>,
+    request_id: Option<&str>,
+) -> Result<Rc<Record>, SessionError> {
     let source = Source::read(env)?;
     let started = now_ms();
     FLIGHT.with_borrow_mut(|flight| flight.rejected_at = flight.rejected_at.max(rejected_at));
@@ -184,7 +189,7 @@ async fn access(env: &Env, rejected_at: Option<u64>) -> Result<Rc<Record>, Sessi
             Access::Cached(record) => return record.active(),
             Access::Refresh => {
                 let _guard = RefreshGuard;
-                let result = update(env, &source).await.map(Rc::new);
+                let result = update(env, &source, request_id).await.map(Rc::new);
                 return FLIGHT.with_borrow_mut(|flight| match result {
                     Ok(record) => {
                         flight.saved = Some(record.clone());
@@ -207,7 +212,11 @@ async fn access(env: &Env, rejected_at: Option<u64>) -> Result<Rc<Record>, Sessi
     }
 }
 
-async fn update(env: &Env, source: &Source) -> Result<Record, SessionError> {
+async fn update(
+    env: &Env,
+    source: &Source,
+    request_id: Option<&str>,
+) -> Result<Record, SessionError> {
     let kv = env
         .kv("CREDENTIALS")
         .map_err(|_| SessionError::Unavailable)?;
@@ -271,7 +280,7 @@ async fn update(env: &Env, source: &Source) -> Result<Record, SessionError> {
     if written.is_err() {
         // KV permits only one write per second to a key. Keep the current
         // isolate's result usable if another instance wrote at the same time.
-        log_error("session_cache_write", SessionError::Unavailable);
+        log_error("session_cache_write", SessionError::Unavailable, request_id);
     }
     Ok(record)
 }
@@ -341,12 +350,16 @@ fn secret(env: &Env, name: &str) -> Option<Secret> {
     Secret::new(env.secret(name).ok()?.to_string())
 }
 
-fn log_error(event: &'static str, error: SessionError) {
-    console_error!("{}", error_entry(event, error));
+fn log_error(event: &'static str, error: SessionError, request_id: Option<&str>) {
+    console_error!("{}", error_entry(event, error, request_id));
 }
 
-fn error_entry(event: &'static str, error: SessionError) -> serde_json::Value {
-    json!({ "event": event, "error": error.code() })
+fn error_entry(
+    event: &'static str,
+    error: SessionError,
+    request_id: Option<&str>,
+) -> serde_json::Value {
+    json!({ "event": event, "error": error.code(), "request_id": request_id })
 }
 
 impl From<SessionError> for ApiError {
@@ -428,17 +441,12 @@ mod tests {
                 .push(api.body("fake-request-id").to_string());
             captured.borrow_mut().push(
                 RequestLog::default()
-                    .entry(
-                        Route::SessionStatus,
-                        api.status,
-                        "fake-request-id",
-                        Some(api.code),
-                    )
+                    .entry(Route::SessionStatus, api.status, Some(api.code))
                     .to_string(),
             );
             captured
                 .borrow_mut()
-                .push(error_entry("session_keep_alive", expected).to_string());
+                .push(error_entry("session_keep_alive", expected, None).to_string());
         }
         let captured = captured.into_inner();
         assert!(captured

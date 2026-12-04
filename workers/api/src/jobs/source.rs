@@ -63,7 +63,7 @@ impl TrackSource for TaggedSource {
             .map_err(|_| SourceError::fatal("internal_error"))?;
         let query = Query::parse(&lookup).map_err(|_| SourceError::fatal("internal_error"))?;
         // G1: errors carry codes only; the signed file URL never leaves the download module.
-        let tagged = download::tagged(env, track_id, request.quality, &query)
+        let tagged = download::tagged(env, track_id, request.quality, &query, None)
             .await
             .map_err(|error| SourceError {
                 code: error.code.to_owned(),

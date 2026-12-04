@@ -94,6 +94,10 @@ impl ApiError {
 
 #[derive(Default)]
 struct RequestLog {
+    request_id: String,
+    version: Option<String>,
+    /// Time until the response is ready, excluding consumption of a streamed body.
+    duration_ms: u64,
     upstream_ms: u64,
     cache_hit: bool,
     /// Audit trail: which configured key called (label only, never the key) and which job.
@@ -102,19 +106,15 @@ struct RequestLog {
 }
 
 impl RequestLog {
-    fn entry(
-        &self,
-        route: Route<'_>,
-        status: u16,
-        request_id: &str,
-        error: Option<&'static str>,
-    ) -> Value {
+    fn entry(&self, route: Route<'_>, status: u16, error: Option<&'static str>) -> Value {
         json!({
             "route": route.name(),
             "status": status,
+            "version": self.version,
+            "duration_ms": self.duration_ms,
             "upstream_ms": self.upstream_ms,
             "cache_hit": self.cache_hit,
-            "request_id": request_id,
+            "request_id": self.request_id,
             "error": error,
             "key": self.key,
             "job": self.job,
@@ -124,14 +124,18 @@ impl RequestLog {
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+    let started = now_ms();
     let path = req.path();
     let route = Route::from_path(&path);
-    let request_id = request_id(&req)?;
-    let mut log = RequestLog::default();
+    let mut log = RequestLog {
+        request_id: request_id(&req)?,
+        version: env.var("DEPLOY_COMMIT").ok().map(|value| value.to_string()),
+        ..RequestLog::default()
+    };
     let result = handle(&req, &env, &ctx, route, &mut log).await;
     let (mut response, error) = match result {
         Ok(response) => (response, None),
-        Err(error) => (error.response(&request_id)?, Some(error.code)),
+        Err(error) => (error.response(&log.request_id)?, Some(error.code)),
     };
     if response.status_code() == 405 {
         response.headers_mut().set("Allow", route.method())?;
@@ -139,11 +143,11 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     response
         .headers_mut()
         .set("Cache-Control", "private, no-store")?;
-    response.headers_mut().set("X-Request-Id", &request_id)?;
-    console_log!(
-        "{}",
-        log.entry(route, response.status_code(), &request_id, error)
-    );
+    response
+        .headers_mut()
+        .set("X-Request-Id", &log.request_id)?;
+    log.duration_ms = now_ms().saturating_sub(started);
+    console_log!("{}", log.entry(route, response.status_code(), error));
     Ok(response)
 }
 
@@ -190,7 +194,7 @@ async fn handle(
         return Response::from_json(&json!({
             "ok": true,
             "name": catalog_core::app_name(configured.as_deref()),
-            "commit": env.var("DEPLOY_COMMIT").ok().map(|value| value.to_string()),
+            "commit": log.version,
         }))
         .map_err(|_| ApiError::INTERNAL);
     }
@@ -210,7 +214,7 @@ async fn handle(
     }
     if matches!(route, Route::SessionStatus) {
         let started = now_ms();
-        let status = session::status(env).await;
+        let status = session::status(env, &log.request_id).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         return status;
     }
@@ -231,7 +235,7 @@ async fn handle(
     if let Route::TrackFile(id) = route {
         let slot = jobs::TransferSlot::acquire(env).await?;
         let started = now_ms();
-        let result = track_file::route(env, id, &url).await;
+        let result = track_file::route(env, id, &url, &log.request_id).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         slot.release().await;
         return result;
@@ -246,7 +250,7 @@ async fn handle(
     if route.access() == Access::Owner {
         // Owner account data never enters the shared cache.
         let started = now_ms();
-        let result = owner_catalog(env, &call).await;
+        let result = owner_catalog(env, &call, &log.request_id).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
     }
@@ -457,8 +461,12 @@ async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, Ap
 
 /// Owner account views use the kept-alive session, replay once on a rejected
 /// token and recover rejected app credentials like the shared catalog path.
-async fn owner_catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
-    let outcome = session::with_session(env, async |session, _| {
+async fn owner_catalog(
+    env: &Env,
+    call: &Call,
+    request_id: &str,
+) -> std::result::Result<Value, ApiError> {
+    let outcome = session::with_session(env, Some(request_id), async |session, _| {
         let token = Some(session.token.expose());
         let attempt = async {
             let credentials = credentials::read(env).await?;
@@ -601,7 +609,7 @@ pub(crate) fn random_id() -> Result<String> {
 }
 
 fn request_id(req: &Request) -> Result<String> {
-    if let Some(ray) = req.headers().get("cf-ray")?.filter(|ray| {
+    if let Some(ray) = req.headers().get("cf-ray").ok().flatten().filter(|ray| {
         !ray.is_empty()
             && ray.len() <= 128
             && ray
@@ -616,6 +624,23 @@ fn request_id(req: &Request) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_body_and_request_log_share_the_reference() {
+        let log = RequestLog {
+            request_id: "abc123".into(),
+            version: Some("example-commit".into()),
+            duration_ms: 12,
+            ..RequestLog::default()
+        };
+        let error = ApiError::new(401, "unauthorized");
+        let entry = log.entry(Route::Unknown, error.status, Some(error.code));
+        assert_eq!(error.body(&log.request_id)["request_id"], "abc123");
+        assert_eq!(entry["request_id"], "abc123");
+        assert_eq!(entry["version"], "example-commit");
+        assert_eq!(entry["duration_ms"], 12);
+        assert_eq!(entry["error"], "unauthorized");
+    }
 
     fn hex_sha(key: &str) -> String {
         catalog_core::jobs::hex(&Sha256::digest(key.as_bytes()))
