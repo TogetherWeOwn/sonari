@@ -17,7 +17,7 @@ pub use usage::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::resolve::valid_id;
+use crate::resolve::{resolve_url, valid_id, Kind};
 
 /// Formats a job may ask for, best first. The upstream falls back to the best tier it can serve.
 pub const QUALITIES: [u8; 4] = [27, 7, 6, 5];
@@ -30,6 +30,7 @@ pub const MAX_TRACKS: usize = 200;
 pub enum JobKind {
     Track,
     Album,
+    Playlist,
 }
 
 #[derive(Debug, PartialEq)]
@@ -53,6 +54,7 @@ impl CreateRequest {
         let kind = match object.get("type").and_then(Value::as_str) {
             Some("track") => JobKind::Track,
             Some("album") => JobKind::Album,
+            Some("playlist") => JobKind::Playlist,
             _ => return Err("invalid_job_type"),
         };
         let id = match object.get("id") {
@@ -60,9 +62,16 @@ impl CreateRequest {
             Some(Value::Number(id)) => id.to_string(),
             _ => return Err("invalid_identifier"),
         };
-        if !valid_id(&id) {
-            return Err("invalid_identifier");
-        }
+        let id = match kind {
+            _ if valid_id(&id) => id,
+            JobKind::Playlist => {
+                resolve_url(&id)
+                    .filter(|reference| reference.kind == Kind::Playlist)
+                    .ok_or("invalid_identifier")?
+                    .id
+            }
+            _ => return Err("invalid_identifier"),
+        };
         let quality = match object.get("quality") {
             None | Some(Value::Null) => DEFAULT_QUALITY,
             Some(Value::Number(number)) => number
@@ -89,7 +98,7 @@ impl CreateRequest {
     }
 }
 
-/// One track to fetch, taken from normalised album or track metadata.
+/// One track to fetch, taken from normalised catalog metadata.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlannedTrack {
     pub track_id: String,
@@ -107,7 +116,7 @@ pub struct Plan {
     pub assets: Vec<(AssetKind, String)>,
 }
 
-/// Build a job plan from normalised catalog JSON (`/v1/albums/:id` or `/v1/tracks/:id` shape).
+/// Build a job plan from normalised catalog JSON with all playlist pages already joined.
 pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, &'static str> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
     let planned = |track: &Value| -> Option<PlannedTrack> {
@@ -141,6 +150,20 @@ pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, &'static str> {
                 return Err("album_has_no_tracks");
             }
             (tracks, object)
+        }
+        JobKind::Playlist => {
+            let items = object["tracks"]["items"]
+                .as_array()
+                .filter(|items| !items.is_empty())
+                .ok_or("playlist_has_no_tracks")?;
+            if items.len() > MAX_TRACKS {
+                return Err("playlist_too_large");
+            }
+            let tracks = items
+                .iter()
+                .map(|track| planned(track).ok_or("playlist_track_unavailable"))
+                .collect::<Result<Vec<_>, _>>()?;
+            (tracks, &Value::Null)
         }
     };
     let mut assets = Vec::new();
@@ -215,9 +238,26 @@ mod tests {
             parsed.callback_url.as_deref(),
             Some("https://hooks.example/done")
         );
+        for body in [
+            &br#"{"type":"playlist","id":123}"#[..],
+            br#"{"type":"playlist","id":"123"}"#,
+            br#"{"type":"playlist","id":"https://open.qobuz.com/playlist/123?share=1"}"#,
+        ] {
+            let playlist = CreateRequest::parse(body).unwrap();
+            assert_eq!(playlist.kind, JobKind::Playlist);
+            assert_eq!(playlist.id, "123");
+        }
         for (body, error) in [
             (&b"nope"[..], "invalid_json"),
-            (br#"{"type":"playlist","id":"1"}"#, "invalid_job_type"),
+            (br#"{"type":"artist","id":"1"}"#, "invalid_job_type"),
+            (
+                br#"{"type":"playlist","id":"https://open.qobuz.com/album/1"}"#,
+                "invalid_identifier",
+            ),
+            (
+                br#"{"type":"playlist","id":"https://other.example/playlist/1"}"#,
+                "invalid_identifier",
+            ),
             (br#"{"type":"album","id":"../x"}"#, "invalid_identifier"),
             (
                 br#"{"type":"album","id":"1","quality":8}"#,

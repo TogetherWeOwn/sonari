@@ -109,7 +109,10 @@ pub struct Job {
     /// read it, and callbacks stop if it is revoked or replaced.
     #[serde(default)]
     pub key_sha256: String,
-    pub kind: JobKind,
+    kind: JobKind,
+    // Older Workers can still process the job as an album after a rollback.
+    #[serde(default)]
+    playlist: bool,
     pub catalog_id: String,
     pub quality: u8,
     pub title: Option<String>,
@@ -143,7 +146,7 @@ impl Job {
             .enumerate()
             .map(|(index, track)| {
                 let mut stem = format!("{:02}-{:02}", track.disc, track.number);
-                if track.number == 0 || stems.contains(&stem) {
+                if request.kind == JobKind::Playlist || track.number == 0 || stems.contains(&stem) {
                     stem = format!("track-{:03}", index + 1);
                 }
                 stems.push(stem.clone());
@@ -187,7 +190,12 @@ impl Job {
             id,
             key,
             key_sha256: String::new(),
-            kind: request.kind,
+            kind: if request.kind == JobKind::Playlist {
+                JobKind::Album
+            } else {
+                request.kind
+            },
+            playlist: request.kind == JobKind::Playlist,
             catalog_id: request.id.clone(),
             quality: request.quality,
             title: plan.title,
@@ -199,6 +207,14 @@ impl Job {
             callback: Callback::default(),
             tracks,
             assets,
+        }
+    }
+
+    pub fn kind(&self) -> JobKind {
+        if self.playlist {
+            JobKind::Playlist
+        } else {
+            self.kind
         }
     }
 
@@ -247,7 +263,7 @@ impl Job {
     pub fn summary(&self) -> Value {
         json!({
             "id": self.id,
-            "type": self.kind,
+            "type": self.kind(),
             "catalog_id": self.catalog_id,
             "quality": self.quality,
             "status": self.status(),
