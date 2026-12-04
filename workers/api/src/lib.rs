@@ -9,7 +9,7 @@ mod track_file;
 
 use std::fmt::Write as _;
 
-use catalog_core::jobs::Policies;
+use catalog_core::jobs::{valid_job_id, Policies};
 use catalog_core::{catalog::Resource, resolve::Kind, session::SessionError};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -106,6 +106,16 @@ struct RequestLog {
 }
 
 impl RequestLog {
+    fn record_caller(&mut self, caller: &Caller, route: Route<'_>) {
+        self.key = Some(caller.label.clone());
+        match route {
+            Route::Job(id) | Route::JobFiles(id) | Route::JobFile(id, _) if valid_job_id(id) => {
+                self.job = Some(id.to_owned());
+            }
+            _ => {}
+        }
+    }
+
     fn entry(&self, route: Route<'_>, status: u16, error: Option<&'static str>) -> Value {
         json!({
             "route": route.name(),
@@ -176,7 +186,9 @@ async fn handle(
     let caller = if matches!(route, Route::Health) {
         None
     } else {
-        Some(authenticate(req, env, route.access())?)
+        let caller = authenticate(req, env, route.access())?;
+        log.record_caller(&caller, route);
+        Some(caller)
     };
     if matches!(route, Route::Unknown) {
         return Err(ApiError::NOT_FOUND);
@@ -200,10 +212,6 @@ async fn handle(
     }
 
     if let Some(caller) = &caller {
-        log.key = Some(caller.label.clone());
-        if let Route::Job(id) | Route::JobFiles(id) | Route::JobFile(id, _) = route {
-            log.job = Some(id.chars().take(36).collect());
-        }
         match route {
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) => return jobs::status(env, id, caller).await,
@@ -648,6 +656,67 @@ mod tests {
         assert_eq!(entry["version"], "example-commit");
         assert_eq!(entry["duration_ms"], 12);
         assert_eq!(entry["error"], "unauthorized");
+        assert!(entry["key"].is_null());
+        assert!(entry["job"].is_null());
+    }
+
+    #[test]
+    fn authenticated_rejection_log_uses_label_and_validated_job_id() {
+        let id = "0b7d4c6e-1f7a-4a59-9d1e-2c3b4a5d6e7f";
+        let invalid = format!("{id}private-suffix");
+        let file_name = "private-file.flac";
+        let cases = [
+            (Route::Search, "/v1/search", None),
+            (Route::Job(id), "/v1/jobs/:id", Some(id)),
+            (Route::JobFiles(id), "/v1/jobs/:id/files", Some(id)),
+            (
+                Route::JobFile(id, file_name),
+                "/v1/jobs/:id/files/:name",
+                Some(id),
+            ),
+            (Route::Job(&invalid), "/v1/jobs/:id", None),
+            (Route::JobFiles(&invalid), "/v1/jobs/:id/files", None),
+            (
+                Route::JobFile(&invalid, file_name),
+                "/v1/jobs/:id/files/:name",
+                None,
+            ),
+        ];
+        let active = policies(false);
+        for (route, route_name, expected_job) in cases {
+            let caller = authorize(
+                Some("Bearer service-key"),
+                "owner-key",
+                "",
+                &active,
+                route.access(),
+            )
+            .unwrap_or_else(|_| panic!("{route_name} refused the service key"));
+            let mut log = RequestLog {
+                request_id: "rejection-reference".into(),
+                ..RequestLog::default()
+            };
+            log.record_caller(&caller, route);
+
+            for (status, error) in [(405, "method_not_allowed"), (429, "rate_limit_exceeded")] {
+                let entry = log.entry(route, status, Some(error));
+                assert_eq!(entry["request_id"], "rejection-reference");
+                assert_eq!(entry["status"], status);
+                assert_eq!(entry["error"], error);
+                assert_eq!(entry["key"], "service-a");
+                assert_eq!(entry["route"], route_name);
+                assert_eq!(entry["job"], json!(expected_job));
+                let serialized = entry.to_string();
+                for private in [
+                    "service-key",
+                    caller.key_sha256().as_str(),
+                    &invalid,
+                    file_name,
+                ] {
+                    assert!(!serialized.contains(private));
+                }
+            }
+        }
     }
 
     fn hex_sha(key: &str) -> String {

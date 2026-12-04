@@ -207,9 +207,10 @@ pub fn valid_file_name(name: &str) -> bool {
 /// Job ids are UUIDs we mint.
 pub fn valid_job_id(id: &str) -> bool {
     id.len() == 36
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase() || byte == b'-')
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+        })
 }
 
 pub fn object_key(job: &str, name: &str) -> String {
@@ -336,6 +337,8 @@ mod tests {
         assert!(!valid_file_name("a/b"));
         assert!(valid_job_id("0b7d4c6e-1f7a-4a59-9d1e-2c3b4a5d6e7f"));
         assert!(!valid_job_id("0B7D4C6E-1F7A-4A59-9D1E-2C3B4A5D6E7F"));
+        assert!(!valid_job_id("0b7d4c6e01f7a-4a59-9d1e-2c3b4a5d6e7f"));
+        assert!(!valid_job_id("-b7d4c6e-1f7a-4a59-9d1e-2c3b4a5d6e7f"));
         assert!(!valid_job_id("../../etc"));
     }
 }
