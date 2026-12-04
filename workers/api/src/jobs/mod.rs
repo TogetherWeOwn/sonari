@@ -8,7 +8,7 @@ mod storage;
 
 use catalog_core::jobs::{
     daily_usage_entry, link_signature, object_key, plan, utc_day, valid_file_name, valid_job_id,
-    verify_link, CreateRequest, Job, JobKind, Policies, R2Usage, LINK_TTL_SECONDS,
+    verify_link, CreateRequest, Job, JobKind, Policies, R2Inventory, R2Usage, LINK_TTL_SECONDS,
 };
 use catalog_core::resolve::Kind;
 use serde::Deserialize;
@@ -289,40 +289,74 @@ pub(crate) async fn daily_report(env: &Env, scheduled_ms: u64) {
             return;
         }
     };
-    let Ok(bucket) = env.bucket("DOWNLOADS") else {
-        return;
+    let (inventory, lists) = match env.bucket("DOWNLOADS") {
+        Ok(bucket) => {
+            scan_inventory(async |cursor| {
+                let mut list = bucket.list().limit(1_000);
+                if let Some(cursor) = cursor {
+                    list = list.cursor(cursor);
+                }
+                let page = list.execute().await.ok()?;
+                let objects = page.objects();
+                Some(InventoryPage {
+                    totals: R2Inventory {
+                        objects: objects.len() as u64,
+                        stored_bytes: objects.iter().map(|object| object.size()).sum(),
+                    },
+                    truncated: page.truncated(),
+                    cursor: page.cursor(),
+                })
+            })
+            .await
+        }
+        Err(_) => (None, 0),
     };
-    let (mut objects, mut bytes, mut lists) = (0u64, 0u64, 0u64);
-    let mut cursor: Option<String> = None;
-    loop {
-        let mut list = bucket.list().limit(1_000);
-        if let Some(cursor) = cursor.take() {
-            list = list.cursor(cursor);
-        }
-        lists += 1;
-        let Ok(page) = list.execute().await else {
-            break;
-        };
-        for object in page.objects() {
-            objects += 1;
-            bytes += object.size();
-        }
-        match page.cursor().filter(|_| page.truncated()) {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-    let _: Result<Value, _> = ledger::call(
-        env,
-        &Command::Usage {
-            usage: R2Usage {
-                class_a: lists,
-                ..R2Usage::default()
+    if lists > 0 {
+        let _: Result<Value, _> = ledger::call(
+            env,
+            &Command::Usage {
+                usage: R2Usage {
+                    class_a: lists,
+                    ..R2Usage::default()
+                },
             },
-        },
-    )
-    .await;
-    console_log!("{}", daily_usage_entry(&day, objects, bytes, usage));
+        )
+        .await;
+    }
+    console_log!("{}", daily_usage_entry(&day, inventory, usage));
+}
+
+struct InventoryPage {
+    totals: R2Inventory,
+    truncated: bool,
+    cursor: Option<String>,
+}
+
+async fn scan_inventory(
+    mut list_page: impl AsyncFnMut(Option<&str>) -> Option<InventoryPage>,
+) -> (Option<R2Inventory>, u64) {
+    let mut totals = R2Inventory::default();
+    let mut cursor = None;
+    let mut lists = 0;
+    let inventory = loop {
+        lists += 1;
+        let Some(page) = list_page(cursor.as_deref()).await else {
+            break None;
+        };
+        totals.objects += page.totals.objects;
+        totals.stored_bytes += page.totals.stored_bytes;
+        if !page.truncated {
+            break Some(totals);
+        }
+        let Some(next) = page.cursor.filter(|next| !next.is_empty()) else {
+            break None;
+        };
+        if cursor.as_ref() == Some(&next) {
+            break None;
+        }
+        cursor = Some(next);
+    };
+    (inventory, lists)
 }
 
 /// An account-wide transfer slot held by a direct download. Release it when the transfer
@@ -378,3 +412,82 @@ impl Drop for TransferSlot {
 
 const DIRECT_SLOT_TRIES: u32 = 5;
 const DIRECT_SLOT_WAIT_MS: u64 = 1_000;
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    fn scan_two_pages(second: Option<InventoryPage>) -> (Option<R2Inventory>, u64) {
+        let first = InventoryPage {
+            totals: R2Inventory {
+                objects: 2,
+                stored_bytes: 97,
+            },
+            truncated: true,
+            cursor: Some("next-page".into()),
+        };
+        let mut pages = [(None, Some(first)), (Some("next-page"), second)].into_iter();
+        scan_inventory(async |cursor| {
+            let (expected, page) = pages.next().expect("unexpected list request");
+            assert_eq!(cursor, expected);
+            page
+        })
+        .now_or_never()
+        .expect("fake list requests complete immediately")
+    }
+
+    #[test]
+    fn interrupted_inventory_reports_usage_without_partial_totals() {
+        let usage = R2Usage {
+            class_a: 12,
+            class_b: 3,
+            bytes_written: 52,
+        };
+        for second in [
+            None,
+            Some(InventoryPage {
+                totals: R2Inventory::default(),
+                truncated: true,
+                cursor: None,
+            }),
+            Some(InventoryPage {
+                totals: R2Inventory::default(),
+                truncated: true,
+                cursor: Some("next-page".into()),
+            }),
+        ] {
+            let (inventory, lists) = scan_two_pages(second);
+            assert_eq!(lists, 2);
+            assert_eq!(
+                daily_usage_entry("2026-12-03", inventory, usage),
+                json!({
+                    "event": "r2_daily_usage",
+                    "day": "2026-12-03",
+                    "inventory_complete": false,
+                    "objects": null,
+                    "stored_bytes": null,
+                    "class_a_ops": 12,
+                    "class_b_ops": 3,
+                    "bytes_written": 52,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn complete_inventory_aggregates_all_pages() {
+        let (inventory, lists) = scan_two_pages(Some(InventoryPage {
+            totals: R2Inventory {
+                objects: 1,
+                stored_bytes: 12,
+            },
+            truncated: false,
+            cursor: None,
+        }));
+        assert_eq!(lists, 2);
+        let totals = inventory.expect("inventory completed");
+        assert_eq!(totals.objects, 3);
+        assert_eq!(totals.stored_bytes, 109);
+    }
+}

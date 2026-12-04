@@ -38,13 +38,21 @@ pub fn utc_day(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Totals from a complete R2 inventory scan.
+#[derive(Default)]
+pub struct R2Inventory {
+    pub objects: u64,
+    pub stored_bytes: u64,
+}
+
 /// The daily log line Finance reads.
-pub fn daily_usage_entry(day: &str, objects: u64, stored_bytes: u64, usage: R2Usage) -> Value {
+pub fn daily_usage_entry(day: &str, inventory: Option<R2Inventory>, usage: R2Usage) -> Value {
     json!({
         "event": "r2_daily_usage",
         "day": day,
-        "objects": objects,
-        "stored_bytes": stored_bytes,
+        "inventory_complete": inventory.is_some(),
+        "objects": inventory.as_ref().map(|totals| totals.objects),
+        "stored_bytes": inventory.map(|totals| totals.stored_bytes),
         "class_a_ops": usage.class_a,
         "class_b_ops": usage.class_b,
         "bytes_written": usage.bytes_written,
@@ -77,7 +85,17 @@ mod tests {
             class_b: 0,
             bytes_written: 5,
         });
-        let entry = daily_usage_entry("2026-12-02", 7, 99, usage);
+        let entry = daily_usage_entry(
+            "2026-12-02",
+            Some(R2Inventory {
+                objects: 7,
+                stored_bytes: 99,
+            }),
+            usage,
+        );
+        assert_eq!(entry["inventory_complete"], true);
+        assert_eq!(entry["objects"], 7);
+        assert_eq!(entry["stored_bytes"], 99);
         assert_eq!(entry["class_a_ops"], 4);
         assert_eq!(entry["bytes_written"], 15);
         assert_eq!(entry["event"], "r2_daily_usage");
