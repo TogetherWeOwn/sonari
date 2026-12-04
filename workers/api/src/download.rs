@@ -178,8 +178,8 @@ async fn open_file(
     )));
     let response = match future::select(send, timeout).await {
         future::Either::Left((Ok(response), _)) => response,
-        future::Either::Left((Err(_), _)) => return Err(file_unavailable()),
-        future::Either::Right(_) => return Err(ApiError::new(502, "upstream_timeout")),
+        future::Either::Right(_) if queued => return Err(ApiError::new(502, "upstream_timeout")),
+        _ => return Err(file_unavailable()),
     };
     match response.status_code() {
         200 => {}

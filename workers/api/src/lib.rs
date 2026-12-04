@@ -590,13 +590,7 @@ async fn send_upstream(request: Request) -> std::result::Result<Response, ApiErr
     Fetch::Request(request)
         .send_with_signal(&signal)
         .await
-        .map_err(|_| {
-            if signal.aborted() {
-                ApiError::new(502, "upstream_timeout")
-            } else {
-                ApiError::UPSTREAM
-            }
-        })
+        .map_err(|_| ApiError::UPSTREAM)
 }
 
 /// Reports the key exchange this Worker's outbound fetch negotiates (release PQC check).
