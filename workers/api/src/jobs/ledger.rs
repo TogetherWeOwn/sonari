@@ -1,5 +1,5 @@
 //! One Durable Object instance holds every job, the per-key in-flight index, the account-wide
-//! transfer leases, pending callbacks and daily R2 counters. Each command runs inside the
+//! transfer leases, pending callbacks and daily counters. Each command runs inside the
 //! object's input gate (storage only, no outbound fetch) and writes the job and the shared index
 //! in one `put` batch, so a reset can never leave them half-updated. An alarm reconciles jobs
 //! whose queue messages were lost.
@@ -28,6 +28,32 @@ const OBJECT: &str = "ledger";
 const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// Reconciliation cadence while any job or callback is open.
 const ALARM_MS: u64 = 10 * 60 * 1_000;
+
+/// Usage is keyed by the full credential hash. The job cap is keyed by label.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct UsageKey {
+    pub label: String,
+    pub hash: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct KeyCounts {
+    requests_today: u64,
+    jobs_today: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct UsageSnapshot {
+    pub jobs_in_flight: usize,
+    #[serde(flatten)]
+    counts: KeyCounts,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct UsageReport {
+    pub day: String,
+    pub snapshots: Vec<UsageSnapshot>,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -77,6 +103,13 @@ pub(crate) enum Command {
     },
     Usage {
         usage: R2Usage,
+    },
+    KeyRequest {
+        hash: String,
+        /// When the Worker accepted the request, before any background dispatch.
+        at_ms: u64,
+        /// When nonempty, read these credentials in the same command that counts the request.
+        read: Vec<UsageKey>,
     },
     /// Take an account-wide transfer slot for a direct download.
     Slot {
@@ -183,7 +216,10 @@ impl DurableObject for JobLedger {
                         // Schedule recovery before the job exists, so an admitted job can
                         // never be left without a reconciliation alarm.
                         arm(&storage, now).await?;
-                        save(&storage, &job, &meta).await?;
+                        let key = key_usage_key(&utc_day(now), &job.key_sha256);
+                        let mut counts = key_counts(&storage, &key).await?;
+                        counts.jobs_today += 1;
+                        save(&storage, &job, &meta, Some((key, counts))).await?;
                         Created {
                             admitted: true,
                             in_flight: 0,
@@ -223,7 +259,7 @@ impl DurableObject for JobLedger {
                 let acquired = meta.acquire(&mut job, track, max_concurrency, now);
                 let token = match acquired {
                     Acquire::Go { token } => {
-                        save(&storage, &job, &meta).await?;
+                        save(&storage, &job, &meta, None).await?;
                         Some(token)
                     }
                     Acquire::Wait | Acquire::Skip => None,
@@ -328,6 +364,29 @@ impl DurableObject for JobLedger {
                 add_usage(&storage, usage, now).await?;
                 Response::from_json(&json!({}))
             }
+            Command::KeyRequest { hash, at_ms, read } => {
+                let day = utc_day(at_ms);
+                let key = key_usage_key(&day, &hash);
+                let mut counts = key_counts(&storage, &key).await?;
+                counts.requests_today += 1;
+                storage.put(&key, counts).await?;
+                let mut snapshots = Vec::with_capacity(read.len());
+                if !read.is_empty() {
+                    let meta = meta(&storage).await?;
+                    for target in read {
+                        let counts = if target.hash == hash {
+                            counts
+                        } else {
+                            key_counts(&storage, &key_usage_key(&day, &target.hash)).await?
+                        };
+                        snapshots.push(UsageSnapshot {
+                            jobs_in_flight: meta.jobs_in_flight(&target.label, now),
+                            counts,
+                        });
+                    }
+                }
+                Response::from_json(&UsageReport { day, snapshots })
+            }
             Command::Report { day } => {
                 let usage: R2Usage = storage.get(&usage_key(&day)).await?.unwrap_or_default();
                 prune(&storage, now).await?;
@@ -351,7 +410,7 @@ impl DurableObject for JobLedger {
                 continue;
             };
             let plan = meta.reconcile(&mut job, now);
-            save(&storage, &job, &meta).await?;
+            save(&storage, &job, &meta, None).await?;
             tasks.extend(plan.tracks.into_iter().map(|track| Task::Track {
                 job: id.clone(),
                 track,
@@ -394,7 +453,7 @@ async fn update<T>(
     if !meta.watched().is_empty() {
         arm(storage, now_ms()).await?;
     }
-    save(storage, &job, &meta).await?;
+    save(storage, &job, &meta, None).await?;
     Ok(result)
 }
 
@@ -406,14 +465,26 @@ async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
     storage.get(&job_key(id)).await
 }
 
-/// Write a job and the shared index in one batch (all or nothing).
-async fn save(storage: &Storage, job: &Job, meta: &Meta) -> Result<()> {
+/// Write a job, the shared index and (on admission) the daily count in one batch.
+async fn save(
+    storage: &Storage,
+    job: &Job,
+    meta: &Meta,
+    admission_count: Option<(String, KeyCounts)>,
+) -> Result<()> {
     let batch = js_sys::Object::new();
     for (key, value) in [
         (job_key(&job.id), serde_wasm_bindgen::to_value(job)?),
         (META.to_owned(), serde_wasm_bindgen::to_value(meta)?),
     ] {
         js_sys::Reflect::set(&batch, &JsValue::from_str(&key), &value)?;
+    }
+    if let Some((key, counts)) = admission_count {
+        js_sys::Reflect::set(
+            &batch,
+            &JsValue::from_str(&key),
+            &serde_wasm_bindgen::to_value(&counts)?,
+        )?;
     }
     storage.put_multiple_raw(batch).await
 }
@@ -455,10 +526,13 @@ async fn prune(storage: &Storage, now: u64) -> Result<()> {
             storage.delete(&key).await?;
         }
     }
-    let oldest = usage_key(&utc_day(cutoff));
-    for key in keys(storage, "usage:").await? {
-        if key < oldest {
-            storage.delete(&key).await?;
+    let oldest_day = utc_day(cutoff);
+    for prefix in ["usage:", "key-usage:"] {
+        let oldest = format!("{prefix}{oldest_day}");
+        for key in keys(storage, prefix).await? {
+            if key < oldest {
+                storage.delete(&key).await?;
+            }
         }
     }
     Ok(())
@@ -481,6 +555,14 @@ fn job_key(id: &str) -> String {
 
 fn usage_key(day: &str) -> String {
     format!("usage:{day}")
+}
+
+fn key_usage_key(day: &str, hash: &str) -> String {
+    format!("key-usage:{day}:{hash}")
+}
+
+async fn key_counts(storage: &Storage, key: &str) -> Result<KeyCounts> {
+    Ok(storage.get(key).await?.unwrap_or_default())
 }
 
 #[cfg(test)]

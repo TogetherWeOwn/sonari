@@ -1,0 +1,280 @@
+"""Exercise the generic job API against a disposable, credentialed test site."""
+
+from contextlib import closing
+import hmac
+from http.client import HTTPException, HTTPSConnection
+import json
+import re
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+
+# Small, known catalog fixtures. Write both jobs at CD quality to bound transfer size.
+ISRC = "USQX91300101"
+UPC = "0724389721157"
+RID = re.compile(r"[A-Za-z0-9-]{1,128}")
+JOB_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+CATALOG_ID = re.compile(r"[A-Za-z0-9]{1,64}")
+FLAC_NAME = re.compile(r"(?:[0-9]{2,3}-[0-9]{2,3}|track-[0-9]{3})\.flac")
+MAX_BODY = 1 << 20
+POLL_SECONDS = 10
+
+
+class ContractError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise ContractError(message)
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def read_json(response):
+    raw = response.read(MAX_BODY + 1)
+    require(len(raw) <= MAX_BODY, "response exceeded the JSON size limit")
+    try:
+        return obj(json.loads(raw))
+    except (ValueError, UnicodeError):
+        return {}
+
+
+def flac_comments(response):
+    """Read only the metadata needed to prove a tagged FLAC is actually served."""
+    require(response.read(4) == b"fLaC", "file did not start with a FLAC header")
+    remaining = 8 * MAX_BODY
+    while remaining >= 4:
+        header = response.read(4)
+        require(len(header) == 4, "truncated FLAC metadata header")
+        size = int.from_bytes(header[1:], "big")
+        remaining -= 4 + size
+        require(remaining >= 0, "FLAC metadata exceeded the size limit")
+        block = response.read(size)
+        require(len(block) == size, "truncated FLAC metadata block")
+        if header[0] & 127 == 4:
+            return vorbis_comments(block)
+        if header[0] & 128:
+            break
+    raise ContractError("FLAC Vorbis comments missing")
+
+
+def vorbis_comments(block):
+    offset = 0
+
+    def number():
+        nonlocal offset
+        require(offset + 4 <= len(block), "truncated FLAC Vorbis comments")
+        value = int.from_bytes(block[offset:offset + 4], "little")
+        offset += 4
+        return value
+
+    def string():
+        nonlocal offset
+        size = number()
+        require(offset + size <= len(block), "truncated FLAC Vorbis comment")
+        value = block[offset:offset + size].decode("utf-8", errors="replace")
+        offset += size
+        return value
+
+    string()  # Vendor string.
+    tags = {}
+    for _ in range(number()):
+        name, _, value = string().partition("=")
+        tags.setdefault(name.upper(), set()).add(value)
+    return tags
+
+
+class Client:
+    def __init__(self, base):
+        self.base = base
+        self.host = urlsplit(base).netloc
+
+    def request(self, label, path, key, expected, *, payload=None, error=None,
+                read=read_json, quiet=False):
+        headers = {"User-Agent": "catalog-job-contract/1.0"}
+        if key is not None:
+            headers["Authorization"] = f"Bearer {key}"
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            with closing(HTTPSConnection(self.host, timeout=30)) as connection:
+                connection.request(
+                    "POST" if payload is not None else "GET", path,
+                    body=json.dumps(payload) if payload is not None else None, headers=headers,
+                )
+                response = connection.getresponse()
+                rid = response.getheader("X-Request-Id") or response.getheader("CF-Ray") or ""
+                rid = rid if RID.fullmatch(rid) else "missing"
+                status = response.status
+                if not quiet or status not in expected:
+                    print(f"{label} HTTP {status} rid={rid}", flush=True)
+                require(status in expected, f"{label} returned an unexpected HTTP status")
+                require(rid != "missing", f"{label} returned no request ID")
+                if status < 400:
+                    return (read(response) if read else None), rid
+                body = read_json(response)
+                require(error is None or body.get("error") == error, f"{label} returned the wrong error code")
+                require(error is None or body.get("request_id") == rid,
+                        f"{label} returned an inconsistent request ID")
+                return body, rid
+        except (OSError, HTTPException, ValueError):
+            # Never include response bodies, signed paths, headers, or socket exceptions.
+            raise ContractError(f"{label} request failed") from None
+
+
+def wait_for_status(client, label, path, key, status, *, error=None):
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            _, rid = client.request(label, path, key, (status,), error=error, quiet=True)
+        except ContractError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(5)
+        else:
+            print(f"{label} HTTP {status} rid={rid}", flush=True)
+            return
+
+
+def fixture(api, key, field, code):
+    body, _ = api.request(f"match {field.upper()}", f"/v1/match?{field}={code}", key, (200,))
+    items = body.get("items")
+    require(isinstance(items, list), "match response missing candidates")
+    for item in map(obj, items):
+        album = obj(item.get("album"))
+        if item.get(field) != code:
+            continue
+        require(all(isinstance(value, str) and CATALOG_ID.fullmatch(value)
+                    for value in (item.get("track_id"), album.get("id")))
+                and isinstance(album.get("title"), str) and album["title"]
+                and all(type(item.get(field)) is int and item[field] > 0
+                        for field in ("disc_number", "track_number", "duration"))
+                and isinstance(item.get("upc"), str) and re.fullmatch(r"[0-9]{13}", item["upc"])
+                and isinstance(item.get("quality"), dict), "match candidate is missing job metadata")
+        return item
+    raise ContractError("match response did not contain the expected identifier")
+
+
+def start(api, key, payload):
+    job, _ = api.request(f"create {payload['type']} job", "/v1/jobs", key, (202,), payload=payload)
+    require(isinstance(job.get("id"), str) and JOB_ID.fullmatch(job["id"])
+            and job.get("type") == payload["type"] and job.get("catalog_id") == payload["id"],
+            "job creation returned the wrong identity")
+    return job["id"]
+
+
+def poll(api, key, job_id, *, callback=False):
+    deadline = time.monotonic() + 600
+    rid = "missing"
+    while time.monotonic() < deadline:
+        job, rid = api.request("poll job", f"/v1/jobs/{job_id}", key, (200,), quiet=True)
+        require(job.get("id") == job_id, f"poll returned the wrong job ID rid={rid}")
+        state = job.get("status")
+        delivery = obj(job.get("callback"))
+        if state not in ("queued", "running", "done"):
+            raise ContractError(f"job failed rid={rid}")
+        if delivery.get("status") == "failed":
+            status = delivery.get("last_status")
+            status = status if type(status) is int and 100 <= status <= 599 else "unavailable"
+            raise ContractError(f"callback failed receiver_status={status} rid={rid}")
+        if state == "done" and (not callback or delivery.get("status") == "delivered"):
+            print(f"poll completed job={job_id} HTTP 200 rid={rid}", flush=True)
+            progress = obj(job.get("progress"))
+            tracks = job.get("tracks")
+            require(isinstance(tracks, list) and tracks
+                    and progress.get("tracks_total") == progress.get("tracks_done") == len(tracks)
+                    and progress.get("tracks_failed") == 0
+                    and all(obj(track).get("status") == "done" for track in tracks),
+                    "job did not finish all tracks")
+            if callback:
+                require(delivery.get("attempts") == 2 and delivery.get("last_status") == 204,
+                        "callback was not delivered on the second attempt")
+            return job
+        time.sleep(POLL_SECONDS)
+    raise ContractError(f"job completion timed out job={job_id} rid={rid}")
+
+
+def link_signature(key, job_id, name, expires):
+    message = f"job-file-link-v1\n{job_id}\n{name}\n{expires}".encode()
+    return hmac.digest(key.encode(), message, "sha256").hex()
+
+
+def signed_file(api, key, owner, job):
+    job_id = job["id"]
+    track = job["tracks"][0]
+    name = track.get("file", "")
+    require(isinstance(name, str) and FLAC_NAME.fullmatch(name) and track.get("format_id") == 6,
+            "job did not record a CD-quality FLAC")
+    body, _ = api.request(f"list {job['type']} files", f"/v1/jobs/{job_id}/files", key, (200,))
+    files = body.get("files")
+    expires = body.get("expires_at")
+    require(body.get("job") == job_id and body.get("status") == "done"
+            and type(expires) is int and 840 <= expires - int(time.time()) <= 960
+            and isinstance(files, list) and all(isinstance(item, dict) for item in files),
+            "file listing returned the wrong job, files, or expiry")
+    by_name = {item.get("name"): item for item in files if isinstance(item.get("name"), str)}
+    require(all(obj(ready).get("file") in by_name for ready in job["tracks"]),
+            "file listing is missing a completed track")
+    item = by_name[name]
+    require(item.get("content_type") == "audio/flac" and item.get("bytes") == track.get("bytes")
+            and type(item.get("bytes")) is int and item["bytes"] > 0 and isinstance(item.get("url"), str),
+            "file listing did not describe the completed FLAC")
+    path = f"/v1/jobs/{job_id}/files/{name}"
+    # Reject unexpected origins, paths, or credentials in the URL, without logging its value.
+    try:
+        link = urlsplit(item["url"])
+        query = parse_qs(link.query, strict_parsing=True, max_num_fields=2)
+    except ValueError:
+        raise ContractError("file listing returned a malformed signed link") from None
+    signature = link_signature(key, job_id, name, expires)
+    require((link.scheme, link.netloc, link.path, link.fragment) == ("https", api.host, path, "")
+            and query == {"expires": [str(expires)], "signature": [signature]},
+            "file link was not signed for the creating service key and site")
+    live_path = f"{path}?{urlencode({'expires': expires, 'signature': signature})}"
+    tags, _ = api.request(f"fetch {job['type']} FLAC", live_path, key, (200,), read=flac_comments)
+    require(track.get("isrc") in tags.get("ISRC", set()) and job.get("upc") in tags.get("UPC", set()),
+            "FLAC tags did not contain the job's ISRC and UPC")
+    api.request("another download key", live_path, owner, (403,), error="link_invalid_or_expired")
+    api.request("anonymous file link", live_path, None, (403,), error="forbidden")
+    # Sign the past timestamp with the same MAC as a genuine link to isolate expiry from tampering.
+    expired = int(time.time()) - 60
+    query = urlencode({"expires": expired, "signature": link_signature(key, job_id, name, expired)})
+    api.request("expired signed link", f"{path}?{query}", key, (403,), error="link_invalid_or_expired")
+
+
+def run(api, owner, key, receiver, receipt_key, revoke):
+    track = fixture(api, key, "isrc", ISRC)
+    album = fixture(api, key, "upc", UPC)
+    track_request = {"type": "track", "id": track["track_id"], "quality": 6,
+                     "callback_url": f"{receiver.base}/callback"}
+    album_id = start(api, key, {"type": "album", "id": album["album"]["id"], "quality": 6})
+    api.request("second job while album runs", "/v1/jobs", key, (429,), payload=track_request,
+                error="jobs_in_flight_limit")
+    album_job = poll(api, key, album_id)
+    require(len(album_job["tracks"]) > 1 and str(album_job.get("upc")).zfill(13) == UPC,
+            "album job did not contain the matched release")
+    signed_file(api, key, owner, album_job)
+
+    track_id = start(api, key, track_request)
+    track_job = poll(api, key, track_id, callback=True)
+    require(len(track_job["tracks"]) == 1 and obj(track_job["tracks"][0]).get("isrc") == ISRC,
+            "track job did not contain the matched recording")
+    signed_file(api, key, owner, track_job)
+    sent_at = []
+    for attempt, status in ((1, 503), (2, 204)):
+        receipt, _ = receiver.request(f"callback receipt #{attempt}", f"/receipts/{track_id}/{attempt}",
+                                      receipt_key, (200,))
+        require(receipt.get("job") == track_id and receipt.get("attempt") == attempt
+                and receipt.get("status") == status and type(receipt.get("sent_at")) is int,
+                "receiver did not attest to the expected signed delivery")
+        sent_at.append(receipt["sent_at"])
+        print(f"callback attempt={attempt} verified_hmac=true receiver_status={status}", flush=True)
+    require(sent_at[1] > sent_at[0], "callback was not retried after the first delivery")
+
+    revoke()
+    path = f"/v1/match?isrc={ISRC}"
+    wait_for_status(api, "revoked service key", path, key, 401, error="unauthorized")
+    api.request("owner key after revocation", path, owner, (200,))
