@@ -109,3 +109,10 @@ max_concurrency = 4
 [[env.staging.durable_objects.bindings]]
 name = "JOB_LEDGER"
 class_name = "JobLedger"
+
+# The deploy script adds the site key and derives bindings from staging.
+[env.test-site]
+name = "ts-sonari"
+workers_dev = true
+preview_urls = false
+routes = []

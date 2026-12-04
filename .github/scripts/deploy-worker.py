@@ -3,6 +3,7 @@
 from contextlib import closing
 from http.client import HTTPException, HTTPSConnection
 import fnmatch
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import tempfile
 import time
 import tomllib
 import urllib.parse
+
+from test_site_sweep import Cloudflare, validate_key
 
 MAX_RESPONSE_BYTES = 1 << 20
 API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
@@ -27,14 +30,26 @@ def required(name):
     return value
 
 
-def worker_config(stage):
+def worker_config(stage, key=None):
     root = Path("workers/api").resolve()
     config = tomllib.loads((root / "wrangler.toml").read_text())
-    staging = config.pop("env")["staging"]
+    environments = config.pop("env")
     config.pop("build")
     if stage:
-        config.update(staging)
+        config.update(environments["staging"])
         config.pop("triggers")
+        if key is not None:
+            validate_key(key)
+            config.update(environments["test-site"])
+            config["name"] += f"-{key}-api"
+            site = config["name"].removesuffix("-api")
+            config["r2_buckets"][0]["bucket_name"] = f"{site}-downloads"
+            config["queues"]["producers"][0]["queue"] = f"{site}-jobs"
+            config["queues"]["consumers"][0].update(queue=f"{site}-jobs", max_concurrency=1)
+            config["vars"]["QOBUZ_MAX_CONCURRENCY"] = "1"
+            # Rate limit counters are keyed by this numeric ID, even across scripts.
+            digest = hashlib.sha256(site.encode()).digest()
+            config["ratelimits"][0]["namespace_id"] = str(int.from_bytes(digest[:6]) + 2**48)
         if config.get("workers_dev") is not True or config.get("routes") != []:
             raise SystemExit("Staging must serve only its workers.dev address")
     else:
@@ -49,12 +64,30 @@ def worker_config(stage):
             raise SystemExit("Production must serve only its approved custom domain")
     config["main"] = str(root / config["main"])
     config["find_additional_modules"] = True
-    kv_id = required("CREDENTIALS_KV_ID")
-    if not re.fullmatch(r"[a-f0-9]{32}", kv_id):
-        raise SystemExit("Invalid CREDENTIALS_KV_ID")
-    config["kv_namespaces"][0]["id"] = kv_id
+    if key is None:
+        set_kv_id(config, required("CREDENTIALS_KV_ID"))
     config["vars"]["DEPLOY_COMMIT"] = required("GITHUB_SHA")
     return config
+
+
+def set_kv_id(config, kv_id):
+    if not isinstance(kv_id, str) or not re.fullmatch(r"[a-f0-9]{32}", kv_id):
+        raise SystemExit("Invalid CREDENTIALS_KV_ID")
+    config["kv_namespaces"][0]["id"] = kv_id
+
+
+def provision_site_kv(config):
+    token = required("CLOUDFLARE_API_TOKEN")
+    account = required("CLOUDFLARE_ACCOUNT_ID")
+    title = config["name"].removesuffix("-api") + "-credentials"
+    namespaces = Cloudflare(token, account).get_all("storage/kv/namespaces")
+    matches = [namespace for namespace in namespaces if namespace.get("title") == title]
+    if len(matches) > 1:
+        raise SystemExit(f"Multiple KV namespaces named {title}")
+    namespace = matches[0] if matches else cloudflare_write(
+        "POST", f"/accounts/{account}/storage/kv/namespaces", {"title": title}
+    )
+    set_kv_id(config, namespace.get("id"))
 
 
 class SmokeUnreachable(Exception):
@@ -168,8 +201,20 @@ LIFECYCLE = {
     ]
 }
 
+SITE_LIFECYCLE = {
+    "rules": [
+        {
+            "id": "expire-test-site-objects",
+            "enabled": True,
+            "conditions": {"prefix": ""},
+            "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 7 * DAY}},
+        },
+        LIFECYCLE["rules"][-1],
+    ]
+}
 
-def provision(config):
+
+def provision(config, lifecycle=LIFECYCLE):
     """Create the job bucket and queue when missing, apply lifecycle rules and prove the
     bucket has no public r2.dev or custom-domain access (guardrail G2)."""
     account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
@@ -178,7 +223,7 @@ def provision(config):
         # Look the bucket up by name: account bucket listings are paginated.
         if cloudflare(f"{account}/r2/buckets/{name}", missing_ok=True) is None:
             cloudflare_write("POST", f"{account}/r2/buckets", {"name": name})
-        cloudflare_write("PUT", f"{account}/r2/buckets/{name}/lifecycle", LIFECYCLE)
+        cloudflare_write("PUT", f"{account}/r2/buckets/{name}/lifecycle", lifecycle)
         managed = cloudflare(f"{account}/r2/buckets/{name}/domains/managed")
         if not isinstance(managed, dict) or managed.get("enabled") is not False:
             raise SystemExit(f"Bucket {name} has public r2.dev access")
@@ -264,6 +309,26 @@ def verify_production_routing(name, hostname):
     print(f"{hostname} is the only route to {name}; workers.dev=off previews=off")
 
 
+def check_test_site_routing(name, deployed=False):
+    account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
+    script = f"{account}/workers/scripts/{name}"
+    domains = cloudflare(f"{account}/workers/domains?" + urllib.parse.urlencode({"service": name}))
+    if domains != []:
+        raise SystemExit(f"{name} has a custom domain")
+    if not deployed and cloudflare(f"{script}/settings", missing_code=SCRIPT_NOT_FOUND) is MISSING:
+        return
+    if cloudflare(f"{script}/routes") != []:
+        raise SystemExit(f"{name} has an ordinary route")
+    if deployed:
+        subdomain = cloudflare(f"{script}/subdomain")
+        if (
+            not isinstance(subdomain, dict)
+            or subdomain.get("enabled") is not True
+            or subdomain.get("previews_enabled") is not False
+        ):
+            raise SystemExit(f"{name} must serve only its workers.dev address")
+
+
 def health_check(base_url, sha):
     # A new custom domain can take a while to issue its certificate, and the
     # previous version can answer until the new one propagates.
@@ -325,7 +390,7 @@ MATCH_PATHS = (
 ISRC_PATH, ISRC = "/v1/search?q=USSM19900543&type=isrc", "USSM19900543"
 
 
-def smoke(base_url, owner, sha):
+def smoke_search(base_url, owner, sha):
     status, health = health_check(base_url, sha)
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
@@ -336,13 +401,18 @@ def smoke(base_url, owner, sha):
     status, catalog = request(base_url, path, owner)
     items = catalog.get("items")
     if status != 200 or not isinstance(items, list) or not items or not all(
-        isinstance(item.get("id"), str) and item.get("title") and "quality" in item
+        isinstance(item, dict) and isinstance(item.get("id"), str) and item.get("title") and "quality" in item
         for item in items
     ):
         raise SystemExit(
             f"{base_url} health=200 unknown_key=401 "
             f"catalog smoke failed (HTTP {status})"
         )
+    return path, len(items)
+
+
+def smoke(base_url, owner, sha):
+    smoke_search(base_url, owner, sha)
     results = []
     for catalog_path, field, kind in CATALOG_PATHS:
         status, body = request(base_url, catalog_path, owner)
@@ -413,10 +483,14 @@ def smoke(base_url, owner, sha):
 
 
 def main():
-    environment = sys.argv[1]
-    if environment not in ("staging", "production"):
-        raise SystemExit("Expected staging or production")
-    config = worker_config(environment == "staging")
+    args = sys.argv[1:]
+    if args in (["staging"], ["production"]):
+        environment, key = args[0], None
+    elif len(args) == 2 and args[0] == "test-site":
+        environment, key = args
+    else:
+        raise SystemExit("Expected staging, production, or test-site <key>")
+    config = worker_config(environment != "production", key)
     subdomain = required("WORKERS_DEV_SUBDOMAIN")
     if not re.fullmatch(r"[a-z0-9-]+", subdomain):
         raise SystemExit("Invalid WORKERS_DEV_SUBDOMAIN")
@@ -425,8 +499,8 @@ def main():
         raise SystemExit("OWNER_API_KEY must be 32-256 URL-safe characters")
     # Access secrets are always uploaded: an unset value deploys as empty, so removing a key or
     # policy from CI revokes it instead of leaving the old Worker secret in place.
-    secrets["API_KEYS"] = os.environ.get("API_KEYS") or "[]"
-    secrets["KEY_POLICIES"] = os.environ.get("KEY_POLICIES") or "{}"
+    secrets["API_KEYS"] = "[]" if key is not None else os.environ.get("API_KEYS") or "[]"
+    secrets["KEY_POLICIES"] = "{}" if key is not None else os.environ.get("KEY_POLICIES") or "{}"
     for name in (
         "UPSTREAM_USER_AUTH_TOKEN",
         "QOBUZ_USER_AUTH_TOKEN",
@@ -439,12 +513,17 @@ def main():
     required("CLOUDFLARE_ACCOUNT_ID")
     sha = config["vars"]["DEPLOY_COMMIT"]
     workers_dev_url = f"https://{config['name']}.{subdomain}.workers.dev"
-    hostname = None if environment == "staging" else config["routes"][0]["pattern"]
+    hostname = config["routes"][0]["pattern"] if environment == "production" else None
     base_url = f"https://{hostname}" if hostname else workers_dev_url
     if hostname:
         # A stale route would serve the new version before the readback runs.
         check_ordinary_routes(config["name"], hostname, deployed=False)
-    provision(config)
+    if key is not None:
+        check_test_site_routing(config["name"])
+        provision_site_kv(config)
+        provision(config, SITE_LIFECYCLE)
+    else:
+        provision(config)
     with tempfile.TemporaryDirectory() as temp:
         config_path = Path(temp, "wrangler.json")
         secrets_path = Path(temp, "secrets.json")
@@ -464,6 +543,14 @@ def main():
     if hostname:
         verify_production_routing(config["name"], hostname)
     try:
+        if key is not None:
+            check_test_site_routing(config["name"], deployed=True)
+            path, count = smoke_search(base_url, secrets["OWNER_API_KEY"], sha)
+            status, denied = request(base_url, path)
+            if status != 401 or denied.get("error") != "unauthorized":
+                raise SystemExit(f"Anonymous search smoke failed for {base_url} (HTTP {status})")
+            print(f"{base_url} {sha} health=200 search=200 items={count} anonymous=401 unknown_key=401")
+            return
         smoke(base_url, secrets["OWNER_API_KEY"], sha)
     except SmokeUnreachable:
         raise SystemExit(f"Smoke request to {base_url} failed") from None
