@@ -6,8 +6,10 @@
   live BASE_URL        Fail unless the deployed Worker's own fetch() to the Cloudflare
                        research trace reports a hybrid post-quantum key exchange.
                        Reads OWNER_API_KEY.
-  origin HOSTNAME      Fail if the zone's Cloudflare-to-origin post-quantum setting is off.
-                       Reads CLOUDFLARE_API_TOKEN.
+
+The zone's Cloudflare-to-origin key exchange is not read from the API: the legacy
+origin_post_quantum_encryption setting is a no-op, and Automatic key exchange governs
+origin connections and Worker fetch() alike, so the live trace is the effective proof.
 
 Classic X25519 stays available as a fallback; these checks only prove PQ is offered.
 """
@@ -70,9 +72,9 @@ def get_json(host, path, token):
 
 
 # Only these values are ever printed; anything else from a response becomes a fixed label.
-KEX_LABELS = {"X25519MLKEM768", "X25519Kyber768Draft00", "X25519", "P-256", "P-384", "P-521"}
+PQ_KEX = {"X25519MLKEM768", "X25519Kyber768Draft00"}
+CLASSIC_KEX = {"X25519", "P-256", "P-384", "P-521"}
 TLS_LABELS = {"TLSv1.3", "TLSv1.2"}
-ORIGIN_LABELS = {"supported", "preferred", "off"}
 
 
 def label(value, allowed):
@@ -97,34 +99,13 @@ def live(base_url, owner):
     status, trace = get_json(host, "/v1/ops/tls", owner)
     if status != 200:
         return False, f"PQC live: /v1/ops/tls failed (HTTP {status if isinstance(status, int) else 'none'})"
-    kex, tls = label(trace.get("kex"), KEX_LABELS), label(trace.get("tls"), TLS_LABELS)
-    if trace.get("post_quantum") is not True:
+    kex, tls = trace.get("kex"), label(trace.get("tls"), TLS_LABELS)
+    if kex in PQ_KEX and trace.get("post_quantum") is True:
+        return True, f"PQC live: Worker fetch kex={kex} tls={tls}"
+    if kex in CLASSIC_KEX:
         return False, f"PQC live: CLASSIC-ONLY Worker fetch kex={kex} tls={tls}"
-    return True, f"PQC live: Worker fetch kex={kex} tls={tls}"
-
-
-def origin(hostname, token):
-    """Returns (ok, message) for the zone's Cloudflare-to-origin PQ setting."""
-    labels = hostname.split(".")
-    zone = None
-    for start in range(len(labels) - 1):
-        query = urllib.parse.urlencode({"name": ".".join(labels[start:])})
-        status, reply = get_json("api.cloudflare.com", "/client/v4/zones?" + query, token)
-        result = reply.get("result")
-        if status == 200 and isinstance(result, list) and len(result) == 1:
-            zone = result[0].get("id") if isinstance(result[0], dict) else None
-            break
-    if not isinstance(zone, str) or not re.fullmatch(r"[a-f0-9]{32}", zone):
-        return False, f"PQC origin: zone for {hostname} not readable"
-    path = f"/client/v4/zones/{zone}/cache/origin_post_quantum_encryption"
-    status, reply = get_json("api.cloudflare.com", path, token)
-    value = reply.get("result", {}).get("value") if isinstance(reply.get("result"), dict) else None
-    if status != 200 or value is None:
-        return False, "PQC origin: setting not readable"
-    if value not in ("supported", "preferred"):
-        shown = label(value, ORIGIN_LABELS)
-        return False, f"PQC origin: CLASSIC-ONLY origin_post_quantum_encryption={shown}"
-    return True, f"PQC origin: origin_post_quantum_encryption={value}"
+    # No recognised group: the check saw no key exchange, so it proves nothing either way.
+    return False, f"PQC live: INCONCLUSIVE Worker fetch kex=unexpected tls={tls}"
 
 
 def main():
@@ -135,12 +116,9 @@ def main():
             raise SystemExit(__doc__)
         static(product)
         return
-    if len(args) != 2 or args[0] not in ("live", "origin"):
+    if len(args) != 2 or args[0] != "live":
         raise SystemExit(__doc__)
-    if args[0] == "live":
-        ok, message = live(args[1], os.environ.get("OWNER_API_KEY", ""))
-    else:
-        ok, message = origin(args[1], os.environ.get("CLOUDFLARE_API_TOKEN", ""))
+    ok, message = live(args[1], os.environ.get("OWNER_API_KEY", ""))
     print(message)
     if not ok:
         raise SystemExit(1)

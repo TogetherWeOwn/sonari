@@ -480,27 +480,18 @@ def pqc_deadline(signum, frame):
 
 
 def report_pqc(base_url, owner):
-    """Post-quantum readiness, reported but never fatal once the Worker is live."""
-    # Staging has no zone of its own, so both stages read the production zone's setting.
-    zone_host = tomllib.loads(Path("workers/api/wrangler.toml").read_text())["routes"][0]["pattern"]
-    checks = (
-        lambda: pqc_check.live(base_url, owner),
-        lambda: pqc_check.origin(zone_host, required("CLOUDFLARE_API_TOKEN")),
-    )
+    """The Worker's outbound key exchange, reported but never fatal once the Worker is live."""
     previous = signal.signal(signal.SIGALRM, pqc_deadline)
+    signal.alarm(90)
     try:
-        for check in checks:
-            signal.alarm(90)
-            try:
-                ok, message = check()
-            except Exception:
-                # Never echo the exception: it can carry request headers.
-                ok, message = False, "PQC check did not finish"
-            finally:
-                signal.alarm(0)
-            print(message if ok else f"::warning::{message}")
+        ok, message = pqc_check.live(base_url, owner)
+    except Exception:
+        # Never echo the exception: it can carry request headers.
+        ok, message = False, "PQC check did not finish"
     finally:
+        signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+    print(message if ok else f"::warning::{message}")
 
 
 if __name__ == "__main__":
