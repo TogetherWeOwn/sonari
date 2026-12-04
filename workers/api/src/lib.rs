@@ -163,6 +163,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
 
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    jobs::sweep(&env).await;
     session::hourly(&env).await;
     credentials::hourly(&env).await;
     jobs::daily_report(&env, event.schedule() as u64).await;
@@ -589,7 +590,13 @@ async fn send_upstream(request: Request) -> std::result::Result<Response, ApiErr
     Fetch::Request(request)
         .send_with_signal(&signal)
         .await
-        .map_err(|_| ApiError::UPSTREAM)
+        .map_err(|_| {
+            if signal.aborted() {
+                ApiError::new(502, "upstream_timeout")
+            } else {
+                ApiError::UPSTREAM
+            }
+        })
 }
 
 /// Reports the key exchange this Worker's outbound fetch negotiates (release PQC check).

@@ -7,29 +7,41 @@ use futures_util::StreamExt;
 use worker::{Env, Url};
 
 use super::CoverCache;
-use crate::download;
 use crate::routes::Query;
+use crate::{download, ApiError};
 
 pub(crate) type Chunks = LocalBoxStream<'static, Result<Vec<u8>, SourceError>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SourceError {
-    pub code: String,
+    pub code: &'static str,
     pub retryable: bool,
 }
 
 impl SourceError {
-    pub fn retryable(code: &str) -> Self {
+    pub fn retryable(code: &'static str) -> Self {
         Self {
-            code: code.to_owned(),
+            code,
             retryable: true,
         }
     }
 
-    pub fn fatal(code: &str) -> Self {
+    pub fn fatal(code: &'static str) -> Self {
         Self {
-            code: code.to_owned(),
+            code,
             retryable: false,
+        }
+    }
+}
+
+impl From<ApiError> for SourceError {
+    fn from(error: ApiError) -> Self {
+        // The API's static code is the only value that crosses into the job ledger.
+        // Restrictions, missing tracks and an expired sign-in cannot recover by retry.
+        Self {
+            code: error.code,
+            retryable: matches!(error.status, 408 | 429 | 500..=599)
+                && !matches!(error.code, "session_expired" | "unsupported_file"),
         }
     }
 }
@@ -74,14 +86,8 @@ impl TrackSource for TaggedSource {
             .map_err(|_| SourceError::fatal("internal_error"))?;
         let query = Query::parse(&lookup).map_err(|_| SourceError::fatal("internal_error"))?;
         // G1: errors carry codes only; the signed file URL never leaves the download module.
-        let tagged = download::tagged(env, track_id, request.quality, &query, None, Some(cache))
-            .await
-            .map_err(|error| SourceError {
-                code: error.code.to_owned(),
-                // Restrictions, missing tracks and an expired sign-in will not fix themselves.
-                retryable: !matches!(error.status, 400 | 403 | 404)
-                    && error.code != "session_expired",
-            })?;
+        let tagged =
+            download::tagged(env, track_id, request.quality, &query, None, Some(cache)).await?;
         let body = tagged
             .body
             .map(|chunk| chunk.map_err(|_| SourceError::retryable("file_fetch_failed")))
@@ -91,5 +97,32 @@ impl TrackSource for TaggedSource {
             format: tagged.format,
             format_id: tagged.format_id,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_failures_keep_only_safe_codes_and_classify_transient_statuses() {
+        for (status, code, retryable) in [
+            (502, "upstream_error", true),
+            (502, "upstream_timeout", true),
+            (503, "upstream_rate_limited", true),
+            (429, "upstream_rate_limited", true),
+            (403, "track_restricted", false),
+            (404, "not_found", false),
+            (503, "session_expired", false),
+        ] {
+            let secret = "https://file.example/audio?signature=secret";
+            let error = SourceError::from(ApiError {
+                restriction: Some(secret.to_owned()),
+                ..ApiError::new(status, code)
+            });
+            assert_eq!(error.code, code);
+            assert_eq!(error.retryable, retryable);
+            assert!(!format!("{error:?}").contains(secret));
+        }
     }
 }

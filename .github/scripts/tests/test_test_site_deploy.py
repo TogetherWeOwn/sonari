@@ -27,6 +27,7 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["r2_buckets"][0]["bucket_name"], f"{prefix}-downloads")
             self.assertEqual(config["queues"]["producers"][0]["queue"], f"{prefix}-jobs")
             self.assertEqual(config["queues"]["consumers"][0]["queue"], f"{prefix}-jobs")
+            self.assertEqual(config["queues"]["consumers"][0]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertEqual(config["queues"]["consumers"][0]["max_concurrency"], 1)
             self.assertEqual(config["vars"]["QOBUZ_MAX_CONCURRENCY"], "1")
             self.assertEqual(config["vars"]["DEPLOY_COMMIT"], "a" * 40)
@@ -35,6 +36,8 @@ class TestSiteDeploy(unittest.TestCase):
         self.assertEqual(staging["vars"]["DEPLOY_COMMIT"], "c" * 40)
         self.assertEqual(staging["vars"]["QOBUZ_MAX_CONCURRENCY"], "4")
         self.assertEqual(staging["queues"]["consumers"][0]["max_concurrency"], 4)
+        self.assertEqual(staging["queues"]["consumers"][0]["dead_letter_queue"],
+                         "catalog-api-jobs-staging-dead")
         self.assertEqual(len({config["ratelimits"][0]["namespace_id"] for config in (first, second, staging)}), 3)
 
     @patch.dict(os.environ, {
@@ -59,6 +62,21 @@ class TestSiteDeploy(unittest.TestCase):
             "POST", "/accounts/account/storage/kv/namespaces", {"title": same["title"]}
         )
         self.assertEqual(config["kv_namespaces"][0]["id"], same["id"])
+
+    @patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "account"})
+    @patch.object(deploy, "cloudflare_write")
+    @patch.object(deploy, "cloudflare")
+    def test_provision_creates_missing_dead_letter_queue(self, cloudflare, write):
+        source = "site-jobs"
+        dead_letter = "site-jobs-dead"
+        cloudflare.return_value = [{"queue_name": source}]
+        deploy.provision({
+            "queues": {
+                "producers": [{"queue": source}],
+                "consumers": [{"queue": source, "dead_letter_queue": dead_letter}],
+            }
+        })
+        write.assert_called_once_with("POST", "/accounts/account/queues", {"queue_name": dead_letter})
 
 
 if __name__ == "__main__":

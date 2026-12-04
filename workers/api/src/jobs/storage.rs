@@ -1,7 +1,7 @@
 //! Streams bytes of unknown length into the private bucket: one `put` for small files,
 //! equal-size multipart parts otherwise. Counts every billable R2 operation it makes.
 
-use catalog_core::jobs::{PartBuffer, R2Usage, PART_BYTES};
+use catalog_core::jobs::{multipart_etag, object_checksum, PartBuffer, R2Usage, PART_BYTES};
 use futures_util::StreamExt;
 use worker::{Bucket, HttpMetadata};
 
@@ -16,6 +16,7 @@ pub(crate) async fn upload(
     content_type: &str,
     mut body: Chunks,
     usage: &mut R2Usage,
+    checkpoint: impl AsyncFnOnce(u64, String) -> Result<(), SourceError>,
 ) -> Result<u64, SourceError> {
     let metadata = || HttpMetadata {
         content_type: Some(content_type.to_owned()),
@@ -68,24 +69,31 @@ pub(crate) async fn upload(
         return Err(error);
     }
     let tail = buffer.finish();
-    usage.class_a += 1;
-    usage.bytes_written += tail.len() as u64;
-    match upload {
+    let (object, expected) = match upload {
         None => {
             if total == 0 {
                 return Err(SourceError::retryable("empty_file"));
             }
-            bucket
+            let checksum = object_checksum(&tail);
+            let etag: String = checksum.iter().map(|byte| format!("{byte:02x}")).collect();
+            checkpoint(total, etag.clone()).await?;
+            usage.class_a += 1;
+            usage.bytes_written += total;
+            let object = bucket
                 .put(key, tail)
                 .http_metadata(metadata())
+                .md5(checksum)
                 .execute()
                 .await
-                .map_err(|_| storage())?;
+                .map_err(|_| storage())?
+                .ok_or_else(storage)?;
+            (object, etag)
         }
         Some(multipart) => {
             if !tail.is_empty() {
                 let number = u16::try_from(parts.len() + 1).map_err(|_| storage())?;
                 usage.class_a += 1;
+                usage.bytes_written += tail.len() as u64;
                 match multipart.upload_part(number, tail).await {
                     Ok(part) => parts.push(part),
                     Err(_) => {
@@ -94,15 +102,36 @@ pub(crate) async fn upload(
                     }
                 }
             }
-            let upload_id = multipart.upload_id().await;
-            if multipart.complete(parts).await.is_err() {
-                // `complete` consumes the handle; reopen it to release the stored parts.
-                if let Ok(open) = bucket.resume_multipart_upload(key, upload_id) {
-                    let _ = open.abort().await;
+            let etag = multipart_etag(parts.iter().map(|part| part.etag())).ok_or_else(storage);
+            let ready = async {
+                let etag = etag?;
+                checkpoint(total, etag.clone()).await?;
+                Ok::<_, SourceError>(etag)
+            }
+            .await;
+            let etag = match ready {
+                Ok(etag) => etag,
+                Err(error) => {
+                    let _ = multipart.abort().await;
+                    return Err(error);
                 }
-                return Err(storage());
+            };
+            let upload_id = multipart.upload_id().await;
+            usage.class_a += 1;
+            match multipart.complete(parts).await {
+                Ok(object) => (object, etag),
+                Err(_) => {
+                    // `complete` consumes the handle; reopen it to release the stored parts.
+                    if let Ok(open) = bucket.resume_multipart_upload(key, upload_id) {
+                        let _ = open.abort().await;
+                    }
+                    return Err(storage());
+                }
             }
         }
+    };
+    if object.size() != total || object.etag() != expected {
+        return Err(SourceError::retryable("storage_checksum_mismatch"));
     }
     Ok(total)
 }

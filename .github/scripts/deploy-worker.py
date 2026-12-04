@@ -46,6 +46,7 @@ def worker_config(stage, key=None):
             config["r2_buckets"][0]["bucket_name"] = f"{site}-downloads"
             config["queues"]["producers"][0]["queue"] = f"{site}-jobs"
             config["queues"]["consumers"][0].update(queue=f"{site}-jobs", max_concurrency=1)
+            config["queues"]["consumers"][0]["dead_letter_queue"] = f"{site}-jobs-dead"
             config["vars"]["QOBUZ_MAX_CONCURRENCY"] = "1"
             # Rate limit counters are keyed by this numeric ID, even across scripts.
             digest = hashlib.sha256(site.encode()).digest()
@@ -218,7 +219,7 @@ SITE_LIFECYCLE = {
 
 
 def provision(config, lifecycle=LIFECYCLE):
-    """Create the job bucket and queue when missing, apply lifecycle rules and prove the
+    """Create job buckets and queues when missing, apply lifecycle rules and prove the
     bucket has no public r2.dev or custom-domain access (guardrail G2)."""
     account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
     for bucket in config.get("r2_buckets", []):
@@ -237,6 +238,10 @@ def provision(config, lifecycle=LIFECYCLE):
     wanted = {
         entry["queue"] for kind in ("producers", "consumers") for entry in queues.get(kind, [])
     }
+    wanted.update(
+        entry["dead_letter_queue"] for entry in queues.get("consumers", [])
+        if "dead_letter_queue" in entry
+    )
     if wanted:
         names = set()
         for page in range(1, 101):

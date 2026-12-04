@@ -6,7 +6,7 @@
 
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, Meta, Outcome, R2Usage,
-    StoredFile,
+    StoredFile, UploadCheckpoint,
 };
 use std::time::Duration;
 
@@ -46,17 +46,18 @@ pub(crate) enum Command {
         track: usize,
         max_concurrency: u32,
     },
+    Checkpoint {
+        id: String,
+        track: usize,
+        token: u64,
+        upload: UploadCheckpoint,
+    },
     Complete {
         id: String,
         track: usize,
         token: u64,
         outcome: Outcome,
         usage: R2Usage,
-    },
-    GiveUp {
-        id: String,
-        track: usize,
-        error: String,
     },
     Assets {
         id: String,
@@ -89,6 +90,7 @@ pub(crate) enum Command {
     Report {
         day: String,
     },
+    Sweep,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -102,12 +104,18 @@ pub(crate) struct Acquired {
     /// Present when this delivery holds the slot.
     pub token: Option<u64>,
     pub skip: bool,
+    pub retry_after: Option<u32>,
     pub job: Option<Job>,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Notify {
     pub notify: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Checkpointed {
+    pub saved: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -216,6 +224,7 @@ impl DurableObject for JobLedger {
                     return Response::from_json(&Acquired {
                         token: None,
                         skip: true,
+                        retry_after: None,
                         job: None,
                     });
                 };
@@ -226,13 +235,29 @@ impl DurableObject for JobLedger {
                         save(&storage, &job, &meta).await?;
                         Some(token)
                     }
-                    Acquire::Wait | Acquire::Skip => None,
+                    Acquire::Wait | Acquire::Backoff(_) | Acquire::Skip => None,
                 };
                 Response::from_json(&Acquired {
                     token,
                     skip: acquired == Acquire::Skip,
+                    retry_after: match acquired {
+                        Acquire::Backoff(delay) => Some(delay),
+                        _ => None,
+                    },
                     job: token.map(|_| job),
                 })
+            }
+            Command::Checkpoint {
+                id,
+                track,
+                token,
+                upload,
+            } => {
+                let saved = update(&storage, &id, false, |meta, job| {
+                    meta.checkpoint_upload(job, track, token, upload, now)
+                })
+                .await?;
+                Response::from_json(&Checkpointed { saved })
             }
             Command::Complete {
                 id,
@@ -244,13 +269,6 @@ impl DurableObject for JobLedger {
                 add_usage(&storage, usage, now).await?;
                 let completion = update(&storage, &id, Completion::default(), |meta, job| {
                     meta.complete(job, track, token, outcome, now)
-                })
-                .await?;
-                Response::from_json(&completion)
-            }
-            Command::GiveUp { id, track, error } => {
-                let completion = update(&storage, &id, Completion::default(), |meta, job| {
-                    meta.give_up(job, track, &error, now)
                 })
                 .await?;
                 Response::from_json(&completion)
@@ -333,17 +351,29 @@ impl DurableObject for JobLedger {
                 prune(&storage, now).await?;
                 Response::from_json(&usage)
             }
+            Command::Sweep => {
+                self.sweep(&storage, now).await?;
+                Response::from_json(&json!({}))
+            }
         }
     }
 
     /// Resend work lost to dropped or never-sent queue messages, and fail jobs that stalled.
     async fn alarm(&self) -> Result<Response> {
-        let storage = self.state.storage();
-        let now = now_ms();
-        let mut meta = meta(&storage).await?;
+        self.sweep(&self.state.storage(), now_ms()).await?;
+        Response::empty()
+    }
+}
+
+impl JobLedger {
+    async fn sweep(&self, storage: &Storage, now: u64) -> Result<()> {
+        let mut meta = meta(storage).await?;
+        if meta.watched().is_empty() {
+            return Ok(());
+        }
         let mut tasks = Vec::new();
         for id in meta.watched() {
-            let Some(mut job) = load(&storage, &id).await? else {
+            let Some(mut job) = load(storage, &id).await? else {
                 meta.callbacks.retain(|pending| pending != &id);
                 for open in meta.active.values_mut() {
                     open.retain(|open| open.id != id);
@@ -351,7 +381,13 @@ impl DurableObject for JobLedger {
                 continue;
             };
             let plan = meta.reconcile(&mut job, now);
-            save(&storage, &job, &meta).await?;
+            if !plan.tracks.is_empty()
+                || plan.assets
+                || plan.callback
+                || job.finished_at == Some(now)
+            {
+                save(storage, &job, &meta).await?;
+            }
             tasks.extend(plan.tracks.into_iter().map(|track| Task::Track {
                 job: id.clone(),
                 track,
@@ -365,6 +401,9 @@ impl DurableObject for JobLedger {
         }
         meta.active.retain(|_, open| !open.is_empty());
         storage.put(META, &meta).await?;
+        if !meta.watched().is_empty() {
+            arm(storage, now).await?;
+        }
         if !tasks.is_empty() {
             let sent = super::send(&self.env, &tasks).await.is_ok();
             console_log!(
@@ -372,10 +411,7 @@ impl DurableObject for JobLedger {
                 json!({"event": "job_reconcile", "messages": tasks.len(), "sent": sent})
             );
         }
-        if !meta.watched().is_empty() {
-            storage.set_alarm(ALARM_DELAY).await?;
-        }
-        Response::empty()
+        Ok(())
     }
 }
 

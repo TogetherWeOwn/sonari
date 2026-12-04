@@ -1,6 +1,8 @@
 //! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
 
-use catalog_core::jobs::{callback_signature, object_key, Outcome, Policies, R2Usage, StoredFile};
+use catalog_core::jobs::{
+    callback_signature, object_key, Outcome, Policies, R2Usage, StoredFile, UploadCheckpoint,
+};
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -9,14 +11,11 @@ use worker::{
     QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
-use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, Notify};
+use super::ledger::{self, Acquired, CallbackReply, Checkpointed, Claimed, Command, Notify};
 use super::source::{SourceError, TaggedSource, TrackRequest, TrackSource};
 use super::{storage, CoverCache};
 use crate::now_ms;
 
-/// Queue `max_retries`; a track still waiting for a slot near this gives up instead of
-/// silently dropping (which would leave its job open).
-const QUEUE_MAX_RETRIES: u32 = 100;
 const ASSET_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -37,7 +36,12 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
         Ok(messages) => messages,
         Err(_) => {
             console_log!("{}", json!({"event": "job_message_invalid"}));
-            batch.ack_all();
+            // Let the queue's delivery limit route unreadable messages to the DLQ.
+            batch.retry_all_with_options(
+                &QueueRetryOptionsBuilder::new()
+                    .with_delay_seconds(30)
+                    .build(),
+            );
             return;
         }
     };
@@ -93,40 +97,34 @@ async fn run_track(
     if acquired.skip {
         return Next::Ack;
     }
+    if let Some(delay) = acquired.retry_after {
+        return Next::Retry(delay);
+    }
     let (Some(token), Some(job)) = (acquired.token, acquired.job) else {
-        if attempts + 2 >= QUEUE_MAX_RETRIES {
-            // The ledger only fails the track if no other delivery is transferring it.
-            let completion: Result<catalog_core::jobs::Completion, _> = ledger::call(
-                env,
-                &Command::GiveUp {
-                    id: id.to_owned(),
-                    track: index,
-                    error: "concurrency_wait_exhausted".into(),
-                },
-            )
-            .await;
-            return match completion {
-                Ok(completion) => {
-                    if completion.notify {
-                        enqueue_callback(env, id).await;
-                    }
-                    Next::Ack
-                }
-                Err(_) => Next::Retry(60),
-            };
-        }
         // Wait for a slot, backing off as the wait grows.
-        return Next::Retry((10 * attempts).clamp(10, 300));
+        return Next::Retry(attempts.saturating_mul(10).clamp(10, 300));
     };
     let Some(task) = job.tracks.get(index) else {
         return Next::Ack;
     };
     let started = now_ms();
     let mut usage = R2Usage::default();
+    let mut resumed = false;
     let result = async {
         let bucket = env
             .bucket("DOWNLOADS")
             .map_err(|_| SourceError::retryable("storage_unavailable"))?;
+        if let Some(upload) = &task.upload {
+            usage.class_b += 1;
+            let object = bucket
+                .head(object_key(&job.id, &upload.file.name))
+                .await
+                .map_err(|_| SourceError::retryable("storage_error"))?;
+            if object.is_some_and(|object| upload.matches(object.size(), &object.etag())) {
+                resumed = true;
+                return Ok(upload.file.clone());
+            }
+        }
         let track = source
             .open(
                 env,
@@ -137,23 +135,49 @@ async fn run_track(
                 &mut CoverCache::new(env, &bucket, &job.id, Some(index), &mut usage),
             )
             .await?;
-        let name = format!("{}.{}", task.stem, track.format.extension());
+        // A previous upload may still complete after losing its lease. A replacement gets
+        // a different key, so late completion cannot overwrite the replacement's bytes.
+        let stem = match task.upload {
+            Some(_) => format!("{}-{token}", task.stem),
+            None => task.stem.clone(),
+        };
+        let name = format!("{stem}.{}", track.format.extension());
         let content_type = track.format.mime();
-        let format_id = track.format_id;
-        let bytes = storage::upload(
+        let mut file = StoredFile {
+            name,
+            bytes: 0,
+            content_type: content_type.to_owned(),
+            format_id: Some(track.format_id),
+        };
+        let key = object_key(&job.id, &file.name);
+        file.bytes = storage::upload(
             &bucket,
-            &object_key(&job.id, &name),
+            &key,
             content_type,
             track.body,
             &mut usage,
+            async |bytes, etag| {
+                let mut file = file.clone();
+                file.bytes = bytes;
+                let result = ledger::call::<Checkpointed>(
+                    env,
+                    &Command::Checkpoint {
+                        id: id.to_owned(),
+                        track: index,
+                        token,
+                        upload: UploadCheckpoint { file, etag },
+                    },
+                )
+                .await
+                .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
+                if !result.saved {
+                    return Err(SourceError::retryable("transfer_lease_lost"));
+                }
+                Ok(())
+            },
         )
         .await?;
-        Ok::<_, SourceError>(StoredFile {
-            name,
-            bytes,
-            content_type: content_type.to_owned(),
-            format_id: Some(format_id),
-        })
+        Ok::<_, SourceError>(file)
     }
     .await;
     let (outcome, bytes, error) = match result {
@@ -163,7 +187,7 @@ async fn run_track(
         }
         Err(error) => (
             Outcome::Failed {
-                error: error.code.clone(),
+                error: error.code.to_owned(),
                 retryable: error.retryable,
             },
             0,
@@ -180,6 +204,7 @@ async fn run_track(
             "ms": now_ms().saturating_sub(started),
             "bytes": bytes,
             "error": error,
+            "resumed": resumed,
         })
     );
     finish_track(env, id, index, token, outcome, usage).await
@@ -212,11 +237,7 @@ async fn finish_track(
     if completion.notify {
         enqueue_callback(env, id).await;
     }
-    if completion.retry {
-        Next::Retry(30)
-    } else {
-        Next::Ack
-    }
+    completion.retry_after.map_or(Next::Ack, Next::Retry)
 }
 
 async fn enqueue_callback(env: &Env, id: &str) {
@@ -251,6 +272,9 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
     let Some(job) = job else {
         return Next::Ack;
     };
+    if job.assets.iter().all(|asset| asset.state.terminal()) {
+        return Next::Ack;
+    }
     let Ok(bucket) = env.bucket("DOWNLOADS") else {
         return Next::Retry(60);
     };
@@ -283,6 +307,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
                 content_type,
                 body,
                 &mut usage,
+                async |_, _| Ok(()),
             )
             .await
             .map(|bytes| StoredFile {
@@ -294,7 +319,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
             Err(error) => Err(error),
         };
         retry |= matches!(&result, Err(error) if error.retryable);
-        results.push(result.map_err(|error| error.code));
+        results.push(result.map_err(|error| error.code.to_owned()));
     }
     if retry && attempts < ASSET_ATTEMPTS {
         // Stored objects are overwritten on the next attempt; nothing is recorded yet.

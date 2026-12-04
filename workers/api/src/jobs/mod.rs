@@ -40,6 +40,15 @@ pub(crate) async fn queue(batch: MessageBatch<Task>, env: &Env) {
     consumer::consume(batch, env).await;
 }
 
+pub(crate) async fn sweep(env: &Env) {
+    if let Err(error) = ledger::call::<serde_json::Value>(env, &Command::Sweep).await {
+        console_log!(
+            "{}",
+            json!({"event": "job_sweep_failed", "error": error.code})
+        );
+    }
+}
+
 pub(crate) fn policies(env: &Env) -> Result<Policies, ApiError> {
     let raw = env
         .secret("KEY_POLICIES")

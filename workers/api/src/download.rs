@@ -8,15 +8,18 @@ use futures_util::{future, stream, Stream, StreamExt};
 use worker::js_sys::Uint8Array;
 use worker::wasm_bindgen::JsCast;
 use worker::{
-    Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Url,
+    AbortSignal, Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody,
+    Url,
 };
 
 use crate::jobs::CoverCache;
 use crate::routes::{Call, Query};
 use crate::{now_ms, send_upstream, track_file, upstream_body, ApiError, RequestLog};
 
-/// How long the file host may take to start answering. The body itself has no deadline.
+/// How long the file host may take to start answering.
 const FILE_HEADERS_TIMEOUT_MS: u64 = 30_000;
+/// Leave time for the queue consumer to record a timeout before the invocation deadline.
+const JOB_FILE_TIMEOUT_MS: u32 = 8 * 60 * 1_000;
 
 pub(crate) async fn route(
     env: &Env,
@@ -80,6 +83,7 @@ pub(crate) async fn tagged(
     request_id: Option<&str>,
     mut cache: Option<&mut CoverCache<'_>>,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
+    let queued = cache.is_some();
     let id = track_id.to_string();
     let (file, metadata) = future::join(
         track_file::resolve(env, track_id, quality, request_id),
@@ -100,7 +104,7 @@ pub(crate) async fn tagged(
             break;
         }
     }
-    let source = open_file(file.url.expose()).await?;
+    let source = open_file(file.url.expose(), queued).await?;
     let (format, body) = start(source, tags).await?;
     Ok(TaggedFile {
         track,
@@ -150,6 +154,7 @@ pub(crate) async fn fetch_cover(url: &Url) -> Option<Picture> {
 
 async fn open_file(
     url: &str,
+    queued: bool,
 ) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
     let url = Url::parse(url).map_err(|_| ApiError::UPSTREAM)?;
     let headers = Headers::new();
@@ -160,16 +165,28 @@ async fn open_file(
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
     let fetch = Fetch::Request(request);
-    let send = std::pin::pin!(fetch.send());
+    let signal = queued
+        .then(|| AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(JOB_FILE_TIMEOUT_MS)));
+    let send = std::pin::pin!(async {
+        match &signal {
+            Some(signal) => fetch.send_with_signal(signal).await,
+            None => fetch.send().await,
+        }
+    });
     let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_millis(
         FILE_HEADERS_TIMEOUT_MS
     )));
     let response = match future::select(send, timeout).await {
         future::Either::Left((Ok(response), _)) => response,
-        _ => return Err(file_unavailable()),
+        future::Either::Left((Err(_), _)) => return Err(file_unavailable()),
+        future::Either::Right(_) => return Err(ApiError::new(502, "upstream_timeout")),
     };
-    if response.status_code() != 200 {
-        return Err(file_unavailable());
+    match response.status_code() {
+        200 => {}
+        408 if queued => return Err(ApiError::new(502, "upstream_timeout")),
+        429 if queued => return Err(ApiError::new(503, "upstream_rate_limited")),
+        404 | 410 if queued => return Err(ApiError::NOT_FOUND),
+        _ => return Err(file_unavailable()),
     }
     let expected = declared_length(&response);
     let body = body_stream(&response).map_err(|_| file_unavailable())?;
