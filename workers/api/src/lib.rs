@@ -546,12 +546,9 @@ async fn request_catalog(
                 .await
                 .ok()
                 .and_then(|error| error.message)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if error.contains("invalid app id")
-                || error.contains("invalid app_id")
-                || error.contains("invalid application id")
-                || error.contains("signature")
+                .unwrap_or_default();
+            if credentials::rejects_app_id(&error)
+                || error.to_ascii_lowercase().contains("signature")
             {
                 return Ok(CatalogResponse::RejectedCredentials);
             }
