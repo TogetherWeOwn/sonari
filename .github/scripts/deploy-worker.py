@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets as random_secrets
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import time
 import tomllib
 import urllib.parse
 
+import job_contract
 from test_site_sweep import Cloudflare, validate_key
 
 MAX_RESPONSE_BYTES = 1 << 20
@@ -38,6 +40,7 @@ def worker_config(stage, key=None):
     if stage:
         config.update(environments["staging"])
         config.pop("triggers")
+        config.pop("analytics_engine_datasets", None)
         if key is not None:
             validate_key(key)
             config.update(environments["test-site"])
@@ -485,14 +488,101 @@ def smoke(base_url, owner, sha):
     print(f"{base_url} {sha} jobs=403/404 unsigned_link=403")
 
 
+def deploy(config, secrets, sha, *, quiet=False):
+    with tempfile.TemporaryDirectory() as temp:
+        config_path = Path(temp, "wrangler.json")
+        secrets_path = Path(temp, "secrets.json")
+        config_path.write_text(json.dumps(config))
+        secrets_path.write_text(json.dumps(secrets))
+        deploy_env = {
+            key: value for key, value in os.environ.items() if key not in secrets
+        }
+        try:
+            subprocess.run(
+                [
+                    "npx", "--yes", "wrangler@4.170.0", "deploy", "--config", str(config_path),
+                    "--no-bundle", "--secrets-file", str(secrets_path), "--tag", sha,
+                ],
+                check=True,
+                env=deploy_env,
+                capture_output=quiet,
+                timeout=180 if quiet else None,
+            )
+        except subprocess.CalledProcessError as error:
+            raise SystemExit(f"Worker upload failed for {config['name']} (exit {error.returncode})") from None
+        except (OSError, subprocess.TimeoutExpired):
+            raise SystemExit(f"Worker upload failed for {config['name']}") from None
+
+
+def test_site_contract(config, base_url, owner, sha):
+    """Set policy only on an existing keyed test site with the requested build."""
+    api = job_contract.Client(base_url)
+    health, _ = api.request("contract site build", "/health", None, (200,))
+    job_contract.require(health.get("ok") is True and health.get("commit") == sha,
+                         "contract site is not running the requested SHA")
+    check_test_site_routing(config["name"], deployed=True)
+    receiver_name = config["name"].removesuffix("-api") + "-callback"
+    receiver = job_contract.Client(base_url.replace(f"//{config['name']}.", f"//{receiver_name}."))
+    service_key, signing_key, receipt_key = (random_secrets.token_urlsafe(32) for _ in range(3))
+    check_test_site_routing(receiver_name)
+    deploy({
+        "name": receiver_name,
+        "main": str(Path(__file__).with_name("job_contract_receiver.mjs").resolve()),
+        "compatibility_date": config["compatibility_date"],
+        "workers_dev": True,
+        "preview_urls": False,
+        "routes": [],
+        "observability": {"enabled": False},
+        "r2_buckets": [{"binding": "RECEIPTS", "bucket_name": config["r2_buckets"][0]["bucket_name"]}],
+    }, {"CALLBACK_SIGNING_KEY": signing_key, "RECEIPT_KEY": receipt_key}, sha, quiet=True)
+    check_test_site_routing(receiver_name, deployed=True)
+    job_contract.wait_for_status(receiver, "callback receiver ready", "/ready", receipt_key, 204)
+
+    account = required("CLOUDFLARE_ACCOUNT_ID")
+    secret_path = f"/accounts/{account}/workers/scripts/{config['name']}/secrets"
+
+    def policy(revoked):
+        cloudflare_write("PUT", secret_path, {
+            "name": "KEY_POLICIES",
+            "type": "secret_text",
+            "text": json.dumps({"contract-test": {
+                "key_sha256": hashlib.sha256(service_key.encode()).hexdigest(),
+                "scopes": ["catalog", "download"],
+                "max_jobs_in_flight": 1,
+                "callback_urls": [f"{receiver.base}/callback"],
+                "callback_signing_key": signing_key,
+                "revoked": revoked,
+            }}),
+        })
+
+    api.request("test key before activation", f"/v1/match?isrc={job_contract.ISRC}", service_key,
+                (401,), error="unauthorized")
+    revoked = False
+
+    def revoke():
+        nonlocal revoked
+        policy(True)
+        revoked = True
+
+    try:
+        policy(False)
+        job_contract.wait_for_status(api, "test key activated", f"/v1/match?isrc={job_contract.ISRC}",
+                                     service_key, 200)
+        job_contract.run(api, owner, service_key, receiver, receipt_key, revoke)
+    finally:
+        if not revoked:
+            revoke()
+    print(f"Generic job contract passed for {sha} at {base_url}", flush=True)
+
+
 def main():
     args = sys.argv[1:]
     if args in (["staging"], ["production"]):
         environment, key = args[0], None
-    elif len(args) == 2 and args[0] == "test-site":
+    elif len(args) == 2 and args[0] in ("test-site", "test-site-contract"):
         environment, key = args
     else:
-        raise SystemExit("Expected staging, production, or test-site <key>")
+        raise SystemExit("Expected staging, production, test-site <key>, or test-site-contract <key>")
     config = worker_config(environment != "production", key)
     subdomain = required("WORKERS_DEV_SUBDOMAIN")
     if not re.fullmatch(r"[a-z0-9-]+", subdomain):
@@ -513,11 +603,20 @@ def main():
         if value := os.environ.get(name):
             secrets[name] = value
     required("CLOUDFLARE_API_TOKEN")
-    required("CLOUDFLARE_ACCOUNT_ID")
+    account_id = required("CLOUDFLARE_ACCOUNT_ID")
+    if environment == "production":
+        secrets["COST_ANALYTICS_TOKEN"] = required("COST_ANALYTICS_TOKEN")
+        config["vars"].update(COST_ACCOUNT_ID=account_id, COST_WORKER_NAME=config["name"])
     sha = config["vars"]["DEPLOY_COMMIT"]
     workers_dev_url = f"https://{config['name']}.{subdomain}.workers.dev"
     hostname = config["routes"][0]["pattern"] if environment == "production" else None
     base_url = f"https://{hostname}" if hostname else workers_dev_url
+    if environment == "test-site-contract":
+        try:
+            test_site_contract(config, base_url, secrets["OWNER_API_KEY"], sha)
+        except job_contract.ContractError as exc:
+            raise SystemExit(f"Job contract failed: {exc}") from None
+        return
     if hostname:
         # A stale route would serve the new version before the readback runs.
         check_ordinary_routes(config["name"], hostname, deployed=False)
@@ -527,22 +626,7 @@ def main():
         provision(config, SITE_LIFECYCLE)
     else:
         provision(config)
-    with tempfile.TemporaryDirectory() as temp:
-        config_path = Path(temp, "wrangler.json")
-        secrets_path = Path(temp, "secrets.json")
-        config_path.write_text(json.dumps(config))
-        secrets_path.write_text(json.dumps(secrets))
-        deploy_env = {
-            key: value for key, value in os.environ.items() if key not in secrets
-        }
-        subprocess.run(
-            [
-                "npx", "--yes", "wrangler@4.170.0", "deploy", "--config", str(config_path),
-                "--no-bundle", "--secrets-file", str(secrets_path), "--tag", sha,
-            ],
-            check=True,
-            env=deploy_env,
-        )
+    deploy(config, secrets, sha)
     if hostname:
         verify_production_routing(config["name"], hostname)
     try:
