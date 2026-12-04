@@ -8,7 +8,7 @@ publish = false
 base64 = "0.22"
 hmac = "0.12"
 md5 = "0.8"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf-literal", "unicode-perl"] }
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

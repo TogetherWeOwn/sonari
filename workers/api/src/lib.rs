@@ -10,7 +10,11 @@ mod track_file;
 use std::fmt::Write as _;
 
 use catalog_core::jobs::{valid_job_id, Policies};
-use catalog_core::{catalog::Resource, resolve::Kind, session::SessionError};
+use catalog_core::{
+    catalog::Resource,
+    resolve::{CatalogRef, Kind},
+    session::SessionError,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -267,14 +271,11 @@ async fn handle(
             CatalogRequest::Match(lookup) => lookup.find(env).await,
         }
     };
-    let value = cached_catalog(ctx, log, key, ttl, load).await?;
-    let value = match request {
-        CatalogRequest::Upstream(_, Some(reference)) => {
-            json!({ "type": reference.kind, "id": reference.id, "object": value })
-        }
-        _ => value,
+    let reference = match &request {
+        CatalogRequest::Upstream(_, reference) => reference.as_ref(),
+        CatalogRequest::Match(_) => None,
     };
-    Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
+    cached_catalog(ctx, log, key, ttl, reference, load).await
 }
 
 async fn cached_catalog(
@@ -282,13 +283,37 @@ async fn cached_catalog(
     log: &mut RequestLog,
     key: String,
     ttl: u32,
+    reference: Option<&CatalogRef>,
     load: impl std::future::Future<Output = std::result::Result<Value, ApiError>>,
-) -> std::result::Result<Value, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let cache = Cache::default();
     if let Ok(Some(mut response)) = cache.get(&key, false).await {
+        if reference.is_none()
+            && response.status_code() == 200
+            && response
+                .headers()
+                .get("Content-Type")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("application/json")
+            && matches!(response.headers().get("Content-Encoding"), Ok(None))
+            && !matches!(response.body(), ResponseBody::Empty)
+        {
+            // The cache already contains the normalized JSON. Forward its body
+            // with fresh response headers and the current request ID.
+            let (_, body) = response.into_parts();
+            let mut reply = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
+            reply
+                .headers_mut()
+                .set("Content-Type", "application/json")
+                .map_err(|_| ApiError::INTERNAL)?;
+            log.cache_hit = true;
+            return Ok(reply);
+        }
         if let Ok(value) = response.json::<Value>().await {
             log.cache_hit = true;
-            return Ok(value);
+            return catalog_response(value, reference);
         }
     }
 
@@ -307,7 +332,18 @@ async fn cached_catalog(
             });
         }
     }
-    Ok(value)
+    catalog_response(value, reference)
+}
+
+fn catalog_response(
+    value: Value,
+    reference: Option<&CatalogRef>,
+) -> std::result::Result<Response, ApiError> {
+    let value = match reference {
+        Some(reference) => json!({ "type": reference.kind, "id": reference.id, "object": value }),
+        None => value,
+    };
+    Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
 }
 
 fn authenticate(req: &Request, env: &Env, access: Access) -> std::result::Result<Caller, ApiError> {
@@ -462,11 +498,11 @@ pub(crate) async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value
 /// Raw upstream JSON for `call`, recovering rejected app credentials once.
 async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, ApiError> {
     let token = user_token(env);
-    let credentials = credentials::read(env).await?;
-    let outcome = request_catalog(call, &credentials.app_id, token.as_deref()).await?;
+    let app_id = credentials::catalog_app_id(env).await?;
+    let outcome = request_catalog(call, app_id.as_str(), token.as_deref()).await?;
     let outcome = match outcome {
         CatalogResponse::RejectedCredentials => {
-            let replacement = credentials::recover(env, &credentials).await?;
+            let replacement = credentials::recover_catalog(env, &app_id).await?;
             request_catalog(call, &replacement.app_id, token.as_deref()).await?
         }
         outcome => outcome,
