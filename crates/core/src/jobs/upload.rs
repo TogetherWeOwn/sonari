@@ -12,7 +12,7 @@ pub fn multipart_etag(parts: impl Iterator<Item = String>) -> Option<String> {
             return None;
         }
         let mut part = [0; 16];
-        for (byte, digits) in part.iter_mut().zip(hex.chunks_exact(2)) {
+        for (byte, digits) in part.iter_mut().zip(hex.as_chunks::<2>().0) {
             let high = char::from(digits[0]).to_digit(16)?;
             let low = char::from(digits[1]).to_digit(16)?;
             *byte = ((high << 4) | low) as u8;
