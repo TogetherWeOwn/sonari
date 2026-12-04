@@ -18,6 +18,22 @@ use crate::resolve::Kind;
 
 static TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,2}:\d{2}$").unwrap());
 
+fn is_time(token: &str) -> bool {
+    let Some((minutes, seconds)) = token.split_once(':') else {
+        return false;
+    };
+    if token.is_ascii() {
+        return (1..=2).contains(&minutes.len())
+            && seconds.len() == 2
+            && minutes
+                .bytes()
+                .chain(seconds.bytes())
+                .all(|byte| byte.is_ascii_digit());
+    }
+    // Keep Unicode decimal digits without compiling a regex on ordinary catalog requests.
+    TIME.is_match(token)
+}
+
 #[derive(Debug, Eq, PartialEq, Serialize)]
 pub struct Performer {
     pub name: String,
@@ -30,7 +46,7 @@ pub fn performers(input: &str) -> Vec<Performer> {
         let mut tokens = entry
             .split(',')
             .map(str::trim)
-            .filter(|token| !token.is_empty() && !TIME.is_match(token));
+            .filter(|token| !token.is_empty() && !is_time(token));
         let Some(name) = tokens.next() else {
             continue;
         };
@@ -564,7 +580,7 @@ mod tests {
                 {"id": 6, "name": "Guest", "roles": ["featured-artist", "lyricist"]},
                 {"id": 7, "name": "Writer", "roles": ["composer"]}
             ],
-            "performers": "0:21, Performer, 2:30, Piano - Performer, piano, Writer - Guest, FeaturedArtist",
+            "performers": "0:21, Performer, 2:30, ١٢:٣٤, Piano - Performer, piano, Writer - Guest, FeaturedArtist",
             "upc": "0035100000000", "maximum_bit_depth": 24, "maximum_sampling_rate": 96,
             "release_date_original": "2021-01-01", "release_date_download": "2022-01-01",
             "image": {"small": "https://images.example/example_50.jpg", "large": "https://images.example/example_600.jpg"},

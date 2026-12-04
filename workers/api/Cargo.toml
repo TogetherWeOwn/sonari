@@ -7,6 +7,9 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--strip-debug"]
+
 [dependencies]
 catalog-core = { path = "../../crates/core" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

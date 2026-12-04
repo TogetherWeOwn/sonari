@@ -1,6 +1,7 @@
 mod credentials;
 mod download;
 mod jobs;
+mod keys;
 mod matching;
 mod meta;
 mod routes;
@@ -10,7 +11,11 @@ mod track_file;
 use std::fmt::Write as _;
 
 use catalog_core::jobs::{valid_job_id, Policies};
-use catalog_core::{catalog::Resource, resolve::Kind, session::SessionError};
+use catalog_core::{
+    catalog::Resource,
+    resolve::{CatalogRef, Kind},
+    session::SessionError,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -200,6 +205,12 @@ async fn handle(
     // Only routed requests spend the key's request budget.
     if let Some(caller) = &caller {
         rate_limit(env, caller.rate_key()).await?;
+        match route {
+            Route::KeySelf => return keys::self_usage(env, caller).await,
+            Route::KeyUsage => return keys::summary(env, caller).await,
+            _ => {}
+        }
+        keys::record_request(env, ctx, caller, &log.request_id);
     }
     if matches!(route, Route::Health) {
         let configured = env.var("APP_NAME").ok().map(|value| value.to_string());
@@ -267,14 +278,11 @@ async fn handle(
             CatalogRequest::Match(lookup) => lookup.find(env).await,
         }
     };
-    let value = cached_catalog(ctx, log, key, ttl, load).await?;
-    let value = match request {
-        CatalogRequest::Upstream(_, Some(reference)) => {
-            json!({ "type": reference.kind, "id": reference.id, "object": value })
-        }
-        _ => value,
+    let reference = match &request {
+        CatalogRequest::Upstream(_, reference) => reference.as_ref(),
+        CatalogRequest::Match(_) => None,
     };
-    Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
+    cached_catalog(ctx, log, key, ttl, reference, load).await
 }
 
 async fn cached_catalog(
@@ -282,13 +290,37 @@ async fn cached_catalog(
     log: &mut RequestLog,
     key: String,
     ttl: u32,
+    reference: Option<&CatalogRef>,
     load: impl std::future::Future<Output = std::result::Result<Value, ApiError>>,
-) -> std::result::Result<Value, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let cache = Cache::default();
     if let Ok(Some(mut response)) = cache.get(&key, false).await {
+        if reference.is_none()
+            && response.status_code() == 200
+            && response
+                .headers()
+                .get("Content-Type")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("application/json")
+            && matches!(response.headers().get("Content-Encoding"), Ok(None))
+            && !matches!(response.body(), ResponseBody::Empty)
+        {
+            // The cache already contains the normalized JSON. Forward its body
+            // with fresh response headers and the current request ID.
+            let (_, body) = response.into_parts();
+            let mut reply = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
+            reply
+                .headers_mut()
+                .set("Content-Type", "application/json")
+                .map_err(|_| ApiError::INTERNAL)?;
+            log.cache_hit = true;
+            return Ok(reply);
+        }
         if let Ok(value) = response.json::<Value>().await {
             log.cache_hit = true;
-            return Ok(value);
+            return catalog_response(value, reference);
         }
     }
 
@@ -307,7 +339,18 @@ async fn cached_catalog(
             });
         }
     }
-    Ok(value)
+    catalog_response(value, reference)
+}
+
+fn catalog_response(
+    value: Value,
+    reference: Option<&CatalogRef>,
+) -> std::result::Result<Response, ApiError> {
+    let value = match reference {
+        Some(reference) => json!({ "type": reference.kind, "id": reference.id, "object": value }),
+        None => value,
+    };
+    Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
 }
 
 fn authenticate(req: &Request, env: &Env, access: Access) -> std::result::Result<Caller, ApiError> {
@@ -316,11 +359,7 @@ fn authenticate(req: &Request, env: &Env, access: Access) -> std::result::Result
         .secret("OWNER_API_KEY")
         .map_err(|_| ApiError::INTERNAL)?
         .to_string();
-    let readers = env
-        .secret("API_KEYS")
-        .ok()
-        .map(|value| value.to_string())
-        .unwrap_or_default();
+    let readers = reader_keys(env);
     authorize(
         header.as_deref(),
         &owner,
@@ -340,7 +379,7 @@ fn authorize(
     access: Access,
 ) -> std::result::Result<Caller, ApiError> {
     let unauthorized = match access {
-        Access::Catalog => ApiError::new(401, "unauthorized"),
+        Access::AnyKey | Access::Catalog => ApiError::new(401, "unauthorized"),
         Access::Owner | Access::Download => ApiError::new(403, "forbidden"),
     };
     let header = header.ok_or_else(|| unauthorized.clone())?;
@@ -378,6 +417,20 @@ fn grant(
     access: Access,
 ) -> std::result::Result<String, ApiError> {
     let owner: [u8; 32] = Sha256::digest(owner.as_bytes()).into();
+    let identity = policies.identify(hash, &owner, &reader_hashes(readers)?);
+    policies
+        .authorize(identity, access)
+        .map_err(|status| ApiError::new(status, "forbidden"))
+}
+
+fn reader_keys(env: &Env) -> String {
+    env.secret("API_KEYS")
+        .ok()
+        .map(|value| value.to_string())
+        .unwrap_or_default()
+}
+
+fn reader_hashes(readers: &str) -> std::result::Result<Vec<[u8; 32]>, ApiError> {
     let readers = readers.trim();
     let readers: Vec<String> = if readers.starts_with('[') {
         serde_json::from_str(readers).map_err(|_| ApiError::INTERNAL)?
@@ -387,15 +440,11 @@ fn grant(
             .map(|key| key.trim().to_owned())
             .collect()
     };
-    let readers: Vec<[u8; 32]> = readers
+    Ok(readers
         .iter()
         .filter(|key| !key.is_empty())
         .map(|key| Sha256::digest(key.as_bytes()).into())
-        .collect();
-    let identity = policies.identify(hash, &owner, &readers);
-    policies
-        .authorize(identity, access)
-        .map_err(|status| ApiError::new(status, "forbidden"))
+        .collect())
 }
 
 /// Whether the credential that created a job (its label and hex SHA-256) still holds
@@ -410,11 +459,7 @@ pub(crate) fn credential_active(env: &Env, label: &str, key_sha256: &str) -> boo
     if owner.is_empty() {
         return false;
     }
-    let readers = env
-        .secret("API_KEYS")
-        .ok()
-        .map(|value| value.to_string())
-        .unwrap_or_default();
+    let readers = reader_keys(env);
     let Ok(policies) = jobs::policies(env) else {
         return false;
     };
@@ -462,11 +507,11 @@ pub(crate) async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value
 /// Raw upstream JSON for `call`, recovering rejected app credentials once.
 async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, ApiError> {
     let token = user_token(env);
-    let credentials = credentials::read(env).await?;
-    let outcome = request_catalog(call, &credentials.app_id, token.as_deref()).await?;
+    let app_id = credentials::catalog_app_id(env).await?;
+    let outcome = request_catalog(call, app_id.as_str(), token.as_deref()).await?;
     let outcome = match outcome {
         CatalogResponse::RejectedCredentials => {
-            let replacement = credentials::recover(env, &credentials).await?;
+            let replacement = credentials::recover_catalog(env, &app_id).await?;
             request_catalog(call, &replacement.app_id, token.as_deref()).await?
         }
         outcome => outcome,
@@ -729,6 +774,56 @@ mod tests {
             hex_sha("service-key")
         );
         Policies::parse(Some(&raw)).unwrap()
+    }
+
+    #[test]
+    fn key_self_authenticates_before_usage_reads() {
+        let route = Route::from_path("/v1/keys/self");
+        assert_eq!(route.name(), "/v1/keys/self");
+        assert_eq!(route.method(), "GET");
+        let key = Some("Bearer service-key");
+        let revoked = policies(true);
+        // A legacy reader entry must not re-enable a revoked service key.
+        let Err(error) = authorize(key, "owner-key", "service-key", &revoked, route.access())
+        else {
+            panic!("revoked credential passed the self-usage auth gate");
+        };
+        assert_eq!(error.status, 401);
+        assert_eq!(error.code, "unauthorized");
+
+        let raw = format!(
+            r#"{{"service-a": {{"key_sha256": "{}", "scopes": []}}}}"#,
+            hex_sha("service-key")
+        );
+        let active = Policies::parse(Some(&raw)).unwrap();
+        for (header, expected) in [
+            ("Bearer owner-key", "owner".to_owned()),
+            ("Bearer service-key", "service-a".to_owned()),
+            (
+                "Bearer reader-key",
+                catalog_core::jobs::reader_label(&Sha256::digest(b"reader-key")),
+            ),
+        ] {
+            let result = authorize(
+                Some(header),
+                "owner-key",
+                r#"["reader-key"]"#,
+                &active,
+                route.access(),
+            )
+            .map(|caller| caller.label)
+            .ok();
+            assert_eq!(result, Some(expected));
+        }
+        let summary = Route::from_path("/v1/keys/usage");
+        assert_eq!(summary.name(), "/v1/keys/usage");
+        assert_eq!(summary.method(), "GET");
+        assert_eq!(
+            authorize(key, "owner-key", "", &active, summary.access())
+                .err()
+                .map(|error| error.status),
+            Some(403)
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ struct RefreshState {
     retry_after: u64,
     recovery_after: u64,
     rejected_at: Option<u64>,
+    configured_app_rejected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +33,54 @@ enum Check {
     Read,
     Rejected(u64),
     Hourly,
+}
+
+pub enum CatalogAppId {
+    Configured(String),
+    Bundle(Rc<Credentials>),
+}
+
+impl CatalogAppId {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Configured(id) => id,
+            Self::Bundle(bundle) => &bundle.app_id,
+        }
+    }
+}
+
+pub async fn catalog_app_id(env: &Env) -> Result<CatalogAppId, ApiError> {
+    // On a fresh isolate, use the deployed app ID without blocking on KV. A
+    // rotated bundle takes precedence once observed by this isolate.
+    if REFRESH.with_borrow(|state| state.cached.is_none() && !state.configured_app_rejected) {
+        if let Some(id) = env
+            .secret("QOBUZ_APP_ID")
+            .ok()
+            .map(|value| value.to_string())
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(CatalogAppId::Configured(id));
+        }
+    }
+    read(env).await.map(CatalogAppId::Bundle)
+}
+
+pub async fn recover_catalog(
+    env: &Env,
+    rejected: &CatalogAppId,
+) -> Result<Rc<Credentials>, ApiError> {
+    match rejected {
+        CatalogAppId::Bundle(bundle) => recover(env, bundle).await,
+        CatalogAppId::Configured(id) => {
+            REFRESH.with_borrow_mut(|state| state.configured_app_rejected = true);
+            let bundle = read(env).await?;
+            if bundle.app_id == *id {
+                recover(env, &bundle).await
+            } else {
+                Ok(bundle)
+            }
+        }
+    }
 }
 
 pub async fn read(env: &Env) -> Result<Rc<Credentials>, ApiError> {
