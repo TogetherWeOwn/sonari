@@ -18,7 +18,7 @@ def now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 def answers(url):
     try:
-        with urllib.request.urlopen(url, timeout=10) as r:
+        with urllib.request.urlopen(url, timeout=5) as r:
             body = r.read()
             return body == b"test-site ok", f"{r.status} {body[:80]!r}"
     except Exception as e:
@@ -27,6 +27,7 @@ def answers(url):
 # The account's real workers.dev subdomain comes from Cloudflare; the repo variable is only a fallback.
 c, b = S.http("GET", f"{base}/workers/subdomain", tok)
 sub = ((b or {}).get("result") or {}).get("subdomain") or sub
+assert sub, f"no workers.dev subdomain: API {c}, WORKERS_DEV_SUBDOMAIN unset"
 url = f"https://{name}.{sub}.workers.dev/"
 # Remove throwaways an earlier failed self-test may have left behind.
 for w in S.Cloudflare(tok, acct).get_all("workers/scripts"):
@@ -40,7 +41,8 @@ try:
     c, b = S.http("POST", f"{base}/workers/scripts/{name}/subdomain", tok, {"enabled": True, "previews_enabled": False})
     assert c == 200, f"enable workers.dev: {c} {str(b)[:300]}"
     last = ""
-    for i in range(60):  # a new workers.dev address can take a few minutes to go live
+    end = time.time() + 240  # a new workers.dev address can take a few minutes to go live
+    while time.time() < end:
         ok, last = answers(url)
         if ok:
             print(f"{now()} created and reached {url}"); break
@@ -52,7 +54,8 @@ try:
     c, _ = S.http("GET", f"{base}/workers/scripts/{name}/settings", tok)
     assert c == 404, f"worker still there after sweep: {c}"
     print(f"{now()} sweep deleted worker {name} (settings now 404)")
-    for i in range(60):
+    end = time.time() + 240
+    while time.time() < end:
         ok, last = answers(url)
         if not ok:
             break
