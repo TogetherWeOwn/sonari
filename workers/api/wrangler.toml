@@ -118,3 +118,7 @@ preview_urls = false
 routes = []
 # The contract receiver is another Worker on the same workers.dev zone.
 compatibility_flags = ["global_fetch_strictly_public"]
+
+[[analytics_engine_datasets]]
+binding = "COST_DAILY"
+dataset = "catalog_api_cost_daily"
