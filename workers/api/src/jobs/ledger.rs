@@ -129,7 +129,7 @@ pub(crate) async fn call<T: DeserializeOwned>(
     env: &Env,
     command: &Command,
 ) -> std::result::Result<T, ApiError> {
-    let unavailable = || ApiError::new(503, "job_ledger_unavailable");
+    let unavailable = || ApiError::JOB_LEDGER_UNAVAILABLE;
     let stub = env
         .durable_object("JOB_LEDGER")
         .and_then(|namespace| namespace.id_from_name(OBJECT)?.get_stub())

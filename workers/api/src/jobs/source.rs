@@ -77,10 +77,10 @@ impl TrackSource for TaggedSource {
         let tagged = download::tagged(env, track_id, request.quality, &query, None, Some(cache))
             .await
             .map_err(|error| SourceError {
-                code: error.code.to_owned(),
+                code: error.code().to_owned(),
                 // Restrictions, missing tracks and an expired sign-in will not fix themselves.
-                retryable: !matches!(error.status, 400 | 403 | 404)
-                    && error.code != "session_expired",
+                retryable: !matches!(error.status(), 400 | 403 | 404)
+                    && error.code() != "session_expired",
             })?;
         let body = tagged
             .body

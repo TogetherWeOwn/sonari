@@ -106,7 +106,7 @@ pub async fn hourly(env: &Env) {
     if let Err(error) = access(env, Check::Hourly).await {
         console_error!(
             "{}",
-            serde_json::json!({"event": "credential_version_check", "error": error.code})
+            serde_json::json!({"event": "credential_version_check", "error": error.code()})
         );
     }
 }

@@ -61,27 +61,27 @@ pub(crate) async fn create(
         .ok()
         .flatten()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .ok_or_else(|| ApiError::new(411, "length_required"))?;
+        .ok_or(ApiError::LENGTH_REQUIRED)?;
     if length > MAX_BODY_BYTES {
-        return Err(ApiError::new(413, "body_too_large"));
+        return Err(ApiError::BODY_TOO_LARGE);
     }
     let body = req
         .clone()
         .map_err(|_| ApiError::INTERNAL)?
         .bytes()
         .await
-        .map_err(|_| ApiError::bad("invalid_json"))?;
+        .map_err(|_| ApiError::INVALID_JSON)?;
     if body.len() > MAX_BODY_BYTES {
-        return Err(ApiError::new(413, "body_too_large"));
+        return Err(ApiError::BODY_TOO_LARGE);
     }
-    let request = CreateRequest::parse(&body).map_err(ApiError::bad)?;
+    let request = CreateRequest::parse(&body)?;
     if !can_access_kind(caller, request.kind) {
-        return Err(ApiError::new(403, "forbidden"));
+        return Err(ApiError::FORBIDDEN);
     }
     let policy = policies(env)?.policy(&caller.label);
     if let Some(url) = &request.callback_url {
         if policy.callback_key(url).is_none() {
-            return Err(ApiError::bad("callback_url_not_allowed"));
+            return Err(ApiError::CALLBACK_URL_NOT_ALLOWED);
         }
     }
     let kind = match request.kind {
@@ -98,7 +98,7 @@ pub(crate) async fn create(
         result?
     } else {
         let metadata = crate::catalog(env, &call).await?;
-        plan(request.kind, &metadata).map_err(|code| ApiError::new(422, code))?
+        plan(request.kind, &metadata).map_err(ApiError::from)?
     };
     let id = crate::random_id().map_err(|_| ApiError::INTERNAL)?;
     log.job = Some(id.clone());
@@ -115,7 +115,7 @@ pub(crate) async fn create(
     )
     .await?;
     if !created.admitted {
-        return Err(ApiError::new(429, "jobs_in_flight_limit"));
+        return Err(ApiError::JOBS_IN_FLIGHT_LIMIT);
     }
     let mut tasks: Vec<Task> = (0..tracks)
         .map(|track| Task::Track {
@@ -135,7 +135,7 @@ pub(crate) async fn create(
             },
         )
         .await;
-        return Err(ApiError::new(503, "queue_unavailable"));
+        return Err(ApiError::QUEUE_UNAVAILABLE);
     }
     let job = read(env, &id, caller).await?;
     console_log!(
@@ -226,7 +226,7 @@ pub(crate) async fn file(
     name: &str,
     caller: &Caller,
 ) -> Result<Response, ApiError> {
-    let denied = || ApiError::new(403, "link_invalid_or_expired");
+    let denied = || ApiError::LINK_INVALID_OR_EXPIRED;
     if !valid_job_id(id) || !valid_file_name(name) {
         return Err(ApiError::NOT_FOUND);
     }
@@ -245,7 +245,7 @@ pub(crate) async fn file(
     if !job.files().any(|file| file.name == name) {
         return Err(ApiError::NOT_FOUND);
     }
-    let unavailable = || ApiError::new(503, "storage_unavailable");
+    let unavailable = || ApiError::STORAGE_UNAVAILABLE;
     let bucket = env.bucket("DOWNLOADS").map_err(|_| unavailable())?;
     let key = object_key(id, name);
     let range = req.headers().get("Range").map_err(|_| ApiError::INTERNAL)?;
@@ -310,7 +310,7 @@ fn stored_file_response(
     // R2 returns metadata alone if the object changed between the HEAD and ranged GET.
     let body = object
         .body()
-        .ok_or_else(|| ApiError::new(503, "storage_unavailable"))?
+        .ok_or(ApiError::STORAGE_UNAVAILABLE)?
         .response_body()
         .map_err(|_| ApiError::INTERNAL)?;
     let mut response = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
@@ -363,7 +363,7 @@ pub(crate) async fn daily_report(env: &Env, scheduled_ms: u64) {
         Err(error) => {
             console_log!(
                 "{}",
-                json!({"event": "r2_daily_usage_failed", "error": error.code})
+                json!({"event": "r2_daily_usage_failed", "error": error.code()})
             );
             return;
         }
@@ -468,7 +468,7 @@ impl TransferSlot {
                 });
             }
         }
-        Err(ApiError::new(503, "transfers_busy"))
+        Err(ApiError::TRANSFERS_BUSY)
     }
 
     pub(crate) async fn release(mut self) {
@@ -519,7 +519,7 @@ mod tests {
         assert!(can_access_kind(&service, JobKind::Album));
         assert!(can_access_kind(&service, JobKind::Track));
         for header in [None, Some("Bearer reader-key")] {
-            assert_eq!(authenticate(header).err().unwrap().status, 403);
+            assert_eq!(authenticate(header).err().unwrap().status(), 403);
         }
     }
 }

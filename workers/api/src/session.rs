@@ -441,12 +441,6 @@ fn error_entry(
     json!({ "event": event, "error": error.code(), "request_id": request_id })
 }
 
-impl From<SessionError> for ApiError {
-    fn from(error: SessionError) -> Self {
-        Self::new(error.http_status(), error.code())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -592,7 +586,7 @@ mod tests {
                 .push(api.body("fake-request-id").to_string());
             captured.borrow_mut().push(
                 RequestLog::default()
-                    .entry(Route::SessionStatus, api.status, Some(api.code))
+                    .entry(Route::SessionStatus, api.status(), Some(api.code()))
                     .to_string(),
             );
             captured

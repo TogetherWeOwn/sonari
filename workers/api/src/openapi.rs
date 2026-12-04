@@ -1,0 +1,100 @@
+use serde_json::Value;
+use worker::Response;
+
+use crate::ApiError;
+
+const SPEC: &str = include_str!("../openapi.json");
+
+fn document(title: &str) -> serde_json::Result<Value> {
+    let mut document: Value = serde_json::from_str(SPEC)?;
+    document["info"]["title"] = title.into();
+    Ok(document)
+}
+
+pub(crate) fn response(title: &str) -> Result<Response, ApiError> {
+    let document = document(title).map_err(|_| ApiError::INTERNAL)?;
+    Response::from_json(&document).map_err(|_| ApiError::INTERNAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::routes::{Access, Route};
+
+    use super::*;
+
+    #[test]
+    fn openapi_paths_methods_and_access_match_the_router() {
+        let spec = document("Example \"catalog\"").unwrap();
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert_eq!(spec["info"]["title"], "Example \"catalog\"");
+        assert_eq!(spec["security"], serde_json::json!([{"bearerAuth": []}]));
+        let paths = spec["paths"].as_object().unwrap();
+        let routes: BTreeSet<_> = Route::templates().iter().copied().collect();
+        assert_eq!(routes.len(), Route::templates().len(), "duplicate route");
+        assert_eq!(
+            paths.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            routes
+        );
+
+        for template in routes {
+            let path = template
+                .replace("{id}", "__example_id__")
+                .replace("{name}", "file.flac");
+            let route = Route::from_path(&path);
+            assert_eq!(
+                route
+                    .name()
+                    .replace(":id", "{id}")
+                    .replace(":name", "{name}"),
+                template
+            );
+            let operations = paths[template].as_object().unwrap();
+            let method = route.method().to_ascii_lowercase();
+            assert_eq!(
+                operations.keys().collect::<Vec<_>>(),
+                [&method],
+                "{template}"
+            );
+            let access = match route.access() {
+                Access::Catalog => "catalog",
+                Access::Owner => "owner",
+                Access::Download => "download",
+            };
+            let operation = &operations[&method];
+            assert_eq!(operation["x-access"], access, "{template}");
+            assert!(
+                operation.get("security").is_none(),
+                "{template} must inherit bearer auth"
+            );
+        }
+    }
+
+    #[test]
+    fn openapi_error_codes_and_http_statuses_match_the_worker() {
+        let spec = document("Example").unwrap();
+        let published: BTreeMap<_, _> = spec["x-error-codes"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(code, error)| {
+                let meaning = error["meaning"].as_str().unwrap();
+                assert!(!meaning.trim().is_empty(), "{code}");
+                let status = u16::try_from(error["status"].as_u64().unwrap()).unwrap();
+                (code.as_str(), status)
+            })
+            .collect();
+        let implemented: BTreeMap<_, _> = ApiError::CATALOG.iter().copied().collect();
+        assert_eq!(
+            implemented.len(),
+            ApiError::CATALOG.len(),
+            "duplicate error code"
+        );
+        assert_eq!(published, implemented);
+        assert_eq!(
+            spec["components"]["schemas"]["ApiError"]["properties"]["error"]["enum"],
+            serde_json::json!(published.keys().collect::<Vec<_>>())
+        );
+    }
+}
