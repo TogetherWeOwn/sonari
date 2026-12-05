@@ -67,8 +67,9 @@ struct RequestLog {
     upstream_ms: u64,
     cache_hit: bool,
     cache_stale: bool,
-    /// Audit trail: which configured key called (label only, never the key) and which job.
+    /// Audit trail: policy label, registry credential ID and associated job.
     key: Option<String>,
+    credential_id: Option<String>,
     usage_hash: Option<String>,
     job: Option<String>,
 }
@@ -76,6 +77,7 @@ struct RequestLog {
 impl RequestLog {
     fn record_caller(&mut self, caller: &Caller, route: Route<'_>) {
         self.key = Some(caller.label.clone());
+        self.credential_id = Some(keys::registry::caller_id(caller));
         match route {
             Route::Job(id)
             | Route::JobRedeliver(id)
@@ -102,6 +104,7 @@ impl RequestLog {
             "request_id": self.request_id,
             "error": error,
             "key": self.key,
+            "credential_id": self.credential_id,
             "job": self.job,
         })
     }
@@ -758,11 +761,43 @@ mod tests {
         assert_eq!(entry["duration_ms"], 12);
         assert_eq!(entry["error"], "unauthorized");
         assert!(entry["key"].is_null());
+        assert!(entry["credential_id"].is_null());
         assert!(entry["job"].is_null());
     }
 
     #[test]
-    fn authenticated_rejection_log_uses_label_and_validated_job_id() {
+    fn overlapping_owner_requests_log_distinct_registry_ids() {
+        let policies = Policies::parse(None).unwrap();
+        let [old_id, new_id] =
+            [("before", "old-owner-key"), ("after", "new-owner-key")].map(|(request_id, key)| {
+                let caller = authorize(
+                    Some(&format!("Bearer {key}")),
+                    key,
+                    "",
+                    &policies,
+                    Access::Download,
+                )
+                .unwrap_or_else(|_| panic!("expected an authenticated owner"));
+                let mut log = RequestLog {
+                    request_id: request_id.into(),
+                    ..RequestLog::default()
+                };
+                log.record_caller(&caller, Route::Jobs);
+                let entry = log.entry(Route::Jobs, 200, None);
+                assert_eq!(entry["request_id"], request_id);
+                assert_eq!(entry["key"], "owner");
+                let id = keys::registry::caller_id(&caller);
+                assert_eq!(entry["credential_id"], id);
+                let serialized = entry.to_string();
+                assert!(!serialized.contains(key));
+                assert!(!serialized.contains(&caller.key_sha256()));
+                id
+            });
+        assert_ne!(old_id, new_id);
+    }
+
+    #[test]
+    fn authenticated_rejection_log_uses_credential_id_and_validated_job_id() {
         let id = "0b7d4c6e-1f7a-4a59-9d1e-2c3b4a5d6e7f";
         let invalid = format!("{id}private-suffix");
         let file_name = "private-file.flac";
@@ -811,6 +846,7 @@ mod tests {
                 assert_eq!(entry["status"], status);
                 assert_eq!(entry["error"], error);
                 assert_eq!(entry["key"], "service-a");
+                assert_eq!(entry["credential_id"], keys::registry::caller_id(&caller));
                 assert_eq!(entry["route"], route_name);
                 assert_eq!(entry["job"], json!(expected_job));
                 let serialized = entry.to_string();

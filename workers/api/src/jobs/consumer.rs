@@ -156,6 +156,7 @@ async fn run_track(
         json!({
             "event": "job_track",
             "key": job.key,
+            "credential_id": super::job_credential_id(&job.key_sha256),
             "job": job.id,
             "track": index,
             "ms": now_ms().saturating_sub(started),
@@ -539,7 +540,14 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
     };
     console_log!(
         "{}",
-        json!({"event": "job_callback", "key": job.key, "job": job.id, "status": status, "attempt": job.callback.attempts + 1})
+        json!({
+            "event": "job_callback",
+            "key": job.key,
+            "credential_id": super::job_credential_id(&job.key_sha256),
+            "job": job.id,
+            "status": status,
+            "attempt": job.callback.attempts + 1,
+        })
     );
     match ledger::call::<CallbackReply>(
         env,

@@ -36,6 +36,11 @@ use ledger::{Cancelled, Command, Created, Notify, Retried};
 
 const MAX_BODY_BYTES: usize = 8 * 1024;
 
+fn job_credential_id(key_sha256: &str) -> Option<String> {
+    // Older jobs may lack a credential hash.
+    catalog_core::jobs::unhex32(key_sha256).map(|hash| crate::keys::registry::key_id(&hash))
+}
+
 fn can_access_kind(label: &str, kind: JobKind) -> bool {
     kind != JobKind::Playlist || label == OWNER
 }
@@ -183,7 +188,15 @@ pub(crate) async fn create(
     let job = read(env, &id, caller).await?;
     console_log!(
         "{}",
-        json!({"event": "job_created", "request_id": log.request_id, "key": caller.label, "job": id, "type": request.kind, "tracks": tracks})
+        json!({
+            "event": "job_created",
+            "request_id": log.request_id,
+            "key": caller.label,
+            "credential_id": log.credential_id,
+            "job": id,
+            "type": request.kind,
+            "tracks": tracks,
+        })
     );
     accepted(&job)
 }
@@ -835,6 +848,17 @@ mod tests {
     use catalog_core::jobs::{hex, Access};
     use futures_util::FutureExt;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn job_audit_uses_registry_id_from_stored_hash() {
+        let hash = [0xab; 32];
+        let stored_hash = hex(&hash);
+        let id = job_credential_id(&stored_hash).unwrap();
+        assert_eq!(id, crate::keys::registry::key_id(&hash));
+        assert_ne!(id, stored_hash);
+        assert!(job_credential_id("").is_none());
+        assert!(job_credential_id("invalid-hash").is_none());
+    }
 
     #[test]
     fn file_listing_tracks_missing_objects_across_pages() {
