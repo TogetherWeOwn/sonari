@@ -182,6 +182,15 @@ impl Tagger {
         }
     }
 
+    /// [`push`](Self::push) for a chunk the caller owns. Once a FLAC stream reaches its audio
+    /// frames, which are most of the file, the chunk is returned as is instead of being copied.
+    pub fn push_owned(&mut self, chunk: Vec<u8>) -> Result<Vec<u8>, TagError> {
+        match &mut self.state {
+            State::Flac(rewriter) => rewriter.push_owned(chunk),
+            _ => self.push(&chunk),
+        }
+    }
+
     /// Ends the stream and returns the last bytes to emit.
     pub fn finish(mut self) -> Result<Vec<u8>, TagError> {
         match std::mem::replace(&mut self.state, State::Done) {
