@@ -1657,7 +1657,8 @@
               "upstream_credentials_unavailable",
               "upstream_error",
               "upstream_rate_limited",
-              "upstream_rejected_query"
+              "upstream_rejected_query",
+              "upstream_timeout"
             ]
           },
           "request_id": {"type": "string"},
@@ -1953,6 +1954,10 @@
             "properties": {
               "title": {"type": ["string", "null"]},
               "upc": {"type": ["string", "null"]},
+              "failure_reason": {
+                "type": ["string", "null"],
+                "description": "Job-level error code when the remaining work was stopped."
+              },
               "tracks": {
                 "type": "array",
                 "items": {
@@ -1965,6 +1970,15 @@
                     "isrc": {"type": ["string", "null"]},
                     "status": {"type": "string", "enum": ["queued", "running", "done", "failed"]},
                     "attempts": {"type": "integer", "minimum": 0},
+                    "retry_count": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Number of transfer attempts after the first."
+                    },
+                    "last_error_code": {
+                      "type": ["string", "null"],
+                      "description": "Most recent track error code, including after a successful retry."
+                    },
                     "file": {"type": ["string", "null"]},
                     "bytes": {"type": ["integer", "null"]},
                     "format_id": {"type": ["integer", "null"]},
@@ -1978,6 +1992,8 @@
                     "isrc",
                     "status",
                     "attempts",
+                    "retry_count",
+                    "last_error_code",
                     "file",
                     "bytes",
                     "format_id",
@@ -2018,7 +2034,7 @@
                 ]
               }
             },
-            "required": ["title", "upc", "tracks", "assets", "callback"]
+            "required": ["title", "upc", "failure_reason", "tracks", "assets", "callback"]
           }
         ]
       },
@@ -2756,6 +2772,7 @@
       "statuses": [503],
       "meaning": "The upstream throttled the request or the shared upstream pacing clock could not grant a permit in time. Honor Retry-After when present."
     },
-    "upstream_rejected_query": {"statuses": [400], "meaning": "The upstream rejected the catalog query."}
+    "upstream_rejected_query": {"statuses": [400], "meaning": "The upstream rejected the catalog query."},
+    "upstream_timeout": {"statuses": [502], "meaning": "The upstream file host timed out before starting a queued track transfer."}
   }
 }

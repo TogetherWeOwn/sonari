@@ -165,6 +165,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         _ => return,
     }
     let ((), activity) = cost::measure(async {
+        jobs::sweep(&env).await;
         session::hourly(&env).await;
         credentials::hourly(&env).await;
     })

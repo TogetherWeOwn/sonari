@@ -3,12 +3,13 @@
 
 use std::collections::HashMap;
 
-use catalog_core::jobs::{object_key, track_cache_key, Job, R2Usage, StoredFile, TrackTask};
+use catalog_core::jobs::{object_key, track_cache_key, Job, R2Usage, StoredFile, UploadCheckpoint};
 use catalog_core::tagger::{Format, Tags};
 use catalog_core::track_file::FORMATS;
 use futures_util::StreamExt;
 use worker::{Bucket, Env, FixedLengthStream};
 
+use super::ledger::{self, Checkpointed, Command};
 use super::source::{job_query, SourceError, TaggedTrack, TrackRequest, TrackSource};
 use super::{storage, CoverCache};
 use crate::{download, now_ms};
@@ -36,15 +37,30 @@ pub(super) async fn store_track(
     env: &Env,
     source: &impl TrackSource,
     job: &Job,
-    task: &TrackTask,
     index: usize,
+    token: u64,
+    recover_only: bool,
     usage: &mut R2Usage,
-) -> Result<StoredFile, SourceError> {
-    let key = track_cache_key(&task.track_id, job.quality)
-        .ok_or_else(|| SourceError::fatal("invalid_identifier"))?;
+) -> Result<(StoredFile, bool), SourceError> {
+    let task = &job.tracks[index];
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| SourceError::retryable("storage_unavailable"))?;
+    if let Some(upload) = &task.upload {
+        usage.class_b += 1;
+        let object = bucket
+            .head(object_key(&job.id, &upload.file.name))
+            .await
+            .map_err(|_| SourceError::retryable("storage_error"))?;
+        if object.is_some_and(|object| upload.matches(object.size(), &object.etag())) {
+            return Ok((upload.file.clone(), true));
+        }
+    }
+    if recover_only {
+        return Err(SourceError::fatal("retry_budget_exhausted"));
+    }
+    let key = track_cache_key(&task.track_id, job.quality)
+        .ok_or_else(|| SourceError::fatal("invalid_identifier"))?;
     let mut cached = get_or_fill(
         usage,
         async |usage| read_track(&bucket, &key, job.quality, usage).await,
@@ -89,22 +105,49 @@ pub(super) async fn store_track(
         }
     }
     let track = cached.audio;
-    let name = format!("{}.{}", task.stem, track.format.extension());
+    // A previous lease's upload can still commit. Its object key must stay distinct.
+    let stem = match task.upload {
+        Some(_) => format!("{}-{token}", task.stem),
+        None => task.stem.clone(),
+    };
+    let name = format!("{stem}.{}", track.format.extension());
     let content_type = track.format.mime();
-    let bytes = storage::upload(
-        &bucket,
-        &object_key(&job.id, &name),
-        content_type,
-        track.body,
-        usage,
-    )
-    .await?;
-    Ok(StoredFile {
+    let mut file = StoredFile {
         name,
-        bytes,
+        bytes: 0,
         content_type: content_type.to_owned(),
         format_id: Some(track.format_id),
-    })
+    };
+    let key = object_key(&job.id, &file.name);
+    file.bytes = storage::upload_with_checkpoint(
+        &bucket,
+        &key,
+        content_type,
+        HashMap::new(),
+        track.body,
+        usage,
+        async |bytes, etag| {
+            let mut file = file.clone();
+            file.bytes = bytes;
+            let result: Checkpointed = ledger::call(
+                env,
+                &Command::Checkpoint {
+                    id: job.id.clone(),
+                    track: index,
+                    token,
+                    upload: UploadCheckpoint { file, etag },
+                },
+            )
+            .await
+            .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
+            if !result.saved {
+                return Err(SourceError::retryable("transfer_lease_lost"));
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok((file, false))
 }
 
 async fn store_audio(

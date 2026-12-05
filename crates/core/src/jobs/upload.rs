@@ -2,6 +2,31 @@
 /// Six MiB keeps four parallel transfers well inside one isolate's memory.
 pub const PART_BYTES: usize = 6 * 1024 * 1024;
 
+/// R2 computes the multipart ETag from the concatenated binary checksums of the parts.
+pub fn multipart_etag(parts: impl Iterator<Item = String>) -> Option<String> {
+    let mut digest = md5::Context::new();
+    let mut count = 0;
+    for etag in parts {
+        let hex = etag.as_bytes();
+        if hex.len() != 32 {
+            return None;
+        }
+        let mut part = [0; 16];
+        for (byte, digits) in part.iter_mut().zip(hex.as_chunks::<2>().0) {
+            let high = char::from(digits[0]).to_digit(16)?;
+            let low = char::from(digits[1]).to_digit(16)?;
+            *byte = ((high << 4) | low) as u8;
+        }
+        digest.consume(part);
+        count += 1;
+    }
+    Some(format!("{:x}-{count}", digest.finalize()))
+}
+
+pub fn object_checksum(body: &[u8]) -> [u8; 16] {
+    md5::compute(body).0
+}
+
 /// Regroups a byte stream of any chunk sizes into equal multipart parts.
 pub struct PartBuffer {
     part: usize,
@@ -42,6 +67,21 @@ impl PartBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multipart_checksum_matches_r2_etag() {
+        let parts = [
+            "bce6bf66aeb76c7040fdd5f4eccb78e6",
+            "8165449fc15bbf43d3b674595cbcc406",
+        ];
+        let etag = |parts: &[&str]| multipart_etag(parts.iter().map(|part| (*part).to_owned()));
+        assert_eq!(
+            etag(&parts).as_deref(),
+            Some("f77dc0eecdebcd774a2a22cb393ad2ff-2")
+        );
+        assert_ne!(etag(&parts), etag(&[parts[1], parts[0]]));
+        assert_eq!(etag(&["broken"]), None);
+    }
 
     #[test]
     fn chunks_regroup_into_equal_parts_and_a_tail() {

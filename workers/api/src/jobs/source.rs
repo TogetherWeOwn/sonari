@@ -7,41 +7,42 @@ use futures_util::StreamExt;
 use worker::{Env, Url};
 
 use super::CoverCache;
-use crate::download;
 use crate::routes::Query;
+use crate::{download, ApiError};
 
 pub(crate) type Chunks = LocalBoxStream<'static, Result<Vec<u8>, SourceError>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SourceError {
-    pub code: String,
+    pub code: &'static str,
     pub retryable: bool,
     pub retry_after: u32,
 }
 
 impl SourceError {
-    pub fn retryable(code: &str) -> Self {
+    pub fn retryable(code: &'static str) -> Self {
         Self {
-            code: code.to_owned(),
+            code,
             retryable: true,
             retry_after: 0,
         }
     }
 
-    pub fn fatal(code: &str) -> Self {
+    pub fn fatal(code: &'static str) -> Self {
         Self {
-            code: code.to_owned(),
+            code,
             retryable: false,
             retry_after: 0,
         }
     }
 
-    pub fn from_upstream(error: crate::ApiError) -> Self {
+    pub fn from_upstream(error: ApiError) -> Self {
+        // The API's static code is the only value that crosses into the job ledger.
+        // Restrictions, missing tracks and an expired sign-in cannot recover by retry.
         Self {
-            code: error.code().to_owned(),
-            // Restrictions, missing tracks and an expired sign-in require a change upstream.
-            retryable: !matches!(error.status(), 400 | 403 | 404)
-                && error.code() != "session_expired",
+            code: error.code(),
+            retryable: matches!(error.status(), 408 | 429 | 500..=599)
+                && !matches!(error.code(), "session_expired" | "unsupported_file"),
             retry_after: error
                 .retry_after()
                 .unwrap_or_default()
@@ -110,4 +111,34 @@ pub(super) fn job_query() -> Result<Query, SourceError> {
     let lookup =
         Url::parse("https://jobs.internal/").map_err(|_| SourceError::fatal("internal_error"))?;
     Query::parse(&lookup).map_err(|_| SourceError::fatal("internal_error"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_failures_keep_safe_codes_and_bounded_retry_hints() {
+        for (api_error, retryable) in [
+            (ApiError::UPSTREAM, true),
+            (ApiError::UPSTREAM_TIMEOUT, true),
+            (ApiError::UPSTREAM_RATE_LIMITED, true),
+            (ApiError::RATE_LIMIT_EXCEEDED, true),
+            (ApiError::TRACK_RESTRICTED, false),
+            (ApiError::NOT_FOUND, false),
+            (ApiError::SESSION_EXPIRED, false),
+        ] {
+            let secret = "https://file.example/audio?signature=secret";
+            let code = api_error.code();
+            let error = SourceError::from_upstream(
+                api_error
+                    .with_restriction(secret.to_owned())
+                    .with_retry_after(999),
+            );
+            assert_eq!(error.code, code);
+            assert_eq!(error.retryable, retryable);
+            assert_eq!(error.retry_after, 300);
+            assert!(!format!("{error:?}").contains(secret));
+        }
+    }
 }

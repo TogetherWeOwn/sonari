@@ -97,6 +97,7 @@ errors! {
     UPSTREAM => (502, "upstream_error"),
     UPSTREAM_RATE_LIMITED => (503, "upstream_rate_limited"),
     UPSTREAM_REJECTED_QUERY => (400, "upstream_rejected_query"),
+    UPSTREAM_TIMEOUT => (502, "upstream_timeout"),
 }
 
 impl ApiError {
