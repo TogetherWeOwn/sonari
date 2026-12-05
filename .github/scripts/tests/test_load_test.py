@@ -14,7 +14,7 @@ class RateProbeTest(unittest.TestCase):
         client = Mock()
         client.connect.return_value = nullcontext(connection)
         ok = load_test.Reply(200, {}, {"rid": "test-rid", "colo": "CDG"}, 1)
-        throttled = load_test.Reply(429, {"error": "rate_limit_exceeded"},
+        throttled = load_test.Reply(429, {"error": {"code": "rate_limit_exceeded"}},
                                     {"rid": "test-rid", "retry": "60", "colo": "CDG"}, 1)
         client.request_on.side_effect = [ok] * 61 + [throttled, ok]
 
@@ -22,6 +22,7 @@ class RateProbeTest(unittest.TestCase):
             report = load_test.rate_probe(client)
 
         self.assertEqual(report["hot_key"]["http"], {200: 61, 429: 1})
+        self.assertEqual(report["hot_key"]["errors"], {"rate_limit_exceeded": 1})
         self.assertEqual(report["control_key"]["http"], {200: 1})
         self.assertEqual(report["by_colo"], {"CDG": 63})
         calls = [call.args[:2] for call in client.request_on.call_args_list]

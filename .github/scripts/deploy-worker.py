@@ -142,7 +142,7 @@ def smoke_canary(base_url, owner, sha):
         code = error_code(report)
         if code not in (
             "canary_key_unavailable", "canary_response_mismatch", "canary_storage_unavailable",
-            "forbidden", "internal_error", "job_ledger_unavailable",
+            "forbidden", "internal_error", "job_ledger_unavailable", "key_registry_unavailable",
             "rate_limit_exceeded", "rate_limit_unavailable",
         ):
             code = "unknown"
