@@ -156,10 +156,11 @@ impl<'a> Route<'a> {
         }
     }
 
-    pub fn method(self) -> &'static str {
+    pub fn methods(self) -> &'static [&'static str] {
         match self {
-            Self::Jobs | Self::JobRedeliver(_) | Self::Canary => "POST",
-            _ => "GET",
+            Self::Jobs | Self::JobRedeliver(_) | Self::Canary => &["POST"],
+            Self::JobFile(..) => &["GET", "HEAD"],
+            _ => &["GET"],
         }
     }
 
@@ -469,7 +470,7 @@ mod tests {
         ];
         for (path, ttl) in cases {
             let route = Route::from_path(path.split('?').next().unwrap());
-            assert_eq!(route.method(), "GET", "{path}");
+            assert_eq!(route.methods(), ["GET"], "{path}");
             assert_eq!(route.access(), Access::Catalog, "{path}");
             assert_eq!(cache_entry(path).map(|(_, ttl)| ttl), Some(ttl), "{path}");
         }
@@ -586,25 +587,25 @@ mod tests {
     #[test]
     fn job_routes_need_the_download_scope() {
         let cases = [
-            ("/v1/jobs", "/v1/jobs", "POST"),
-            ("/v1/jobs/abc", "/v1/jobs/:id", "GET"),
+            ("/v1/jobs", "/v1/jobs", &["POST"][..]),
+            ("/v1/jobs/abc", "/v1/jobs/:id", &["GET"][..]),
             (
                 "/v1/jobs/abc/callback/redeliver",
                 "/v1/jobs/:id/callback/redeliver",
-                "POST",
+                &["POST"][..],
             ),
-            ("/v1/jobs/abc/files", "/v1/jobs/:id/files", "GET"),
+            ("/v1/jobs/abc/files", "/v1/jobs/:id/files", &["GET"][..]),
             (
                 "/v1/jobs/abc/files/01-01.flac",
                 "/v1/jobs/:id/files/:name",
-                "GET",
+                &["GET", "HEAD"][..],
             ),
         ];
-        for (path, name, method) in cases {
+        for (path, name, methods) in cases {
             let route = Route::from_path(path);
             assert_eq!(route.name(), name);
             assert_eq!(route.access(), Access::Download, "{path}");
-            assert_eq!(route.method(), method);
+            assert_eq!(route.methods(), methods);
         }
         assert_eq!(
             Route::from_path("/v1/session/status").access(),
