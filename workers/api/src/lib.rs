@@ -268,7 +268,7 @@ async fn handle(
     let url = req.url().map_err(|_| ApiError::INVALID_REQUEST_URL)?;
     if matches!(route, Route::MatchBatch) {
         let caller = caller.ok_or(ApiError::INTERNAL)?;
-        return match_batch::respond(req, env, &url, &caller.hash, log).await;
+        return match_batch::respond(req, env, ctx, &url, &caller.hash, log).await;
     }
     // Direct transfers share the account-wide cap with job transfers.
     if let Route::TrackDownload(id) = route {
