@@ -295,6 +295,7 @@ pub(crate) async fn open_job_file(
         _ => return Err(SourceError::retryable("file_unavailable")),
     };
     let version = total
+        .filter(|_| response.status_code() == 206)
         .zip(strong_etag(&response))
         .map(|(bytes, etag)| SourceVersion {
             bytes,

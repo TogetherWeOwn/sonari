@@ -126,6 +126,11 @@ pub(crate) enum Command {
         #[serde(default)]
         retry_started_at: Option<u64>,
     },
+    CanWriteTransfer {
+        id: String,
+        track: usize,
+        token: u64,
+    },
     CleanupPending {
         id: String,
     },
@@ -149,7 +154,7 @@ pub(crate) enum Command {
         id: String,
         track: usize,
         token: u64,
-        transfer: TransferCheckpoint,
+        transfer: Option<TransferCheckpoint>,
     },
     UpstreamPace {
         cooldown: Option<u32>,
@@ -427,6 +432,15 @@ impl DurableObject for JobLedger {
                 let can_write = load(&storage, &id)
                     .await?
                     .is_some_and(|job| !job.cancelled && job.retry_started_at == retry_started_at);
+                Response::from_json(&can_write)
+            }
+            Command::CanWriteTransfer { id, track, token } => {
+                let can_write = match load(&storage, &id).await? {
+                    Some(job) => meta(&storage)
+                        .await?
+                        .can_checkpoint_track(&job, track, token, now),
+                    None => false,
+                };
                 Response::from_json(&can_write)
             }
             Command::CleanupPending { id } => {

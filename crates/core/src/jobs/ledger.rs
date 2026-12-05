@@ -796,10 +796,10 @@ impl Meta {
         upload: UploadCheckpoint,
         now: u64,
     ) -> bool {
-        let Some(track) = self.checkpoint_track(job, index, token, now) else {
+        if !self.can_checkpoint_track(job, index, token, now) {
             return false;
-        };
-        track.upload = Some(upload);
+        }
+        job.tracks[index].upload = Some(upload);
         job.touched_at = now;
         true
     }
@@ -809,29 +809,24 @@ impl Meta {
         job: &mut Job,
         index: usize,
         token: u64,
-        transfer: TransferCheckpoint,
+        transfer: Option<TransferCheckpoint>,
         now: u64,
     ) -> bool {
-        let Some(track) = self.checkpoint_track(job, index, token, now) else {
+        if !self.can_checkpoint_track(job, index, token, now) {
             return false;
-        };
-        track.transfer = Some(transfer);
+        }
+        job.tracks[index].transfer = transfer;
         job.touched_at = now;
         true
     }
 
-    fn checkpoint_track<'a>(
-        &self,
-        job: &'a mut Job,
-        index: usize,
-        token: u64,
-        now: u64,
-    ) -> Option<&'a mut TrackTask> {
+    pub fn can_checkpoint_track(&self, job: &Job, index: usize, token: u64, now: u64) -> bool {
         self.live_lease(&job.id, index, now)
-            .filter(|lease| lease.token == token && !lease.recover_only && !lease.discarded)?;
-        job.tracks
-            .get_mut(index)
-            .filter(|track| !track.state.terminal())
+            .is_some_and(|lease| lease.token == token && !lease.recover_only && !lease.discarded)
+            && job
+                .tracks
+                .get(index)
+                .is_some_and(|track| !track.state.terminal())
     }
 
     /// Take an account-wide transfer slot for a direct (non-job) download. Direct slots share
@@ -1635,7 +1630,7 @@ mod tests {
             },
             parts: vec!["part-one".into()],
         };
-        assert!(meta.checkpoint_transfer(&mut job, 0, first, checkpoint.clone(), 1));
+        assert!(meta.checkpoint_transfer(&mut job, 0, first, Some(checkpoint.clone()), 1));
         assert!(meta.complete(&mut job, 0, first, failure(true), 2).retry);
         let mut job: Job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
         let now = job.tracks[0].retry_at.max(TRANSFER_INTERVAL_MS);
@@ -1643,10 +1638,13 @@ mod tests {
         assert_eq!(job.tracks[0].transfer.as_ref(), Some(&checkpoint));
         assert_eq!(checkpoint.offset(), part_bytes);
         assert!(!job.detail().to_string().contains("multipart-id"));
-        assert!(!meta.checkpoint_transfer(&mut job, 0, first, checkpoint.clone(), now));
+        assert!(!meta.checkpoint_transfer(&mut job, 0, first, None, now));
+        assert_eq!(job.tracks[0].transfer.as_ref(), Some(&checkpoint));
+        assert!(meta.checkpoint_transfer(&mut job, 0, next, None, now));
+        assert!(job.tracks[0].transfer.is_none());
         checkpoint.parts.push("part-two".into());
         assert_eq!(checkpoint.offset(), part_bytes + 32);
-        assert!(meta.checkpoint_transfer(&mut job, 0, next, checkpoint, now));
+        assert!(meta.checkpoint_transfer(&mut job, 0, next, Some(checkpoint), now));
         meta.complete(&mut job, 0, next, stored("track.flac"), now);
         assert!(job.tracks[0].transfer.is_none());
     }
