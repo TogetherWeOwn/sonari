@@ -11,7 +11,7 @@ use crate::{catalog_cache::REVALIDATE_EVENT, jobs, routes::Route};
 
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
-const DATASET_BINDING: &str = "COST_DAILY";
+pub(super) const DATASET_BINDING: &str = "COST_DAILY";
 const CPU: &str = "cpu_time_ms";
 const COUNTERS: [&str; 6] = [
     "upstream_calls",

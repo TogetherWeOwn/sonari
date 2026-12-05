@@ -17,6 +17,7 @@ use super::ledger::{self, Checkpointed, Command};
 use super::source::{job_query, SourceError, TaggedTrack};
 use super::transfer::Transfer;
 use super::{storage, CoverCache};
+use crate::cost::{self, Phase};
 use crate::{download, now_ms};
 
 const TAG_REPAIR_AGE_MS: u64 = 60_000;
@@ -191,17 +192,20 @@ pub(super) async fn store_track(
                 async |usage| read_track(&bucket, &key, job.quality, usage).await,
                 async |usage| {
                     storage::ensure_job_can_write(env, job).await?;
-                    let (_, tags, complete) = download::prepare_tags(
-                        env,
-                        &task.track_id,
-                        &job_query()?,
-                        Some(&mut CoverCache::new(
+                    let (_, tags, complete) = cost::timed(
+                        Phase::Tags,
+                        download::prepare_tags(
                             env,
-                            &bucket,
-                            &job.id,
-                            Some(index),
-                            usage,
-                        )),
+                            &task.track_id,
+                            &job_query()?,
+                            Some(&mut CoverCache::new(
+                                env,
+                                &bucket,
+                                &job.id,
+                                Some(index),
+                                usage,
+                            )),
+                        ),
                     )
                     .await
                     .map_err(SourceError::from_upstream)?;
@@ -220,12 +224,15 @@ pub(super) async fn store_track(
                         "file_fetch_failed"
                     };
                     let result = async {
-                        let track = TaggedTrack::tag(
-                            original.body,
-                            original.format_id,
-                            tags,
-                            complete,
-                            stream_error,
+                        let track = cost::timed(
+                            Phase::TagStart,
+                            TaggedTrack::tag(
+                                original.body,
+                                original.format_id,
+                                tags,
+                                complete,
+                                stream_error,
+                            ),
                         )
                         .await?;
                         store_audio(env, job, &bucket, &key, track, usage).await
@@ -236,7 +243,7 @@ pub(super) async fn store_track(
                         .filter(|_| result.as_ref().err().is_none_or(|error| !error.retryable))
                     {
                         // Lifecycle also clears it if a delivery stops before this delete.
-                        let _ = bucket.delete(key).await;
+                        let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;
                     }
                     result
                 },
@@ -249,17 +256,20 @@ pub(super) async fn store_track(
     }
     if !copy_only && cached.refresh_due(now_ms()) {
         storage::ensure_job_can_write(env, job).await?;
-        let tags = download::prepare_tags(
-            env,
-            &task.track_id,
-            &job_query()?,
-            Some(&mut CoverCache::new(
+        let tags = cost::timed(
+            Phase::Tags,
+            download::prepare_tags(
                 env,
-                &bucket,
-                &job.id,
-                Some(index),
-                usage,
-            )),
+                &task.track_id,
+                &job_query()?,
+                Some(&mut CoverCache::new(
+                    env,
+                    &bucket,
+                    &job.id,
+                    Some(index),
+                    usage,
+                )),
+            ),
         )
         .await;
         if let Ok((_, tags, true)) = tags {
@@ -298,30 +308,36 @@ pub(super) async fn store_track(
     };
     storage::ensure_job_can_write(env, job).await?;
     let source_etag = cached.object.etag();
-    let saved: Checkpointed = ledger::call_idempotent(
-        env,
-        &Command::Checkpoint {
-            id: job.id.clone(),
-            track: index,
-            token,
-            upload: UploadCheckpoint {
-                file: file.clone(),
-                etag: source_etag.clone(),
+    let saved: Checkpointed = cost::timed(
+        Phase::Checkpoint,
+        ledger::call_idempotent(
+            env,
+            &Command::Checkpoint {
+                id: job.id.clone(),
+                track: index,
+                token,
+                upload: UploadCheckpoint {
+                    file: file.clone(),
+                    etag: source_etag.clone(),
+                },
             },
-        },
+        ),
     )
     .await
     .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
     if !saved.saved {
         return Err(SourceError::retryable("transfer_lease_lost"));
     }
-    copy_track(
-        &bucket,
-        &object_key(job.output_id(), &file.name),
-        cached.object,
-        &file.content_type,
-        source_etag,
-        usage,
+    cost::timed(
+        Phase::Copy,
+        copy_track(
+            &bucket,
+            &object_key(job.output_id(), &file.name),
+            cached.object,
+            &file.content_type,
+            source_etag,
+            usage,
+        ),
     )
     .await?;
     Ok((file, false))
