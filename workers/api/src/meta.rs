@@ -6,7 +6,7 @@ use crate::routes::{Call, Query, SEARCH_TTL};
 use crate::ApiError;
 
 /// Views that embed editorial playlists re-check visibility every 10 minutes,
-/// so a playlist turned private drops out of the shared cache quickly.
+/// so a playlist turned private drops out of the catalog cache quickly.
 const PLAYLIST_VIEW_TTL: u32 = 600;
 
 #[derive(Clone, Copy)]

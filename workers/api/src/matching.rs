@@ -90,7 +90,7 @@ impl Lookup {
         })
     }
 
-    pub(crate) fn cache_key(&self, url: &Url) -> String {
+    pub(crate) fn cache_key(&self, url: &Url, caller_hash: &[u8; 32]) -> String {
         let mut args = BTreeMap::from([("limit", self.limit.to_string())]);
         match &self.mode {
             Mode::Isrc(code) => {
@@ -114,7 +114,7 @@ impl Lookup {
             args.insert("explicit", explicit.to_string());
         }
         // Version the cache path with the match response fields and ranking.
-        cache_key(url, "match/v2", &args)
+        cache_key(url, caller_hash, "match/v2", &args)
     }
 
     pub(crate) async fn find(&self, client: &Client<'_>) -> Result<Value, ApiError> {

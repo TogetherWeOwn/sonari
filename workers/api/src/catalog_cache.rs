@@ -101,13 +101,8 @@ fn stale_window(request: &CatalogRequest) -> u32 {
     }
 }
 
-/// Entries written by earlier Worker versions expire at the original TTL and
-/// have no freshness header. The two deadlines apply to newly written entries.
 fn cache_age(fresh_until: Option<&str>, now: u64, stale_seconds: u32) -> Option<bool> {
-    let Some(fresh_until) = fresh_until else {
-        return Some(false);
-    };
-    let fresh_until = fresh_until.parse::<u64>().ok()?;
+    let fresh_until = fresh_until?.parse::<u64>().ok()?;
     if now < fresh_until {
         Some(false)
     } else if now < fresh_until.saturating_add(u64::from(stale_seconds) * 1_000) {
@@ -230,7 +225,7 @@ mod tests {
 
     #[test]
     fn fresh_stale_and_expired_entries_use_distinct_deadlines() {
-        assert_eq!(cache_age(None, 1_000, STALE_SECONDS), Some(false));
+        assert_eq!(cache_age(None, 1_000, STALE_SECONDS), None);
         assert_eq!(cache_age(Some("invalid"), 1_000, STALE_SECONDS), None);
         assert_eq!(cache_age(Some("1000"), 999, 1), Some(false));
         assert_eq!(cache_age(Some("1000"), 1_000, 1), Some(true));
