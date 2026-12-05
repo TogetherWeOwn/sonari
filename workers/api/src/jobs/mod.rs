@@ -10,13 +10,13 @@ mod source;
 mod storage;
 
 use catalog_core::jobs::{
-    daily_usage_entry, link_signature, object_key, plan, utc_day, valid_file_name, valid_job_id,
-    verify_link, CreateRequest, Job, JobKind, Policies, R2Inventory, R2Usage, LINK_TTL_SECONDS,
-    OWNER,
+    link_signature, object_key, plan, valid_file_name, valid_job_id, verify_link, CreateRequest,
+    Job, JobKind, Policies, R2Inventory, R2Usage, LINK_TTL_SECONDS, OWNER,
 };
 use catalog_core::resolve::Kind;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use worker::{
     console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch, Range,
     Request, Response, Url,
@@ -31,6 +31,8 @@ use file_range::FileRange;
 use ledger::{Command, Created, Notify};
 
 const MAX_BODY_BYTES: usize = 4 * 1024;
+const FILES_EXPIRED: ApiError = ApiError::new(410, "files_expired");
+const STORAGE_UNAVAILABLE: ApiError = ApiError::new(503, "storage_unavailable");
 
 fn can_access_kind(caller: &Caller, kind: JobKind) -> bool {
     kind != JobKind::Playlist || caller.label == OWNER
@@ -213,10 +215,36 @@ pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Re
 pub(crate) async fn files(
     req: &Request,
     env: &Env,
+    ctx: &Context,
     id: &str,
     caller: &Caller,
 ) -> Result<Response, ApiError> {
     let job = read(env, id, caller).await?;
+    let mut keys: HashSet<_> = job.files().map(|file| object_key(id, &file.name)).collect();
+    if !keys.is_empty() {
+        let bucket = env.bucket("DOWNLOADS").map_err(|_| STORAGE_UNAVAILABLE)?;
+        let prefix = format!("jobs/{id}/");
+        let mut usage = R2Usage::default();
+        let result = check_job_files(&mut keys, async |cursor| {
+            let mut list = bucket.list().prefix(&prefix).limit(1_000);
+            if let Some(cursor) = cursor {
+                list = list.cursor(cursor);
+            }
+            usage.class_a += 1;
+            let page = list.execute().await.map_err(|_| STORAGE_UNAVAILABLE)?;
+            Ok((
+                page.objects()
+                    .into_iter()
+                    .map(|object| object.key())
+                    .collect(),
+                next_cursor(page.truncated(), page.cursor(), cursor)?,
+            ))
+        })
+        .await;
+        crate::cost::r2(usage);
+        record_usage(env, ctx, usage);
+        result?;
+    }
     let url = req.url().map_err(|_| ApiError::INTERNAL)?;
     let expires = now_ms() / 1_000 + LINK_TTL_SECONDS;
     let files: Vec<Value> = job
@@ -244,6 +272,24 @@ pub(crate) async fn files(
         "files": files,
     }))
     .map_err(|_| ApiError::INTERNAL)
+}
+
+// One prefix listing checks a typical album without issuing a HEAD per track.
+async fn check_job_files(
+    keys: &mut HashSet<String>,
+    mut list_page: impl AsyncFnMut(Option<&str>) -> Result<(Vec<String>, Option<String>), ApiError>,
+) -> Result<(), ApiError> {
+    let mut cursor = None;
+    loop {
+        let (found, next) = list_page(cursor.as_deref()).await?;
+        for key in found {
+            keys.remove(&key);
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        cursor = Some(next.ok_or(FILES_EXPIRED)?);
+    }
 }
 
 /// Stream one stored file. The link must be signed for this key, job and name, and unexpired.
@@ -274,8 +320,7 @@ pub(crate) async fn file(
     if !job.files().any(|file| file.name == name) {
         return Err(ApiError::NOT_FOUND);
     }
-    let unavailable = || ApiError::new(503, "storage_unavailable");
-    let bucket = env.bucket("DOWNLOADS").map_err(|_| unavailable())?;
+    let bucket = env.bucket("DOWNLOADS").map_err(|_| STORAGE_UNAVAILABLE)?;
     let key = object_key(id, name);
     let range = req.headers().get("Range").map_err(|_| ApiError::INTERNAL)?;
     let mut get = bucket.get(&key);
@@ -283,9 +328,9 @@ pub(crate) async fn file(
     let mut usage = R2Usage::default();
     let result = async {
         if let Some(range) = range.as_deref().and_then(FileRange::parse) {
-            let metadata = bucket.head(&key).await.map_err(|_| unavailable())?;
+            let metadata = bucket.head(&key).await.map_err(|_| STORAGE_UNAVAILABLE)?;
             usage.class_b += 1;
-            let metadata = metadata.ok_or(ApiError::NOT_FOUND)?;
+            let metadata = metadata.ok_or(FILES_EXPIRED)?;
             let if_range = req
                 .headers()
                 .get("If-Range")
@@ -315,11 +360,12 @@ pub(crate) async fn file(
                 partial = Some(bytes);
             }
         }
-        let object = get.execute().await.map_err(|_| unavailable())?;
+        let object = get.execute().await.map_err(|_| STORAGE_UNAVAILABLE)?;
         usage.class_b += 1;
-        stored_file_response(object.ok_or(ApiError::NOT_FOUND)?, name, partial)
+        stored_file_response(object.ok_or(FILES_EXPIRED)?, name, partial)
     }
     .await;
+    crate::cost::r2(usage);
     if usage.class_b > 0 {
         record_usage(env, ctx, usage);
     }
@@ -339,7 +385,7 @@ fn stored_file_response(
     // R2 returns metadata alone if the object changed between the HEAD and ranged GET.
     let body = object
         .body()
-        .ok_or_else(|| ApiError::new(503, "storage_unavailable"))?
+        .ok_or(STORAGE_UNAVAILABLE)?
         .response_body()
         .map_err(|_| ApiError::INTERNAL)?;
     let mut response = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
@@ -381,22 +427,19 @@ fn record_usage(env: &Env, ctx: &Context, usage: R2Usage) {
     });
 }
 
-/// Hourly cron: once a day, log yesterday's R2 operations plus current stored objects/bytes.
-pub(crate) async fn daily_report(env: &Env, scheduled_ms: u64) {
-    if !(scheduled_ms / 3_600_000).is_multiple_of(24) {
-        return;
-    }
-    let day = utc_day(scheduled_ms.saturating_sub(86_400_000));
-    let usage: R2Usage = match ledger::call(env, &Command::Report { day: day.clone() }).await {
-        Ok(usage) => usage,
-        Err(error) => {
-            console_log!(
-                "{}",
-                json!({"event": "r2_daily_usage_failed", "error": error.code})
-            );
-            return;
-        }
-    };
+/// Read the previous day's operation totals and scan the current inventory.
+pub(crate) async fn daily_r2_report(
+    env: &Env,
+    day: &str,
+) -> (Option<R2Inventory>, Option<R2Usage>) {
+    let usage = ledger::call(
+        env,
+        &Command::Report {
+            day: day.to_owned(),
+        },
+    )
+    .await
+    .ok();
     let (inventory, lists) = match env.bucket("DOWNLOADS") {
         Ok(bucket) => {
             scan_inventory(async |cursor| {
@@ -405,12 +448,12 @@ pub(crate) async fn daily_report(env: &Env, scheduled_ms: u64) {
                     list = list.cursor(cursor);
                 }
                 let page = list.execute().await.ok()?;
-                let objects = page.objects();
                 Some(InventoryPage {
-                    totals: R2Inventory {
-                        objects: objects.len() as u64,
-                        stored_bytes: objects.iter().map(|object| object.size()).sum(),
-                    },
+                    objects: page
+                        .objects()
+                        .into_iter()
+                        .map(|object| (object.key(), object.size()))
+                        .collect(),
                     truncated: page.truncated(),
                     cursor: page.cursor(),
                 })
@@ -431,11 +474,11 @@ pub(crate) async fn daily_report(env: &Env, scheduled_ms: u64) {
         )
         .await;
     }
-    console_log!("{}", daily_usage_entry(&day, inventory, usage));
+    (inventory, usage)
 }
 
 struct InventoryPage {
-    totals: R2Inventory,
+    objects: Vec<(String, u64)>,
     truncated: bool,
     cursor: Option<String>,
 }
@@ -451,20 +494,29 @@ async fn scan_inventory(
         let Some(page) = list_page(cursor.as_deref()).await else {
             break None;
         };
-        totals.objects += page.totals.objects;
-        totals.stored_bytes += page.totals.stored_bytes;
-        if !page.truncated {
-            break Some(totals);
+        for (key, bytes) in page.objects {
+            totals.record(&key, bytes);
         }
-        let Some(next) = page.cursor.filter(|next| !next.is_empty()) else {
-            break None;
-        };
-        if cursor.as_ref() == Some(&next) {
-            break None;
+        match next_cursor(page.truncated, page.cursor, cursor.as_deref()) {
+            Ok(Some(next)) => cursor = Some(next),
+            Ok(None) => break Some(totals),
+            Err(_) => break None,
         }
-        cursor = Some(next);
     };
     (inventory, lists)
+}
+
+fn next_cursor(
+    truncated: bool,
+    next: Option<String>,
+    current: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if !truncated {
+        return Ok(None);
+    }
+    next.filter(|next| !next.is_empty() && Some(next.as_str()) != current)
+        .map(Some)
+        .ok_or(STORAGE_UNAVAILABLE)
 }
 
 /// An account-wide transfer slot held by a direct download. Release it when the transfer
@@ -525,7 +577,33 @@ const DIRECT_SLOT_WAIT_MS: u64 = 1_000;
 mod tests {
     use super::*;
     use catalog_core::jobs::{hex, Access};
+    use futures_util::FutureExt;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn job_records_with_expired_objects_return_gone() {
+        let track = "jobs/test/track.flac".to_owned();
+        let booklet = "jobs/test/booklet.pdf".to_owned();
+        let found = |last_page: Vec<String>| {
+            let mut keys = HashSet::from([track.clone(), booklet.clone()]);
+            let mut pages = [
+                (None, (vec![track.clone()], Some("second-page".into()))),
+                (Some("second-page"), (last_page, None)),
+            ]
+            .into_iter();
+            check_job_files(&mut keys, async |cursor| {
+                let (expected, page) = pages.next().unwrap();
+                assert_eq!(cursor, expected);
+                Ok(page)
+            })
+            .now_or_never()
+            .unwrap()
+        };
+        assert!(found(vec![booklet.clone()]).is_ok());
+        let expired = found(vec!["jobs/test/another.pdf".into()]).err().unwrap();
+        assert_eq!(expired.status, 410);
+        assert_eq!(expired.body("test-request")["error"], "files_expired");
+    }
 
     #[test]
     fn playlist_jobs_require_the_owner_key_even_among_download_callers() {
@@ -560,10 +638,10 @@ mod inventory_tests {
 
     fn scan_two_pages(second: Option<InventoryPage>) -> (Option<R2Inventory>, u64) {
         let first = InventoryPage {
-            totals: R2Inventory {
-                objects: 2,
-                stored_bytes: 97,
-            },
+            objects: vec![
+                ("jobs/job/track.flac".into(), 90),
+                ("cache/covers/art".into(), 7),
+            ],
             truncated: true,
             cursor: Some("next-page".into()),
         };
@@ -587,12 +665,12 @@ mod inventory_tests {
         for second in [
             None,
             Some(InventoryPage {
-                totals: R2Inventory::default(),
+                objects: Vec::new(),
                 truncated: true,
                 cursor: None,
             }),
             Some(InventoryPage {
-                totals: R2Inventory::default(),
+                objects: Vec::new(),
                 truncated: true,
                 cursor: Some("next-page".into()),
             }),
@@ -600,13 +678,14 @@ mod inventory_tests {
             let (inventory, lists) = scan_two_pages(second);
             assert_eq!(lists, 2);
             assert_eq!(
-                daily_usage_entry("2026-12-03", inventory, usage),
+                catalog_core::jobs::daily_usage_entry("2026-12-03", inventory, Some(usage)),
                 json!({
                     "event": "r2_daily_usage",
                     "day": "2026-12-03",
                     "inventory_complete": false,
                     "objects": null,
                     "stored_bytes": null,
+                    "prefixes": null,
                     "class_a_ops": 12,
                     "class_b_ops": 3,
                     "bytes_written": 52,
@@ -618,16 +697,18 @@ mod inventory_tests {
     #[test]
     fn complete_inventory_aggregates_all_pages() {
         let (inventory, lists) = scan_two_pages(Some(InventoryPage {
-            totals: R2Inventory {
-                objects: 1,
-                stored_bytes: 12,
-            },
+            objects: vec![("tmp/scratch".into(), 12)],
             truncated: false,
             cursor: None,
         }));
         assert_eq!(lists, 2);
-        let totals = inventory.expect("inventory completed");
-        assert_eq!(totals.objects, 3);
-        assert_eq!(totals.stored_bytes, 109);
+        let entry = catalog_core::jobs::daily_usage_entry("2026-12-03", inventory, None);
+        assert_eq!(entry["inventory_complete"], true);
+        assert_eq!(entry["objects"], 3);
+        assert_eq!(entry["stored_bytes"], 109);
+        assert_eq!(entry["prefixes"]["tmp/"]["stored_bytes"], 12);
+        assert_eq!(entry["class_a_ops"], Value::Null);
+        assert_eq!(entry["class_b_ops"], Value::Null);
+        assert_eq!(entry["bytes_written"], Value::Null);
     }
 }

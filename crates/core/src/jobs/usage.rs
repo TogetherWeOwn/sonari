@@ -38,24 +38,64 @@ pub fn utc_day(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Totals from a complete R2 inventory scan.
-#[derive(Default)]
+#[derive(Default, Serialize)]
+struct ObjectTotals {
+    objects: u64,
+    stored_bytes: u64,
+}
+
+/// Object counts and bytes grouped by the bucket's lifecycle prefixes.
+#[derive(Default, Serialize)]
 pub struct R2Inventory {
-    pub objects: u64,
-    pub stored_bytes: u64,
+    #[serde(rename = "tmp/")]
+    tmp: ObjectTotals,
+    #[serde(rename = "cache/")]
+    cache: ObjectTotals,
+    #[serde(rename = "jobs/")]
+    jobs: ObjectTotals,
+    other: ObjectTotals,
+}
+
+impl R2Inventory {
+    pub fn record(&mut self, key: &str, bytes: u64) {
+        let totals = match key.split_once('/').map(|(prefix, _)| prefix) {
+            Some("tmp") => &mut self.tmp,
+            Some("cache") => &mut self.cache,
+            Some("jobs") => &mut self.jobs,
+            _ => &mut self.other,
+        };
+        totals.objects += 1;
+        totals.stored_bytes += bytes;
+    }
+
+    /// Return the object count and stored bytes across all prefixes.
+    pub fn totals(&self) -> (u64, u64) {
+        let (mut objects, mut stored_bytes) = (0, 0);
+        for prefix in [&self.tmp, &self.cache, &self.jobs, &self.other] {
+            objects += prefix.objects;
+            stored_bytes += prefix.stored_bytes;
+        }
+        (objects, stored_bytes)
+    }
 }
 
 /// The daily log line Finance reads.
-pub fn daily_usage_entry(day: &str, inventory: Option<R2Inventory>, usage: R2Usage) -> Value {
+pub fn daily_usage_entry(
+    day: &str,
+    inventory: Option<R2Inventory>,
+    usage: Option<R2Usage>,
+) -> Value {
+    let totals = inventory.as_ref().map(R2Inventory::totals);
     json!({
         "event": "r2_daily_usage",
         "day": day,
         "inventory_complete": inventory.is_some(),
-        "objects": inventory.as_ref().map(|totals| totals.objects),
-        "stored_bytes": inventory.map(|totals| totals.stored_bytes),
-        "class_a_ops": usage.class_a,
-        "class_b_ops": usage.class_b,
-        "bytes_written": usage.bytes_written,
+        "objects": totals.map(|(objects, _)| objects),
+        "stored_bytes": totals.map(|(_, stored_bytes)| stored_bytes),
+        "prefixes": inventory,
+        "class_a_ops": usage.map(|usage| usage.class_a),
+        "class_b_ops": usage.map(|usage| usage.class_b),
+        "bytes_written": usage.map(|usage| usage.bytes_written),
     })
 }
 
@@ -85,17 +125,30 @@ mod tests {
             class_b: 0,
             bytes_written: 5,
         });
-        let entry = daily_usage_entry(
-            "2026-12-02",
-            Some(R2Inventory {
-                objects: 7,
-                stored_bytes: 99,
-            }),
-            usage,
-        );
+        let mut inventory = R2Inventory::default();
+        for (key, bytes) in [("jobs/track", 70), ("cache/covers/art", 20), ("cache", 9)] {
+            inventory.record(key, bytes);
+        }
+        let entry = daily_usage_entry("2026-12-02", Some(inventory), Some(usage));
         assert_eq!(entry["inventory_complete"], true);
-        assert_eq!(entry["objects"], 7);
+        assert_eq!(entry["objects"], 3);
         assert_eq!(entry["stored_bytes"], 99);
+        assert_eq!(
+            entry["prefixes"]["jobs/"],
+            json!({"objects": 1, "stored_bytes": 70})
+        );
+        assert_eq!(
+            entry["prefixes"]["cache/"],
+            json!({"objects": 1, "stored_bytes": 20})
+        );
+        assert_eq!(
+            entry["prefixes"]["tmp/"],
+            json!({"objects": 0, "stored_bytes": 0})
+        );
+        assert_eq!(
+            entry["prefixes"]["other"],
+            json!({"objects": 1, "stored_bytes": 9})
+        );
         assert_eq!(entry["class_a_ops"], 4);
         assert_eq!(entry["bytes_written"], 15);
         assert_eq!(entry["event"], "r2_daily_usage");

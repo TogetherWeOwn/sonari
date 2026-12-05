@@ -160,6 +160,7 @@ async fn open_file(
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
     let fetch = Fetch::Request(request);
+    crate::cost::upstream();
     let send = std::pin::pin!(fetch.send());
     let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_millis(
         FILE_HEADERS_TIMEOUT_MS
