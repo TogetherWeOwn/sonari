@@ -1,0 +1,15 @@
+[advisories]
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Informational. Workers-rs 0.9.0 requires chrono. Remove when the SDK drops it." },
+]
+
+[licenses]
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0"]
+private = { ignore = true }
+
+[bans]
+skip = [
+    { crate = "syn@2.0.119", reason = "Workers-rs uses strum_macros 0.28.0, which requires syn 2 alongside syn 3." },
+]

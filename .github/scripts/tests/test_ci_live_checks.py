@@ -44,3 +44,20 @@ class LiveChecksTest(unittest.TestCase):
             with self.subTest(changes=changes, history=history, subject=subject):
                 with patch.object(ci_live_checks, "git", side_effect=[changes, history, subject]):
                     self.assertEqual(ci_live_checks.needs_live_checks("base", "head"), expected)
+
+    def test_audit_policy_skip_requires_marker_and_no_runtime_changes(self):
+        paths = (
+            ".cargo/audit.toml\0deny.toml\0.github/scripts/ci_live_checks.py\0"
+            ".github/scripts/tests/test_ci_live_checks.py\0"
+        )
+        marker = "chore(deps): define audit policy [skip live qobuz]"
+        for changes, history, subject, expected in (
+            (paths, "head base", marker, False),
+            (paths, "head base", "chore(deps): define audit policy", True),
+            (paths, "head parent", marker, True),
+            (paths + "workers/api/src/lib.rs\0", "head base", marker, True),
+            (".github/scripts/ci_live_checks.py\0", "head base", marker, True),
+        ):
+            with self.subTest(changes=changes, history=history, subject=subject):
+                with patch.object(ci_live_checks, "git", side_effect=[changes, history, subject]):
+                    self.assertEqual(ci_live_checks.needs_live_checks("base", "head"), expected)

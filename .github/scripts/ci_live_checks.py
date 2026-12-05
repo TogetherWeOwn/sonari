@@ -10,6 +10,11 @@ DEPENDENCY_PATHS = {
     "crates/core/Cargo.toml",
     "workers/api/Cargo.toml",
 }
+AUDIT_POLICY_PATHS = {".cargo/audit.toml", "deny.toml"}
+AUDIT_POLICY_SUPPORT_PATHS = {
+    ".github/scripts/ci_live_checks.py",
+    ".github/scripts/tests/test_ci_live_checks.py",
+}
 RELEASE_WORKFLOW_PATHS = {
     ".github/workflows/ci.yml",
     ".github/scripts/ci_live_checks.py",
@@ -34,11 +39,16 @@ def needs_live_checks(before, head):
     if changed and changed <= DEPENDENCY_PATHS:
         return False
 
-    # Reviewed dependency adaptations and release workflow changes can opt out
-    # on a single squash commit while retaining the offline checks.
+    # Reviewed dependency adaptations, audit policy and release workflow changes
+    # can opt out on a single squash commit while retaining the offline checks.
     if ".github/workflows/ci.yml" in changed and changed <= RELEASE_WORKFLOW_PATHS:
         prefix = "ci: "
     elif not changed.isdisjoint(DEPENDENCY_PATHS):
+        prefix = "chore(deps): "
+    elif (
+        changed & AUDIT_POLICY_PATHS
+        and changed <= AUDIT_POLICY_PATHS | AUDIT_POLICY_SUPPORT_PATHS
+    ):
         prefix = "chore(deps): "
     else:
         return True
