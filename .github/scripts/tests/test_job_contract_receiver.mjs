@@ -25,8 +25,9 @@ function callback(attempt, {
   timestamp = Math.floor(Date.now() / 1000),
   primary = signingKey,
   next,
+  summary = job,
 } = {}) {
-  const body = JSON.stringify({ event: "job.finished", job, attempt, sent_at: timestamp });
+  const body = JSON.stringify({ event: "job.finished", job: summary, attempt, sent_at: timestamp });
   const sign = (key) => `sha256=${createHmac("sha256", key).update(body).digest("hex")}`;
   const headers = { "X-Signature": sign(primary), "X-Signature-Timestamp": String(timestamp) };
   if (next) headers["X-Signature-Next"] = sign(next);
@@ -53,9 +54,18 @@ test("receipts attest to a signed 503 and its successful retry", async () => {
     const reply = await receiver.fetch(receipt(attempt, receiptKey), env);
     assert.equal(reply.status, 200);
     const proof = await reply.json();
-    assert.deepEqual(proof, { job: job.id, attempt, status, sent_at: proof.sent_at });
+    assert.deepEqual(proof, { job: job.id, job_status: "done", attempt, status, sent_at: proof.sent_at });
     assert.equal(typeof proof.sent_at, "number");
   }
+});
+
+test("the cancellation receipt records the signed job status", async () => {
+  const env = environment();
+  const summary = { ...job, type: "album", status: "cancelled" };
+  assert.equal((await receiver.fetch(callback(2, { summary }), env)).status, 422);
+  assert.equal((await receiver.fetch(callback(1, { summary }), env)).status, 204);
+  const reply = await receiver.fetch(receipt(1, receiptKey), env);
+  assert.equal((await reply.json()).job_status, "cancelled");
 });
 
 test("a modified body or stale timestamp cannot create a receipt", async () => {

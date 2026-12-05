@@ -99,6 +99,21 @@ pub(crate) enum Command {
         /// SHA-256 (hex) of the reading credential; `None` for internal reads.
         key_sha256: Option<String>,
     },
+    Cancel {
+        id: String,
+        key_sha256: String,
+        label: String,
+    },
+    CanWrite {
+        id: String,
+    },
+    CleanupPending {
+        id: String,
+    },
+    CleanupComplete {
+        id: String,
+        started_at: u64,
+    },
     InstallCanary,
     Acquire {
         id: String,
@@ -182,6 +197,13 @@ pub(crate) enum Command {
 pub(crate) struct Created {
     pub admitted: bool,
     pub in_flight: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Cancelled {
+    pub job: Job,
+    pub changed: bool,
+    pub notify: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -309,6 +331,45 @@ impl DurableObject for JobLedger {
                     .await?
                     .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
                 Response::from_json(&job)
+            }
+            Command::Cancel {
+                id,
+                key_sha256,
+                label,
+            } => {
+                let job = load(&storage, &id).await?.filter(|job| {
+                    job.owned_by(&key_sha256) && super::can_access_kind(&label, job.kind())
+                });
+                let Some(mut job) = job else {
+                    return Response::from_json(&Option::<Cancelled>::None);
+                };
+                let changed = !job.is_terminal();
+                let mut notify = false;
+                if changed {
+                    let mut meta = meta(&storage).await?;
+                    notify = meta.cancel(&mut job, now);
+                    arm(&storage, now).await?;
+                    save(&storage, &job, &meta, None).await?;
+                }
+                Response::from_json(&Some(Cancelled {
+                    job,
+                    changed,
+                    notify,
+                }))
+            }
+            Command::CanWrite { id } => {
+                let can_write = load(&storage, &id).await?.is_some_and(|job| !job.cancelled);
+                Response::from_json(&can_write)
+            }
+            Command::CleanupPending { id } => {
+                Response::from_json(&meta(&storage).await?.cleanup.contains_key(&id))
+            }
+            Command::CleanupComplete { id, started_at } => {
+                let mut meta = meta(&storage).await?;
+                if meta.finish_cleanup(&id, started_at) {
+                    storage.put(META, &meta).await?;
+                }
+                Response::from_json(&())
             }
             Command::UpstreamPace { cooldown } => {
                 let mut next = storage.get(UPSTREAM_NEXT).await?.unwrap_or_default();
@@ -564,11 +625,17 @@ impl DurableObject for JobLedger {
 impl JobLedger {
     async fn sweep(&self, storage: &Storage, now: u64) -> Result<()> {
         let mut meta = meta(storage).await?;
-        if meta.watched().is_empty() {
+        let watched = meta.watched();
+        if watched.is_empty() && meta.cleanup.is_empty() {
             return Ok(());
         }
-        let mut tasks = Vec::new();
-        for id in meta.watched() {
+        let mut tasks: Vec<_> = meta
+            .cleanup
+            .iter()
+            .filter(|&(_, &due)| due <= now)
+            .map(|(id, _)| Task::Cleanup { job: id.clone() })
+            .collect();
+        for id in watched {
             let Some(mut job) = load(storage, &id).await? else {
                 meta.callbacks.retain(|pending| pending != &id);
                 for open in meta.active.values_mut() {
@@ -595,7 +662,7 @@ impl JobLedger {
         }
         meta.active.retain(|_, open| !open.is_empty());
         storage.put(META, &meta).await?;
-        if !meta.watched().is_empty() {
+        if !meta.watched().is_empty() || !meta.cleanup.is_empty() {
             arm(storage, now).await?;
         }
         if !tasks.is_empty() {
@@ -651,7 +718,7 @@ async fn save_transition(
             match job.status() {
                 JobStatus::Done => counts.jobs_succeeded += 1,
                 JobStatus::Partial | JobStatus::Failed => counts.jobs_failed += 1,
-                JobStatus::Running | JobStatus::Queued => {
+                JobStatus::Running | JobStatus::Queued | JobStatus::Cancelled => {
                     unreachable!("finished job has open work")
                 }
             }

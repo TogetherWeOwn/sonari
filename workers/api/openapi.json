@@ -415,6 +415,27 @@
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
         }
+      },
+      "delete": {
+        "operationId": "cancelDownloadJob",
+        "summary": "Cancel an open download job",
+        "description": "Use the same bearer key that created the job. Cancelling queued or running work releases the key's job slot immediately. The job reports cancelled and its file links stop working while the Worker removes its job files in the background. If a callback URL was configured, the Worker sends the signed job.finished event with job.status set to cancelled. A repeat DELETE returns the current cancelled job without scheduling another callback. A job that already finished with another status returns 409.",
+        "x-access": "download",
+        "parameters": [{"$ref": "#/components/parameters/JobId"}],
+        "responses": {
+          "200": {
+            "description": "The job is cancelled.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
       }
     },
     "/v1/jobs/{id}/callback/redeliver": {
@@ -1838,6 +1859,7 @@
                   "invalid_usage_range",
                   "invalid_usage_selector",
                   "job_ledger_unavailable",
+                  "job_not_cancellable",
                   "jobs_in_flight_limit",
                   "key_not_found",
                   "key_registry_unavailable",
@@ -2278,7 +2300,7 @@
         "type": "object",
         "properties": {
           "job": {"type": "string", "format": "uuid"},
-          "status": {"type": "string", "enum": ["queued", "running", "done", "partial", "failed"]},
+          "status": {"type": "string", "enum": ["queued", "running", "done", "partial", "failed", "cancelled"]},
           "expires_at": {"type": "integer", "minimum": 0},
           "files": {
             "type": "array",
@@ -2352,7 +2374,7 @@
           "type": {"type": "string", "enum": ["track", "album", "playlist"]},
           "catalog_id": {"type": "string"},
           "quality": {"type": "integer", "enum": [27, 7, 6, 5]},
-          "status": {"type": "string", "enum": ["queued", "running", "done", "partial", "failed"]},
+          "status": {"type": "string", "enum": ["queued", "running", "done", "partial", "failed", "cancelled"]},
           "created_at_ms": {"type": "integer", "minimum": 0},
           "finished_at_ms": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
           "progress": {
@@ -2961,6 +2983,7 @@
     "invalid_usage_range": {"statuses": [400], "meaning": "Usage dates must be ordered YYYY-MM-DD values in the retained UTC window.", "retryable": false},
     "invalid_usage_selector": {"statuses": [400], "meaning": "Use true or false for all, and omit key when all is true.", "retryable": false},
     "job_ledger_unavailable": {"statuses": [503], "meaning": "The Worker could not access the job ledger.", "retryable": true},
+    "job_not_cancellable": {"statuses": [409], "meaning": "The job has already finished.", "retryable": false},
     "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs.", "retryable": true},
     "key_not_found": {"statuses": [404], "meaning": "No credential or eligible callback policy matches the supplied ID or label.", "retryable": false},
     "key_registry_unavailable": {"statuses": [503], "meaning": "The Worker could not check or update the credential registry.", "retryable": true},

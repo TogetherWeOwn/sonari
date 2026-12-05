@@ -161,6 +161,8 @@ pub struct Job {
     pub touched_at: u64,
     pub finished_at: Option<u64>,
     #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
     pub failure_reason: Option<String>,
     pub callback_url: Option<String>,
     pub callback: Callback,
@@ -181,6 +183,7 @@ pub enum JobStatus {
     Done,
     Partial,
     Failed,
+    Cancelled,
 }
 
 impl Job {
@@ -253,6 +256,7 @@ impl Job {
             created_at: now,
             touched_at: now,
             finished_at: None,
+            cancelled: false,
             failure_reason: None,
             callback_url: request.callback_url.clone(),
             callback: Callback::default(),
@@ -277,6 +281,9 @@ impl Job {
     }
 
     pub fn status(&self) -> JobStatus {
+        if self.cancelled {
+            return JobStatus::Cancelled;
+        }
         if !self.is_terminal() {
             let started = self
                 .tracks
@@ -454,6 +461,9 @@ pub struct Meta {
     pub callbacks: Vec<String>,
     #[serde(default)]
     pub next_transfer_at: u64,
+    /// Cancelled job prefixes to sweep again after any outstanding writes have ended.
+    #[serde(default)]
+    pub cleanup: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -520,6 +530,34 @@ pub struct Reconcile {
 }
 
 impl Meta {
+    /// Cancel open work, returning whether a completion callback was armed.
+    pub fn cancel(&mut self, job: &mut Job, now: u64) -> bool {
+        if job.is_terminal() {
+            return false;
+        }
+        job.cancelled = true;
+        let notify = self.abandon(job, "job_cancelled", now);
+        for track in &mut job.tracks {
+            track.file = None;
+            track.retry_at = 0;
+        }
+        for asset in &mut job.assets {
+            asset.file = None;
+        }
+        // A consumer can already be committing an R2 write. Keep a second sweep scheduled
+        // beyond the queue invocation's 15-minute wall limit, even if the first sweep succeeds.
+        self.cleanup.insert(job.id.clone(), now + LEASE_MS);
+        notify
+    }
+
+    pub fn finish_cleanup(&mut self, id: &str, started_at: u64) -> bool {
+        if self.cleanup.get(id).is_some_and(|&due| started_at >= due) {
+            self.cleanup.remove(id);
+            return true;
+        }
+        false
+    }
+
     /// Stale jobs stop counting against the cap while they await reconciliation.
     pub fn jobs_in_flight(&self, label: &str, now: u64) -> usize {
         self.active
@@ -758,6 +796,9 @@ impl Meta {
         results: Vec<Result<StoredFile, String>>,
         now: u64,
     ) -> bool {
+        if job.cancelled {
+            return false;
+        }
         for (asset, result) in job.assets.iter_mut().zip(results) {
             if asset.state.terminal() {
                 continue;
@@ -970,6 +1011,85 @@ fn seconds_until(time: u64, now: u64) -> u32 {
 mod tests {
     use super::super::{CreateRequest, JobKind, Plan, PlannedTrack};
     use super::*;
+
+    #[test]
+    fn queued_job_cancellation_releases_the_key_cap_once() {
+        let mut job = job("queued", 1, true);
+        job.kind = JobKind::Track;
+        job.assets.clear();
+        let mut meta = Meta::default();
+        assert_eq!(meta.admit(&job, 1, 0), Admission::Admitted);
+        assert_eq!(job.status(), JobStatus::Queued);
+
+        assert!(meta.cancel(&mut job, 1));
+        assert_eq!(job.finished_at, Some(1));
+        assert_eq!(job.status(), JobStatus::Cancelled);
+        assert_eq!(job.summary()["status"], "cancelled");
+        assert_eq!(meta.jobs_in_flight(&job.key, 1), 0);
+        assert_eq!(meta.acquire(&mut job, 0, 1, 1), Acquire::Skip);
+        assert_eq!(meta.claim_callback(&mut job, 1), Claim::Go { token: 1 });
+        let cancelled = job.clone();
+        let index = meta.clone();
+
+        assert!(!meta.cancel(&mut job, 2));
+        assert_eq!(job, cancelled);
+        assert_eq!(meta, index);
+        assert_eq!(
+            meta.record_callback(&mut job, 1, Some(204), 2),
+            CallbackNext::Stop
+        );
+        assert!(!meta.cancel(&mut job, 3));
+        assert_eq!(meta.claim_callback(&mut job, 3), Claim::Drop);
+    }
+
+    #[test]
+    fn running_job_cancellation_disowns_outputs_and_fences_late_writes() {
+        let mut job = job("running", 2, false);
+        let mut meta = Meta::default();
+        assert_eq!(meta.admit(&job, 1, 0), Admission::Admitted);
+        assert_eq!(meta.acquire(&mut job, 0, 1, 0), Acquire::Go { token: 1 });
+        let file = match stored("01-01.flac") {
+            Outcome::Stored(file) => file,
+            _ => unreachable!(),
+        };
+        meta.complete(&mut job, 0, 1, Outcome::Stored(file.clone()), 1);
+        assert_eq!(
+            meta.acquire(&mut job, 1, 1, 2_000),
+            Acquire::Go { token: 2 }
+        );
+        let checkpoint = UploadCheckpoint {
+            file: file.clone(),
+            etag: "etag".into(),
+        };
+        assert!(meta.checkpoint_upload(&mut job, 1, 2, checkpoint.clone(), 2_001));
+
+        assert!(!meta.cancel(&mut job, 2_002)); // No callback was configured.
+        assert_eq!(job.status(), JobStatus::Cancelled);
+        assert_eq!(job.files().count(), 0);
+        assert_eq!(meta.jobs_in_flight(&job.key, 2_002), 0);
+        assert_eq!(meta.in_flight(), 1);
+        assert!(!meta.checkpoint_upload(&mut job, 1, 2, checkpoint, 2_003));
+        assert_eq!(
+            meta.complete(&mut job, 1, 2, Outcome::Stored(file.clone()), 2_003),
+            Completion::default()
+        );
+        assert!(!meta.complete_assets(&mut job, vec![Ok(file)], 2_004));
+        assert_eq!(job.files().count(), 0);
+        assert_eq!(meta.in_flight(), 0);
+        assert!(!meta.finish_cleanup(&job.id, 2_004));
+        assert!(meta.finish_cleanup(&job.id, 2_002 + LEASE_MS));
+    }
+
+    #[test]
+    fn completed_job_is_unchanged_by_cancellation() {
+        let mut job = job("finished", 1, false);
+        let mut meta = Meta::default();
+        meta.abandon(&mut job, "job_stalled", 1);
+        let finished = job.clone();
+        assert!(!meta.cancel(&mut job, 2));
+        assert_eq!(job, finished);
+        assert!(meta.cleanup.is_empty());
+    }
 
     fn job(id: &str, tracks: u32, callback: bool) -> Job {
         let request = CreateRequest {

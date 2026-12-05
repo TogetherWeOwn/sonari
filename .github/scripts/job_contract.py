@@ -313,12 +313,64 @@ def signed_file(api, key, owner, job):
     api.request("expired signed link", f"{path}?{query}", key, (403,), error="link_invalid_or_expired")
 
 
+def cancel_album(api, owner, key, album_request, receiver):
+    job_id = start(api, key, {**album_request, "callback_url": f"{receiver.base}/callback"})
+    path = f"/v1/jobs/{job_id}"
+    api.request("another download key cannot cancel", path, owner, (404,),
+                method="DELETE", error="not_found")
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        state, _ = api.request("wait for a partial album", f"{path}/files", key, (200,), quiet=True)
+        require(state.get("status") in ("queued", "running"), "album finished before cancellation")
+        if state.get("files"):
+            break
+        time.sleep(2)
+    else:
+        raise ContractError("album had no file to remove before cancellation")
+    file = urlsplit(state["files"][0]["url"])
+    require(file.scheme == "https" and file.netloc == api.host
+            and file.path.startswith(f"{path}/files/"), "invalid partial file link")
+
+    cancelled, _ = api.request("cancel running album", path, key, (200,), method="DELETE")
+    require(cancelled.get("status") == "cancelled" and type(cancelled.get("finished_at_ms")) is int,
+            "cancellation did not return a terminal job")
+    repeated, _ = api.request("repeat cancellation", path, key, (200,), method="DELETE")
+    require(repeated.get("status") == "cancelled" and
+            repeated.get("finished_at_ms") == cancelled["finished_at_ms"],
+            "repeat cancellation changed the terminal state")
+    api.request("cancelled file link", f"{file.path}?{file.query}", key, (404,), error="not_found")
+    files, _ = api.request("files after cancellation", f"{path}/files", key, (200,))
+    require(files.get("status") == "cancelled" and files.get("files") == [],
+            "cancelled job still advertises files")
+    return job_id
+
+
+def verify_cancellation(api, key, receiver, receipt_key, job_id):
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        job, _ = api.request("poll cancelled job", f"/v1/jobs/{job_id}", key, (200,), quiet=True)
+        objects, _ = receiver.request("check cancelled R2 prefix", f"/job-objects/{job_id}",
+                                      receipt_key, (200,), quiet=True)
+        delivery = obj(job.get("callback"))
+        require(job.get("status") == "cancelled", "cancelled job changed status")
+        if delivery.get("status") == "delivered" and objects.get("empty") is True:
+            require(delivery.get("attempts") == 1, "cancellation scheduled another callback")
+            receipt, _ = receiver.request("signed cancellation receipt", f"/receipts/{job_id}/1",
+                                          receipt_key, (200,))
+            require(receipt.get("job") == job_id and receipt.get("job_status") == "cancelled"
+                    and receipt.get("status") == 204, "receiver did not verify cancellation")
+            return
+        time.sleep(POLL_SECONDS)
+    raise ContractError("cancelled job callback or R2 cleanup did not finish")
+
+
 def run(api, owner, key, receiver, receipt_key, revoke):
     track = fixture(api, key, "isrc", ISRC)
     album = fixture(api, key, "upc", UPC)
     track_request = {"type": "track", "id": track["track_id"], "quality": 6,
                      "callback_url": f"{receiver.base}/callback"}
-    album_id = start(api, key, {"type": "album", "id": album["album"]["id"], "quality": 6})
+    album_request = {"type": "album", "id": album["album"]["id"], "quality": 6}
+    album_id = start(api, key, album_request)
     api.request("second job while album runs", "/v1/jobs", key, (429,), payload=track_request,
                 error="jobs_in_flight_limit")
     album_job = poll(api, key, album_id)
@@ -326,7 +378,12 @@ def run(api, owner, key, receiver, receipt_key, revoke):
             "album job did not contain the matched release")
     signed_file(api, key, owner, album_job)
 
+    api.request("completed job cannot be cancelled", f"/v1/jobs/{album_id}", key, (409,),
+                method="DELETE", error="job_not_cancellable")
+    cancelled_id = cancel_album(api, owner, key, album_request, receiver)
+    # The replacement is admitted before waiting for R2 cleanup or the callback.
     track_id = start(api, key, track_request)
+    verify_cancellation(api, key, receiver, receipt_key, cancelled_id)
     track_job = poll(api, key, track_id, callback=True)
     require(len(track_job["tracks"]) == 1 and obj(track_job["tracks"][0]).get("isrc") == ISRC,
             "track job did not contain the matched recording")
