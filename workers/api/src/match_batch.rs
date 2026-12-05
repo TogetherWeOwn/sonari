@@ -185,6 +185,18 @@ mod tests {
                 json!({"artist":" Björk ", "title":"Jóga [Clean]"}),
                 "artist=Bj%C3%B6rk&title=J%C3%B3ga+%5BClean%5D",
             ),
+            (
+                json!({"isrc":"USSM19900543", "limit":1, "duration":1, "explicit":true}),
+                "isrc=USSM19900543&limit=1&duration=1&explicit=true",
+            ),
+            (
+                json!({"upc":"0886443927087", "limit":50, "duration":u32::MAX, "explicit":false}),
+                "upc=886443927087&limit=50&duration=4294967295&explicit=false",
+            ),
+            (
+                json!({"artist":"Björk", "title":"Jóga [Clean]", "explicit":true}),
+                "artist=Bj%C3%B6rk&title=J%C3%B3ga+%5BClean%5D&explicit=true",
+            ),
         ] {
             let batch = batch(json!([item]));
             let get = url(&format!("/v1/match?{query}"));
@@ -192,12 +204,75 @@ mod tests {
             let key = batch.lookups.keys().next().unwrap();
             assert_eq!(*key, lookup.cache_key(&get, &CALLER));
             assert_ne!(*key, lookup.cache_key(&get, &[2; 32]));
-            let get = url(&format!("/v1/match?{query}&limit=11"));
-            assert_ne!(
-                *key,
-                Lookup::parse(&get).ok().unwrap().cache_key(&get, &CALLER)
-            );
         }
+    }
+
+    #[test]
+    fn coalesces_equivalent_options_and_keeps_distinct_options_separate() {
+        let batch = batch(json!([
+            {"artist":"Björk","title":"Jóga [Clean]"},
+            {"artist":"Björk","title":"Jóga [Clean]","limit":10,"explicit":false},
+            {"artist":"Björk","title":"Jóga [Clean]","limit":1},
+            {"artist":"Björk","title":"Jóga [Clean]","duration":305},
+            {"artist":"Björk","title":"Jóga [Clean]","duration":306},
+            {"artist":"Björk","title":"Jóga [Clean]","explicit":true}
+        ]));
+        assert!(batch.positions.iter().all(Result::is_ok));
+        assert_eq!(batch.lookups.len(), 5);
+        assert_eq!(
+            batch.positions[0].as_ref().ok(),
+            batch.positions[1].as_ref().ok()
+        );
+    }
+
+    #[test]
+    fn invalid_options_return_non_retryable_item_errors_without_resolving() {
+        let cases = [
+            ("limit", vec![json!(0), json!(51)], "invalid_pagination"),
+            (
+                "duration",
+                vec![json!(0), json!(4294967296u64)],
+                "invalid_duration",
+            ),
+            (
+                "explicit",
+                vec![json!(0), json!(1), json!("false"), Value::Null],
+                "invalid_explicit",
+            ),
+        ];
+        let mut inputs = vec![json!({"isrc": "USSM19900543", "limit": 1})];
+        let mut expected = vec![json!({"items": []})];
+        for (option, mut values, code) in cases {
+            if option != "explicit" {
+                values.extend([json!(-1), json!(1.5), json!("1"), json!(true), Value::Null]);
+            }
+            for value in values {
+                let mut item = json!({"isrc": "USSM19900543"});
+                item[option] = value;
+                inputs.push(item);
+                expected.push(json!({"error": {"code": code, "retryable": false}}));
+            }
+        }
+        for item in [
+            json!({"limit": 1}),
+            json!({"isrc": "USSM19900543", "title": null, "limit": 1}),
+            json!({"isrc": "USSM19900543", "upc": "886443927087", "duration": 360}),
+            json!({"isrc": "USSM19900543", "limit": 1, "other": true}),
+        ] {
+            inputs.push(item);
+            expected.push(json!({"error": {"code": "invalid_match_query", "retryable": false}}));
+        }
+        let calls = Cell::new(0);
+        let result = pin!(batch(json!(inputs)).resolve(1, |_, _| {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(json!({"items": []})))
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            result.poll(&mut cx),
+            Poll::Ready(json!({"items": expected}))
+        );
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

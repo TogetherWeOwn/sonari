@@ -1061,7 +1061,7 @@
       "post": {
         "operationId": "matchTracksBatch",
         "summary": "Find candidate catalog tracks for up to 50 lookups",
-        "description": "Supply 1 to 50 lookups in items. The response has one entry per input in the same order, including duplicates. A successful entry contains up to 10 candidates, as in GET /v1/match with default options. No candidates is a success with an empty items array. Failed lookups include the standard error details and share the response request ID. Use the original input position to retry only retryable lookups, waiting at least retry_after_seconds if supplied. The request accepts up to 96 KiB of JSON.",
+        "description": "Supply 1 to 50 lookups in items. Each lookup can set limit, duration and explicit with the same defaults and ranking as GET /v1/match. The response has one entry per input in the same order, including duplicates. No candidates is a success with an empty items array. Failed lookups, including invalid options, include the standard error details and share the response request ID. Use the original input position to retry only retryable lookups, waiting at least retry_after_seconds if supplied. The request accepts up to 96 KiB of JSON.",
         "x-access": "catalog",
         "requestBody": {
           "required": true,
@@ -2589,27 +2589,29 @@
         "required": ["albums", "tracks", "artists"]
       },
       "MatchBatchLookup": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "isrc": {"type": "string", "description": "Track ISRC. Case and hyphens are ignored."},
+          "upc": {"type": "string", "description": "12 or 13 digits, or 14 digits starting with zero."},
+          "artist": {"type": "string", "minLength": 1, "description": "Up to 128 UTF-8 bytes after trimming."},
+          "title": {"type": "string", "minLength": 1, "description": "Up to 128 UTF-8 bytes after trimming."},
+          "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10, "description": "Maximum candidates returned."},
+          "duration": {"type": "integer", "minimum": 1, "maximum": 4294967295, "description": "Expected track duration in seconds."},
+          "explicit": {"type": "boolean", "description": "Prefer explicit (true) or clean (false) versions. If omitted, the title may imply a preference."}
+        },
         "oneOf": [
           {
-            "type": "object",
-            "additionalProperties": false,
             "required": ["isrc"],
-            "properties": {"isrc": {"type": "string", "description": "Track ISRC. Case and hyphens are ignored."}}
+            "properties": {"upc": false, "artist": false, "title": false}
           },
           {
-            "type": "object",
-            "additionalProperties": false,
             "required": ["upc"],
-            "properties": {"upc": {"type": "string", "description": "12 or 13 digits, or 14 digits starting with zero."}}
+            "properties": {"isrc": false, "artist": false, "title": false}
           },
           {
-            "type": "object",
-            "additionalProperties": false,
             "required": ["artist", "title"],
-            "properties": {
-              "artist": {"type": "string", "minLength": 1, "description": "Up to 128 UTF-8 bytes after trimming."},
-              "title": {"type": "string", "minLength": 1, "description": "Up to 128 UTF-8 bytes after trimming."}
-            }
+            "properties": {"isrc": false, "upc": false}
           }
         ]
       },
@@ -2653,9 +2655,12 @@
                 "type": "string",
                 "enum": [
                   "internal_error",
+                  "invalid_duration",
+                  "invalid_explicit",
                   "invalid_identifier",
                   "invalid_isrc",
                   "invalid_match_query",
+                  "invalid_pagination",
                   "invalid_search_query",
                   "invalid_upc",
                   "job_ledger_unavailable",
