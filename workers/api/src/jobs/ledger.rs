@@ -394,6 +394,7 @@ impl DurableObject for JobLedger {
                 label,
                 max_jobs_in_flight,
             } => {
+                let _guard = self.creating.lock().await;
                 let job = load(&storage, &id).await?.filter(|job| {
                     job.owned_by(&key_sha256) && super::can_access_kind(&label, job.kind())
                 });
@@ -705,7 +706,7 @@ impl JobLedger {
                 let batch = job_batch(&existing)?;
                 batch_entry(&batch, &key.storage_key, &record)?;
                 storage.put_multiple_raw(batch).await?;
-                record.mirror(storage, &self.env, key).await?;
+                record.mirror(storage, &self.env, key, false).await?;
             }
             return Ok(Created::Existing(Box::new(existing)));
         }
@@ -728,7 +729,7 @@ impl JobLedger {
         }
         storage.put_multiple_raw(batch).await?;
         if let Some((key, record)) = replay.as_ref().zip(record.as_mut()) {
-            record.mirror(storage, &self.env, key).await?;
+            record.mirror(storage, &self.env, key, false).await?;
         }
         Ok(Created::New)
     }

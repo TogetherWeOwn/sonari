@@ -1,9 +1,14 @@
-"""Verify dedupe against a disposable Worker built with load-fixtures."""
+"""Verify dedupe against a disposable Worker built with load-fixtures.
 
+Set DEDUPE_BASE_URL, TEST_SITE_SHA, DEDUPE_OWNER_API_KEY, DEDUPE_OTHER_API_KEY,
+CLOUDFLARE_ACCOUNT_ID and DEDUPE_OBSERVABILITY_TOKEN for a fresh fixture site.
+"""
+
+import os
 import time
 from urllib.parse import urlsplit
 
-from job_contract import JOB_ID, poll, require, signed_file, start
+from job_contract import Client, ContractError, JOB_ID, poll, require, signed_file, start
 from load_test import simultaneous
 from test_site_sweep import CF, http
 
@@ -54,8 +59,17 @@ def exercise(api, owner, other, measure):
     )
     require(original["id"] == alias["id"] and alias["status"] in ("queued", "running"),
             "concurrent UPC aliases did not reuse an active job")
-    poll(api, owner, original["id"])
+    album = poll(api, owner, original["id"])
     measure("after_album_aliases", 5)
+
+    full_request = {**ALBUM, "id": album["catalog_id"]}
+    subset_request = {**full_request, "track_ids": [album["tracks"][0]["track_id"]]}
+    subset_id = start(api, owner, subset_request)
+    require(subset_id != album["id"], "album subset reused the full job")
+    poll(api, owner, subset_id)
+    require(start(api, owner, subset_request) == subset_id, "stored album subset created a new job")
+    require(start(api, owner, full_request) == album["id"], "full album reused a subset")
+    measure("after_album_subset", 5)
 
     different_format = start(api, owner, {**TRACK, "quality": 7})
     require(different_format != job_id, "a different requested format reused the job")
@@ -63,11 +77,15 @@ def exercise(api, owner, other, measure):
     measure("after_other_format", 6)
 
 
-def meter(api, account, token):
-    script = urlsplit(api.base).hostname.split(".")[0]
+def meter(api, account, token, sha):
+    endpoint = urlsplit(api.base)
+    require(endpoint.scheme == "https" and endpoint.netloc == endpoint.hostname
+            and endpoint.hostname.startswith("ts-") and endpoint.hostname.endswith(".workers.dev"),
+            "proof requires a disposable workers.dev site")
+    script = endpoint.hostname.split(".")[0]
     health, _ = api.request("verify synthetic upstream", "/health", None, (200,))
-    require(api.host.endswith(".workers.dev") and script.startswith("ts-")
-            and health.get("upstream") == "load-fixtures", "proof requires a disposable fixture site")
+    require(health.get("commit") == sha and health.get("upstream") == "load-fixtures",
+            "unexpected fixture build or upstream")
     start_ms = time.time_ns() // 1_000_000
 
     def count(event, end_ms):
@@ -84,7 +102,7 @@ def meter(api, account, token):
         require(status == 200 and body.get("success") is True,
                 f"Workers Observability query failed (HTTP {status})")
         rows = body["result"]["calculations"]
-        counts = [int(group["value"]) for row in rows for group in row["aggregates"]]
+        counts = [int(group["value"] or 0) for row in rows for group in row["aggregates"]]
         return sum(counts)
 
     def measure(phase, expected):
@@ -102,3 +120,21 @@ def meter(api, account, token):
         require(signed == audio == expected, f"unexpected upstream fetch count for {phase}")
 
     return measure
+
+
+def main():
+    api = Client(os.environ["DEDUPE_BASE_URL"])
+    owner = os.environ["DEDUPE_OWNER_API_KEY"]
+    measure = meter(api, os.environ["CLOUDFLARE_ACCOUNT_ID"],
+                    os.environ["DEDUPE_OBSERVABILITY_TOKEN"], os.environ["TEST_SITE_SHA"])
+    schema, _ = api.request("read deployed OpenAPI", "/v1/openapi.json", owner, (200,))
+    api.error_codes = schema.get("x-error-codes", {})
+    exercise(api, owner, os.environ["DEDUPE_OTHER_API_KEY"], measure)
+    print("job dedupe contract passed", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ContractError as error:
+        raise SystemExit(str(error)) from None
