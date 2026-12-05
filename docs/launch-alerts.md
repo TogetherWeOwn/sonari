@@ -12,7 +12,9 @@ and queue names in the reviewed Wrangler configuration.
 | Per-key HTTP 429 | Workers Logs status 429 grouped by configured key label. | At least 20 for any one key in the window. |
 
 HTTP metrics use a 15-minute window ending two minutes before the check to give
-telemetry time to arrive. Edge analytics are adaptive counts. The minimum
+telemetry time to arrive. Edge analytics are adaptive counts covering direct
+requests, Worker fetches and Cloudflare-to-Cloudflare requests to the hostname.
+The minimum
 5xx count filters isolated failures during quiet periods. Ten minutes leaves
 room for paced queue transfers while surfacing a stalled backlog. Twenty 429s
 for a single key flags repeated throttling beyond a small burst. Thresholds

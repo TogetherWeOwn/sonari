@@ -28,7 +28,8 @@ THRESHOLDS = {
 STATUS_QUERY = """query($zone: String!, $host: String!, $start: Time!, $end: Time!) {
   viewer { zones(filter: {zoneTag: $zone}) {
     httpRequestsAdaptiveGroups(limit: 600, filter: {
-      clientRequestHTTPHost: $host, requestSource: "eyeball",
+      clientRequestHTTPHost: $host,
+      requestSource_in: ["eyeball", "edgeWorkerFetch", "orangeToOrange"],
       datetime_geq: $start, datetime_lt: $end
     }) { count dimensions { edgeResponseStatus } }
   } }
