@@ -22,7 +22,8 @@ permissions:
 
 concurrency:
   # Retain queued main pushes so each successful build can stage its own SHA.
-  # PR runs use separate groups here and supersede each other in Rust checks.
+  # Rust checks is the only job that runs on a PR. It cancels stale PR work
+  # separately because queue: max cannot be combined with cancellation.
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
   queue: max
 
@@ -32,7 +33,7 @@ jobs:
     name: Rust checks
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.workflow }}-rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      group: ${{ github.workflow }}-rust-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     outputs:
       worker_artifact: ${{ steps.package.outputs.artifact-id }}
@@ -41,7 +42,22 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          fetch-depth: ${{ github.event_name == 'push' && '0' || (github.event_name == 'pull_request' && '2' || '1') }}
+      - name: Select PR checks
+        id: scope
+        if: github.event_name == 'pull_request'
+        run: |
+          # Compare the checked-out merge result to its first parent (the PR base).
+          # Disable rename detection so moving a build input to docs still runs CI.
+          if git diff --quiet --no-ext-diff --no-renames HEAD^1 HEAD -- . \
+            ':(exclude)AGENTS.md' ':(exclude,glob)docs/**/*.md'; then
+            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+            echo 'Documentation only. Skipping build and test steps.'
+          fi
+          if git diff --quiet --no-ext-diff --no-renames HEAD^1 HEAD -- \
+            Cargo.toml Cargo.lock .cargo crates/core .github/scripts/tag_conformance.py .github/workflows/ci.yml; then
+            echo 'tag_conformance=false' >> "$GITHUB_OUTPUT"
+          fi
       - name: Select live Qobuz checks
         id: live-checks
         if: github.ref == 'refs/heads/main'
@@ -58,30 +74,53 @@ jobs:
       - name: No own TLS client (PQC)
         run: python3 .github/scripts/pqc_check.py static
       - name: Test deployment scripts
+        if: steps.scope.outputs.docs_only != 'true'
         run: python3 -m unittest discover -s .github/scripts/tests
       - name: Test callback receiver
+        if: steps.scope.outputs.docs_only != 'true'
         run: node --test .github/scripts/tests/test_job_contract_receiver.mjs
       - name: Set up Rust
+        if: steps.scope.outputs.docs_only != 'true'
         run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
       - name: Format
+        if: steps.scope.outputs.docs_only != 'true'
         run: cargo +stable fmt --all --check
+      - name: Restore Cargo downloads on PRs
+        id: cargo-cache
+        if: steps.scope.outputs.docs_only != 'true' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cargo/registry/cache
+          key: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          # Main test-site runs can build PR code. Release builds fetch dependencies directly.
+          lookup-only: ${{ github.event_name == 'push' }}
       - name: Lint
+        if: steps.scope.outputs.docs_only != 'true'
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
+        if: steps.scope.outputs.docs_only != 'true'
         run: cargo +stable test --workspace --locked
       - name: Verify streamed audio tags with standard readers
+        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.tag_conformance != 'false'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg flac python3-mutagen
           /usr/bin/python3 .github/scripts/tag_conformance.py
       - name: Build Worker
+        if: steps.scope.outputs.docs_only != 'true' && steps.live-checks.outputs.enabled != 'true'
         run: cargo +stable build -p catalog-api-worker --release --target wasm32-unknown-unknown --locked
       - name: Package Worker
         if: steps.live-checks.outputs.enabled == 'true'
         working-directory: workers/api
         run: |
           cargo +stable install worker-build --version 0.9.0 --locked
-          RUSTUP_TOOLCHAIN=stable worker-build --release
+          RUSTUP_TOOLCHAIN=stable worker-build --release . -- --locked
+      - name: Save Cargo downloads
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cargo/registry/cache
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - name: Save Worker package
         id: package
         if: steps.live-checks.outputs.enabled == 'true'
