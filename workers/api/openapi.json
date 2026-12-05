@@ -1429,6 +1429,7 @@
               "invalid_json",
               "invalid_library_type",
               "invalid_match_query",
+              "invalid_max_retries",
               "invalid_pagination",
               "invalid_quality",
               "invalid_request_url",
@@ -1890,7 +1891,13 @@
             "default": 27,
             "description": "Maximum quality. 27 or 7 asks for high-resolution FLAC, 6 for CD-quality FLAC, and 5 for MP3."
           },
-          "callback_url": {"anyOf": [{"type": "string", "format": "uri"}, {"type": "null"}]}
+          "callback_url": {"anyOf": [{"type": "string", "format": "uri"}, {"type": "null"}]},
+          "max_retries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 6,
+            "description": "Optional shared ceiling on extra track transfer attempts and automatic callback retries. Asset errors are recorded after the first processing attempt when this value is set."
+          }
         },
         "additionalProperties": false,
         "required": ["type", "id"]
@@ -2422,6 +2429,7 @@
       "statuses": [400],
       "meaning": "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together."
     },
+    "invalid_max_retries": {"statuses": [400], "meaning": "The job retry ceiling must be an integer from zero through six."},
     "invalid_pagination": {
       "statuses": [400],
       "meaning": "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed."
