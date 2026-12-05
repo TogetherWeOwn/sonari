@@ -5,8 +5,8 @@
 //! whose queue messages were lost.
 
 use catalog_core::jobs::{
-    utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, Meta, Outcome, R2Usage,
-    StoredFile, UploadCheckpoint,
+    utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
+    R2Usage, StoredFile, UploadCheckpoint,
 };
 use std::time::Duration;
 
@@ -20,13 +20,13 @@ use worker::{
 };
 
 use super::{consumer::Task, cover};
-use crate::{now_ms, ApiError};
+use crate::{cost::Traffic, now_ms, ApiError};
 
 const META: &str = "meta";
 const UPSTREAM_NEXT: &str = "upstream-next";
 const OBJECT: &str = "ledger";
 /// Job records stay readable as long as their R2 objects live.
-const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+pub(crate) const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// Reconciliation cadence while any job or callback is open.
 const ALARM_MS: u64 = 10 * 60 * 1_000;
 
@@ -38,16 +38,47 @@ pub(crate) struct UsageKey {
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct KeyCounts {
     requests_today: u64,
     jobs_today: u64,
+    jobs_succeeded: u64,
+    jobs_failed: u64,
+    traffic: Traffic,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct KeyTraffic {
+    hash: String,
+    at_ms: u64,
+    traffic: Traffic,
+}
+
+impl KeyTraffic {
+    pub fn from_job(job: &Job, at_ms: u64, traffic: Traffic) -> Option<Self> {
+        (!job.key_sha256.is_empty() && traffic != Traffic::default()).then(|| Self {
+            hash: job.key_sha256.clone(),
+            at_ms,
+            traffic,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct DailyUsage {
+    day: String,
+    jobs_started: u64,
+    jobs_succeeded: u64,
+    jobs_failed: u64,
+    #[serde(flatten)]
+    traffic: Traffic,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct UsageSnapshot {
     pub jobs_in_flight: usize,
-    #[serde(flatten)]
-    counts: KeyCounts,
+    requests_today: u64,
+    jobs_today: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -89,11 +120,15 @@ pub(crate) enum Command {
         token: u64,
         outcome: Outcome,
         usage: R2Usage,
+        #[serde(default)]
+        key_traffic: Option<KeyTraffic>,
     },
     Assets {
         id: String,
         results: Vec<std::result::Result<StoredFile, String>>,
         usage: R2Usage,
+        #[serde(default)]
+        key_traffic: Option<KeyTraffic>,
     },
     Abandon {
         id: String,
@@ -113,6 +148,8 @@ pub(crate) enum Command {
     },
     Usage {
         usage: R2Usage,
+        #[serde(default)]
+        key_traffic: Option<KeyTraffic>,
     },
     KeyRequest {
         hash: String,
@@ -120,6 +157,12 @@ pub(crate) enum Command {
         at_ms: u64,
         /// When nonempty, read these credentials in the same command that counts the request.
         read: Vec<UsageKey>,
+        #[serde(default)]
+        traffic: Traffic,
+    },
+    KeyHistory {
+        keys: Vec<UsageKey>,
+        days: Vec<String>,
     },
     /// Take an account-wide transfer slot for a direct download.
     Slot {
@@ -290,6 +333,7 @@ impl DurableObject for JobLedger {
                     });
                 };
                 let mut meta = meta(&storage).await?;
+                let already_finished = job.finished_at.is_some();
                 let acquired = meta.acquire(&mut job, track, max_concurrency, now);
                 let mut notify = false;
                 let token = match acquired {
@@ -299,7 +343,7 @@ impl DurableObject for JobLedger {
                     }
                     Acquire::Exhausted => {
                         notify = meta.exhaust_track(&mut job, track, now);
-                        save(&storage, &job, &meta, None).await?;
+                        save_transition(&storage, &job, &meta, already_finished).await?;
                         None
                     }
                     Acquire::Wait | Acquire::Later(_) | Acquire::Skip => None,
@@ -334,16 +378,22 @@ impl DurableObject for JobLedger {
                 token,
                 outcome,
                 usage,
+                key_traffic,
             } => {
-                add_usage(&storage, usage, now).await?;
+                add_usage(&storage, usage, key_traffic, now).await?;
                 let completion = update(&storage, &id, Completion::default(), |meta, job| {
                     meta.complete(job, track, token, outcome, now)
                 })
                 .await?;
                 Response::from_json(&completion)
             }
-            Command::Assets { id, results, usage } => {
-                add_usage(&storage, usage, now).await?;
+            Command::Assets {
+                id,
+                results,
+                usage,
+                key_traffic,
+            } => {
+                add_usage(&storage, usage, key_traffic, now).await?;
                 let notify = update(&storage, &id, false, |meta, job| {
                     meta.complete_assets(job, results, now)
                 })
@@ -419,15 +469,21 @@ impl DurableObject for JobLedger {
                 storage.put(META, &meta).await?;
                 Response::from_json(&json!({}))
             }
-            Command::Usage { usage } => {
-                add_usage(&storage, usage, now).await?;
+            Command::Usage { usage, key_traffic } => {
+                add_usage(&storage, usage, key_traffic, now).await?;
                 Response::from_json(&json!({}))
             }
-            Command::KeyRequest { hash, at_ms, read } => {
+            Command::KeyRequest {
+                hash,
+                at_ms,
+                read,
+                traffic,
+            } => {
                 let day = utc_day(at_ms);
                 let key = key_usage_key(&day, &hash);
                 let mut counts = key_counts(&storage, &key).await?;
                 counts.requests_today += 1;
+                counts.traffic.add(traffic);
                 storage.put(&key, counts).await?;
                 let mut snapshots = Vec::with_capacity(read.len());
                 if !read.is_empty() {
@@ -440,11 +496,45 @@ impl DurableObject for JobLedger {
                         };
                         snapshots.push(UsageSnapshot {
                             jobs_in_flight: meta.jobs_in_flight(&target.label, now),
-                            counts,
+                            requests_today: counts.requests_today,
+                            jobs_today: counts.jobs_today,
                         });
                     }
                 }
                 Response::from_json(&UsageReport { day, snapshots })
+            }
+            Command::KeyHistory { keys, days } => {
+                let mut history = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let names: Vec<_> = days
+                        .iter()
+                        .map(|day| key_usage_key(day, &key.hash))
+                        .collect();
+                    let stored = storage
+                        .get_multiple(names.iter().map(String::as_str).collect())
+                        .await?;
+                    let daily = days
+                        .iter()
+                        .zip(names)
+                        .map(|(day, name)| {
+                            let value = stored.get(&JsValue::from_str(&name));
+                            let counts: KeyCounts = if value.is_undefined() {
+                                KeyCounts::default()
+                            } else {
+                                serde_wasm_bindgen::from_value(value)?
+                            };
+                            Ok(DailyUsage {
+                                day: day.clone(),
+                                jobs_started: counts.jobs_today,
+                                jobs_succeeded: counts.jobs_succeeded,
+                                jobs_failed: counts.jobs_failed,
+                                traffic: counts.traffic,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    history.push(daily);
+                }
+                Response::from_json(&history)
             }
             Command::Report { day } => {
                 let usage: R2Usage = storage.get(&usage_key(&day)).await?.unwrap_or_default();
@@ -480,13 +570,11 @@ impl JobLedger {
                 }
                 continue;
             };
+            let already_finished = job.finished_at.is_some();
             let plan = meta.reconcile(&mut job, now);
-            if !plan.tracks.is_empty()
-                || plan.assets
-                || plan.callback
-                || job.finished_at == Some(now)
-            {
-                save(storage, &job, &meta, None).await?;
+            let just_finished = !already_finished && job.finished_at.is_some();
+            if !plan.tracks.is_empty() || plan.assets || plan.callback || just_finished {
+                save_transition(storage, &job, &meta, already_finished).await?;
             }
             tasks.extend(plan.tracks.into_iter().map(|track| Task::Track {
                 job: id.clone(),
@@ -526,11 +614,12 @@ async fn update<T>(
         return Ok(missing);
     };
     let mut meta = meta(storage).await?;
+    let already_finished = job.finished_at.is_some();
     let result = change(&mut meta, &mut job);
     if !meta.watched().is_empty() {
         arm(storage, now_ms()).await?;
     }
-    save(storage, &job, &meta, None).await?;
+    save_transition(storage, &job, &meta, already_finished).await?;
     Ok(result)
 }
 
@@ -542,12 +631,37 @@ async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
     storage.get(&job_key(id)).await
 }
 
-/// Write a job, the shared index and (on admission) the daily count in one batch.
+/// Count the first terminal transition on its UTC day, atomically with the job.
+async fn save_transition(
+    storage: &Storage,
+    job: &Job,
+    meta: &Meta,
+    already_finished: bool,
+) -> Result<()> {
+    let count = match job.finished_at {
+        Some(at) if !already_finished && !job.key_sha256.is_empty() => {
+            let key = key_usage_key(&utc_day(at), &job.key_sha256);
+            let mut counts = key_counts(storage, &key).await?;
+            match job.status() {
+                JobStatus::Done => counts.jobs_succeeded += 1,
+                JobStatus::Partial | JobStatus::Failed => counts.jobs_failed += 1,
+                JobStatus::Running | JobStatus::Queued => {
+                    unreachable!("finished job has open work")
+                }
+            }
+            Some((key, counts))
+        }
+        _ => None,
+    };
+    save(storage, job, meta, count).await
+}
+
+/// Write a job, the shared index and any daily count in one batch.
 async fn save(
     storage: &Storage,
     job: &Job,
     meta: &Meta,
-    admission_count: Option<(String, KeyCounts)>,
+    count: Option<(String, KeyCounts)>,
 ) -> Result<()> {
     let batch = js_sys::Object::new();
     for (key, value) in [
@@ -556,7 +670,7 @@ async fn save(
     ] {
         js_sys::Reflect::set(&batch, &JsValue::from_str(&key), &value)?;
     }
-    if let Some((key, counts)) = admission_count {
+    if let Some((key, counts)) = count {
         js_sys::Reflect::set(
             &batch,
             &JsValue::from_str(&key),
@@ -584,14 +698,30 @@ fn needs_alarm(due_ms: Option<i64>, now: u64) -> bool {
     due_ms.is_none_or(|due| due > latest)
 }
 
-async fn add_usage(storage: &Storage, usage: R2Usage, now: u64) -> Result<()> {
-    if usage.is_empty() {
-        return Ok(());
+async fn add_usage(
+    storage: &Storage,
+    usage: R2Usage,
+    key_traffic: Option<KeyTraffic>,
+    now: u64,
+) -> Result<()> {
+    if !usage.is_empty() {
+        let key = usage_key(&utc_day(now));
+        let mut total: R2Usage = storage.get(&key).await?.unwrap_or_default();
+        total.add(usage);
+        storage.put(&key, total).await?;
     }
-    let key = usage_key(&utc_day(now));
-    let mut total: R2Usage = storage.get(&key).await?.unwrap_or_default();
-    total.add(usage);
-    storage.put(&key, total).await
+    if let Some(KeyTraffic {
+        hash,
+        at_ms,
+        traffic,
+    }) = key_traffic
+    {
+        let key = key_usage_key(&utc_day(at_ms), &hash);
+        let mut counts = key_counts(storage, &key).await?;
+        counts.traffic.add(traffic);
+        storage.put(&key, counts).await?;
+    }
+    Ok(())
 }
 
 /// Drop job records and day counters past retention.
@@ -648,6 +778,17 @@ async fn key_counts(storage: &Storage, key: &str) -> Result<KeyCounts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preexisting_daily_counts_keep_job_starts() {
+        let counts: KeyCounts =
+            serde_json::from_value(json!({"requests_today": 7, "jobs_today": 2})).unwrap();
+        assert_eq!(counts.requests_today, 7);
+        assert_eq!(counts.jobs_today, 2);
+        assert_eq!(counts.jobs_succeeded, 0);
+        assert_eq!(counts.jobs_failed, 0);
+        assert!(counts.traffic == Traffic::default());
+    }
 
     #[test]
     fn alarms_are_rearmed_when_missing_or_beyond_one_cadence() {

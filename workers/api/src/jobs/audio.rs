@@ -200,7 +200,9 @@ async fn get_or_fill<T>(
     mut read: impl AsyncFnMut(&mut R2Usage) -> Result<Option<T>, SourceError>,
     fill: impl AsyncFnOnce(&mut R2Usage) -> Result<(), SourceError>,
 ) -> Result<T, SourceError> {
-    if let Some(track) = read(usage).await? {
+    let cached = read(usage).await?;
+    crate::cost::cache(cached.is_some());
+    if let Some(track) = cached {
         return Ok(track);
     }
     fill(usage).await?;

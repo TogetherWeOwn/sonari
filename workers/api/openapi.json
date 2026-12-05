@@ -541,6 +541,35 @@
         }
       }
     },
+    "/v1/usage": {
+      "get": {
+        "operationId": "getDailyUsage",
+        "summary": "Read daily usage by API key",
+        "description": "Returns inclusive UTC days, oldest first, within today and the preceding 30 days. Omit both dates for today. Omit from to start on to, or omit to to end today. Days without recorded activity return zeros. Traffic from in-progress requests can take time to appear.",
+        "x-access": "any-key",
+        "parameters": [
+          {"name": "from", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "to", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "key", "in": "query", "description": "Defaults to the calling key. The owner can specify another configured key label.", "schema": {"type": "string"}},
+          {"name": "all", "in": "query", "description": "Set to true as the owner to include all configured keys, including revoked service keys. Omit key when using all=true.", "schema": {"type": "boolean", "default": false}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Daily usage for the requested credentials.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MeteredUsage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
     "/v1/keys/self": {
       "get": {
         "operationId": "getOwnKeyUsage",
@@ -1465,6 +1494,8 @@
               "invalid_search_query",
               "invalid_search_type",
               "invalid_upc",
+              "invalid_usage_range",
+              "invalid_usage_selector",
               "job_ledger_unavailable",
               "jobs_in_flight_limit",
               "length_required",
@@ -2055,6 +2086,37 @@
         "properties": {"id": {"type": ["string", "null"]}, "name": {"type": ["string", "null"]}},
         "required": ["id", "name"]
       },
+      "MeteredUsage": {
+        "type": "object",
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["label", "days"],
+              "properties": {
+                "label": {"type": "string"},
+                "days": {"type": "array", "items": {"$ref": "#/components/schemas/DailyMeteredUsage"}}
+              }
+            }
+          }
+        }
+      },
+      "DailyMeteredUsage": {
+        "type": "object",
+        "required": ["day", "jobs_started", "jobs_succeeded", "jobs_failed", "r2_bytes_served", "upstream_calls", "cache_hits", "cache_misses"],
+        "properties": {
+          "day": {"type": "string", "format": "date"},
+          "jobs_started": {"type": "integer", "minimum": 0, "description": "Jobs admitted on this UTC date."},
+          "jobs_succeeded": {"type": "integer", "minimum": 0, "description": "Jobs reaching done on this UTC date."},
+          "jobs_failed": {"type": "integer", "minimum": 0, "description": "Jobs reaching failed or partial on this UTC date."},
+          "r2_bytes_served": {"type": "integer", "minimum": 0, "description": "Payload lengths of successful file responses, including the selected length of a 206 response. A disconnected client may receive less."},
+          "upstream_calls": {"type": "integer", "minimum": 0, "description": "Music-store requests attempted for the key, including retries, request-triggered credential refresh and CDN downloads during a job."},
+          "cache_hits": {"type": "integer", "minimum": 0, "description": "Catalog response and job audio, cover, or booklet cache hits attributed to the key."},
+          "cache_misses": {"type": "integer", "minimum": 0, "description": "Catalog response and job audio, cover, or booklet cache misses attributed to the key."}
+        }
+      },
       "KeyUsage": {
         "type": "object",
         "required": ["label", "scopes", "max_jobs_in_flight", "revoked", "jobs_in_flight", "requests_today", "jobs_today"],
@@ -2514,6 +2576,8 @@
     },
     "invalid_search_type": {"statuses": [400], "meaning": "The requested search result type is not supported."},
     "invalid_upc": {"statuses": [400], "meaning": "The value is not a supported UPC, EAN or GTIN."},
+    "invalid_usage_range": {"statuses": [400], "meaning": "Usage dates must be ordered YYYY-MM-DD values in the retained UTC window."},
+    "invalid_usage_selector": {"statuses": [400], "meaning": "Use true or false for all, and omit key when all is true."},
     "job_ledger_unavailable": {"statuses": [503], "meaning": "The Worker could not access the job ledger."},
     "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs."},
     "length_required": {"statuses": [411], "meaning": "A valid Content-Length header is required for job creation."},

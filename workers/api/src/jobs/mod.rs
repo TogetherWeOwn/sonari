@@ -453,13 +453,21 @@ fn stored_file_response(
             .set(header, &value)
             .map_err(|_| ApiError::INTERNAL)?;
     }
+    crate::cost::file_bytes(length);
     Ok(response)
 }
 
 fn record_usage(env: &Env, ctx: &Context, usage: R2Usage) {
     let env = env.clone();
     ctx.wait_until(async move {
-        let _: Result<Value, _> = ledger::call(&env, &Command::Usage { usage }).await;
+        let _: Result<Value, _> = ledger::call(
+            &env,
+            &Command::Usage {
+                usage,
+                key_traffic: None,
+            },
+        )
+        .await;
     });
 }
 
@@ -502,6 +510,7 @@ pub(crate) async fn daily_r2_report(
         let _: Result<Value, _> = ledger::call(
             env,
             &Command::Usage {
+                key_traffic: None,
                 usage: R2Usage {
                     class_a: lists,
                     ..R2Usage::default()

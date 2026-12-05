@@ -3,6 +3,7 @@ use std::future::{poll_fn, Future};
 use std::pin::pin;
 
 use catalog_core::jobs::R2Usage;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 mod report;
@@ -11,10 +12,25 @@ pub(crate) use report::daily;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Activity {
-    upstream_calls: u64,
-    cache_lookups: u64,
-    cache_hits: u64,
+    pub(crate) traffic: Traffic,
     r2: R2Usage,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Traffic {
+    pub upstream_calls: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub r2_bytes_served: u64,
+}
+
+impl Traffic {
+    pub fn add(&mut self, other: Self) {
+        self.upstream_calls += other.upstream_calls;
+        self.cache_hits += other.cache_hits;
+        self.cache_misses += other.cache_misses;
+        self.r2_bytes_served += other.r2_bytes_served;
+    }
 }
 
 thread_local! {
@@ -33,6 +49,12 @@ pub(crate) async fn measure<F: Future>(future: F) -> (F::Output, Activity) {
         result
     })
     .await;
+    // Queue deliveries can measure part of their work for attribution while
+    // preserving the totals of the enclosing invocation.
+    record(|parent| {
+        parent.traffic.add(activity.traffic);
+        parent.r2.add(activity.r2);
+    });
     (output, activity)
 }
 
@@ -48,14 +70,18 @@ pub(crate) fn upstream() {
 }
 
 pub(crate) fn upstream_calls(calls: u8) {
-    record(|activity| activity.upstream_calls += u64::from(calls));
+    record(|activity| activity.traffic.upstream_calls += u64::from(calls));
 }
 
 pub(crate) fn cache(hit: bool) {
     record(|activity| {
-        activity.cache_lookups += 1;
-        activity.cache_hits += u64::from(hit);
+        activity.traffic.cache_hits += u64::from(hit);
+        activity.traffic.cache_misses += u64::from(!hit);
     });
+}
+
+pub(crate) fn file_bytes(bytes: u64) {
+    record(|activity| activity.traffic.r2_bytes_served += bytes);
 }
 
 pub(crate) fn r2(usage: R2Usage) {
@@ -65,9 +91,9 @@ pub(crate) fn r2(usage: R2Usage) {
 impl Activity {
     pub(crate) fn fields(self) -> Value {
         json!({
-            "upstream_calls": self.upstream_calls,
-            "cache_lookups": self.cache_lookups,
-            "cache_hits": self.cache_hits,
+            "upstream_calls": self.traffic.upstream_calls,
+            "cache_lookups": self.traffic.cache_hits + self.traffic.cache_misses,
+            "cache_hits": self.traffic.cache_hits,
             "r2_class_a_ops": self.r2.class_a,
             "r2_class_b_ops": self.r2.class_b,
             "r2_bytes_written": self.r2.bytes_written,
@@ -87,6 +113,30 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
+
+    #[test]
+    fn nested_activity_adds_to_invocation_totals() {
+        let mut invocation = pin!(measure(async {
+            cache(false);
+            let (_, work) = measure(async {
+                cache(true);
+                upstream();
+                file_bytes(16);
+            })
+            .await;
+            work.traffic
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready((work, invocation)) = invocation.as_mut().poll(&mut cx) else {
+            panic!("test future suspended");
+        };
+        assert_eq!(work.cache_hits, 1);
+        assert_eq!(work.cache_misses, 0);
+        assert_eq!(invocation.traffic.cache_hits, 1);
+        assert_eq!(invocation.traffic.cache_misses, 1);
+        assert_eq!(invocation.traffic.upstream_calls, 1);
+        assert_eq!(invocation.traffic.r2_bytes_served, 16);
+    }
 
     #[test]
     fn interleaved_invocations_keep_their_own_counters() {
