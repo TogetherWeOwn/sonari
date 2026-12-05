@@ -14,6 +14,8 @@ pub use signing::*;
 pub use upload::*;
 pub use usage::*;
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,6 +42,7 @@ pub struct CreateRequest {
     pub quality: u8,
     pub callback_url: Option<String>,
     pub max_retries: Option<u32>,
+    pub track_ids: Option<BTreeSet<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +53,7 @@ pub enum CreateError {
     InvalidJson,
     InvalidQuality,
     InvalidMaxRetries,
+    InvalidTrackIds,
     UnknownField,
 }
 
@@ -60,7 +64,7 @@ impl CreateRequest {
         if object.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "type" | "id" | "quality" | "callback_url" | "max_retries"
+                "type" | "id" | "quality" | "callback_url" | "max_retries" | "track_ids"
             )
         }) {
             return Err(CreateError::UnknownField);
@@ -113,12 +117,44 @@ impl CreateRequest {
                     .ok_or(CreateError::InvalidMaxRetries)?,
             ),
         };
+        let track_ids = object
+            .get("track_ids")
+            .map(|value| {
+                let items = value
+                    .as_array()
+                    .filter(|items| {
+                        kind == JobKind::Album && (1..=MAX_TRACKS).contains(&items.len())
+                    })
+                    .ok_or(CreateError::InvalidTrackIds)?;
+                let ids = items
+                    .iter()
+                    .map(|id| {
+                        id.as_u64()
+                            .or_else(|| {
+                                let id = id.as_str()?;
+                                id.bytes()
+                                    .all(|byte| byte.is_ascii_digit())
+                                    .then_some(id)?
+                                    .parse()
+                                    .ok()
+                            })
+                            .filter(|&id| id > 0)
+                            .ok_or(CreateError::InvalidTrackIds)
+                    })
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                if ids.len() != items.len() {
+                    return Err(CreateError::InvalidTrackIds);
+                }
+                Ok(ids)
+            })
+            .transpose()?;
         Ok(Self {
             kind,
             id,
             quality,
             callback_url,
             max_retries,
+            track_ids,
         })
     }
 }
@@ -148,11 +184,16 @@ pub enum PlanError {
     PlaylistHasNoTracks,
     PlaylistTooLarge,
     PlaylistTrackUnavailable,
+    TrackNotInAlbum,
     TrackUnavailable,
 }
 
 /// Build a job plan from normalised catalog JSON with all playlist pages already joined.
-pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, PlanError> {
+pub fn plan(
+    kind: JobKind,
+    object: &Value,
+    track_ids: Option<&BTreeSet<u64>>,
+) -> Result<Plan, PlanError> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
     let planned = |track: &Value| -> Option<PlannedTrack> {
         let track_id = match &track["id"] {
@@ -179,10 +220,32 @@ pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, PlanError> {
                 .as_array()
                 .ok_or(PlanError::AlbumHasNoTracks)?;
             let total = page["total"].as_u64().unwrap_or(items.len() as u64);
-            if total > items.len() as u64 || items.len() > MAX_TRACKS {
+            let truncated = total > items.len() as u64;
+            let tracks = if let Some(ids) = track_ids {
+                let mut missing = ids.clone();
+                let selected: Vec<_> = items
+                    .iter()
+                    .filter_map(planned)
+                    .filter(|track| {
+                        track
+                            .track_id
+                            .parse::<u64>()
+                            .is_ok_and(|id| missing.remove(&id))
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(if truncated {
+                        PlanError::AlbumTooLarge
+                    } else {
+                        PlanError::TrackNotInAlbum
+                    });
+                }
+                selected
+            } else if truncated || items.len() > MAX_TRACKS {
                 return Err(PlanError::AlbumTooLarge);
-            }
-            let tracks: Vec<_> = items.iter().filter_map(planned).collect();
+            } else {
+                items.iter().filter_map(planned).collect()
+            };
             if tracks.is_empty() {
                 return Err(PlanError::AlbumHasNoTracks);
             }
@@ -341,7 +404,7 @@ mod tests {
                 {"id": 12, "title": "Two", "disc_number": 2, "track_number": 1}
             ]}
         });
-        let plan = plan(JobKind::Album, &album).unwrap();
+        let plan = plan(JobKind::Album, &album, None).unwrap();
         assert_eq!(plan.upc.as_deref(), Some("0035100000000"));
         assert_eq!(plan.tracks.len(), 2);
         assert_eq!(plan.tracks[1].track_id, "12");
@@ -367,15 +430,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn partial_album_requires_distinct_album_tracks_and_keeps_release_order() {
+        let album = json!({"tracks": {"total": 3, "items": [
+            {"id": 11, "disc_number": 1, "track_number": 2},
+            {"id": 12, "disc_number": 2, "track_number": 3},
+            {"id": 13, "disc_number": 2, "track_number": 4}
+        ]}});
+        let request =
+            CreateRequest::parse(br#"{"type":"album","id":"a1","track_ids":["13",11]}"#).unwrap();
+        let partial = plan(request.kind, &album, request.track_ids.as_ref()).unwrap();
+        assert_eq!(
+            partial
+                .tracks
+                .iter()
+                .map(|track| (track.track_id.as_str(), track.disc, track.number))
+                .collect::<Vec<_>>(),
+            [("11", 1, 2), ("13", 2, 4)]
+        );
+        assert_eq!(
+            plan(JobKind::Album, &album, Some(&BTreeSet::from([11, 99]))),
+            Err(PlanError::TrackNotInAlbum)
+        );
+        for body in [
+            br#"{"type":"album","id":"a1","track_ids":[]}"#.as_slice(),
+            br#"{"type":"album","id":"a1","track_ids":null}"#,
+            br#"{"type":"album","id":"a1","track_ids":[11,"011"]}"#,
+            br#"{"type":"album","id":"a1","track_ids":["+11"]}"#,
+            br#"{"type":"album","id":"a1","track_ids":[0]}"#,
+            br#"{"type":"track","id":"11","track_ids":[11]}"#,
+            br#"{"type":"playlist","id":"11","track_ids":[11]}"#,
+        ] {
+            assert_eq!(
+                CreateRequest::parse(body),
+                Err(CreateError::InvalidTrackIds)
+            );
+        }
+    }
+
     fn plan_error(value: &Value) -> PlanError {
-        plan(JobKind::Album, value).unwrap_err()
+        plan(JobKind::Album, value, None).unwrap_err()
     }
 
     #[test]
     fn track_plan_uses_album_upc() {
         let track = json!({"id": "5", "title": "T", "upc": "0035100000001", "track_number": 3,
             "cover": {"large": "https://images.example/c_600.jpg"}});
-        let plan = plan(JobKind::Track, &track).unwrap();
+        let plan = plan(JobKind::Track, &track, None).unwrap();
         assert_eq!(plan.tracks[0].number, 3);
         assert_eq!(plan.upc.as_deref(), Some("0035100000001"));
         assert_eq!(plan.assets.len(), 1);

@@ -157,6 +157,12 @@ pub struct Job {
     pub title: Option<String>,
     pub upc: Option<String>,
     pub created_at: u64,
+    /// Started time of the current retry. Creation time remains the public job's identity.
+    #[serde(default)]
+    pub retry_started_at: Option<u64>,
+    /// After cancellation, write to a fresh prefix while the old prefix is swept.
+    #[serde(default)]
+    pub output_id: Option<String>,
     /// Last ledger activity; reconciliation resends work for jobs that stall.
     pub touched_at: u64,
     pub finished_at: Option<u64>,
@@ -254,6 +260,8 @@ impl Job {
             title: plan.title,
             upc: plan.upc,
             created_at: now,
+            retry_started_at: None,
+            output_id: None,
             touched_at: now,
             finished_at: None,
             cancelled: false,
@@ -273,6 +281,14 @@ impl Job {
         } else {
             self.kind
         }
+    }
+
+    pub fn output_id(&self) -> &str {
+        self.output_id.as_deref().unwrap_or(&self.id)
+    }
+
+    pub fn started_at(&self) -> u64 {
+        self.retry_started_at.unwrap_or(self.created_at)
     }
 
     pub fn is_terminal(&self) -> bool {
@@ -443,6 +459,8 @@ pub struct Lease {
     pub audio_key: Option<String>,
     #[serde(default)]
     recover_only: bool,
+    #[serde(default)]
+    discarded: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -470,6 +488,14 @@ pub struct Meta {
 pub enum Admission {
     Admitted,
     Busy { in_flight: usize },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Retry {
+    Started(Vec<usize>),
+    InProgress,
+    NotRetryable,
+    Busy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -546,7 +572,8 @@ impl Meta {
         }
         // A consumer can already be committing an R2 write. Keep a second sweep scheduled
         // beyond the queue invocation's 15-minute wall limit, even if the first sweep succeeds.
-        self.cleanup.insert(job.id.clone(), now + LEASE_MS);
+        self.cleanup
+            .insert(job.output_id().to_owned(), now + LEASE_MS);
         notify
     }
 
@@ -581,6 +608,61 @@ impl Meta {
                 since: now,
             });
         Admission::Admitted
+    }
+
+    /// Reopen only unsuccessful tracks and reserve the key's slot in the same transition.
+    pub fn retry(
+        &mut self,
+        job: &mut Job,
+        max_jobs_in_flight: u32,
+        output_id: String,
+        now: u64,
+    ) -> Retry {
+        if job.finished_at.is_none() {
+            return if job.retry_started_at.is_some() {
+                Retry::InProgress
+            } else {
+                Retry::NotRetryable
+            };
+        }
+        let tracks: Vec<_> = job
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, track)| (track.state == TaskState::Failed).then_some(index))
+            .collect();
+        if tracks.is_empty() {
+            return Retry::NotRetryable;
+        }
+        if self.admit(job, max_jobs_in_flight, now) != Admission::Admitted {
+            return Retry::Busy;
+        }
+        if job.cancelled {
+            job.output_id = Some(output_id);
+        }
+        for &index in &tracks {
+            let track = &mut job.tracks[index];
+            track.state = TaskState::Queued;
+            track.attempts = 0;
+            track.retry_at = 0;
+            track.retry_count = 0;
+            track.last_error_code = None;
+            track.error = None;
+            track.upload = None;
+        }
+        // Old deliveries retain their account slots until they end, but cannot commit a result.
+        for lease in self.leases.iter_mut().filter(|lease| lease.job == job.id) {
+            lease.discarded = true;
+        }
+        self.callbacks.retain(|id| id != &job.id);
+        job.callback = Callback::default();
+        job.finished_at = None;
+        job.cancelled = false;
+        job.failure_reason = None;
+        job.retries_used = 0;
+        job.retry_started_at = Some(now);
+        job.touched_at = now;
+        Retry::Started(tracks)
     }
 
     pub fn in_flight(&self) -> usize {
@@ -657,6 +739,7 @@ impl Meta {
             token,
             audio_key,
             recover_only: recover,
+            discarded: false,
         });
         if recover {
             Acquire::Recover { token }
@@ -675,7 +758,7 @@ impl Meta {
     ) -> bool {
         if !self
             .live_lease(&job.id, index, now)
-            .is_some_and(|lease| lease.token == token && !lease.recover_only)
+            .is_some_and(|lease| lease.token == token && !lease.recover_only && !lease.discarded)
         {
             return false;
         }
@@ -708,6 +791,7 @@ impl Meta {
             token,
             audio_key: None,
             recover_only: false,
+            discarded: false,
         });
         Some(token)
     }
@@ -738,6 +822,9 @@ impl Meta {
             return Completion::default();
         };
         let lease = self.leases.remove(position);
+        if lease.discarded {
+            return Completion::default();
+        }
         let Some(task) = job.tracks.get_mut(index) else {
             return Completion::default();
         };
@@ -932,7 +1019,7 @@ impl Meta {
     pub fn reconcile(&mut self, job: &mut Job, now: u64) -> Reconcile {
         let mut plan = Reconcile::default();
         if job.finished_at.is_none() {
-            if now.saturating_sub(job.created_at) >= STALE_JOB_MS {
+            if now.saturating_sub(job.started_at()) >= STALE_JOB_MS {
                 plan.callback = self.abandon(job, "job_stalled", now);
                 return plan;
             }
@@ -1011,6 +1098,97 @@ fn seconds_until(time: u64, now: u64) -> u32 {
 mod tests {
     use super::super::{CreateRequest, JobKind, Plan, PlannedTrack};
     use super::*;
+
+    #[test]
+    fn retry_reopens_only_failed_tracks_and_uses_one_key_slot() {
+        let mut job = job("partial", 2, true);
+        let mut meta = Meta::default();
+        assert_eq!(meta.admit(&job, 1, 0), Admission::Admitted);
+        assert_eq!(
+            meta.retry(&mut job, 1, "unused".into(), 1),
+            Retry::NotRetryable
+        );
+        let token = go(&mut meta, &mut job, 0, 0);
+        meta.complete(&mut job, 0, token, stored("01-01.flac"), 1);
+        meta.complete_assets(&mut job, cover(), 1);
+        let token = go(&mut meta, &mut job, 1, 2_000);
+        meta.complete(&mut job, 1, token, failure(false), 2_001);
+        assert_eq!(job.status(), JobStatus::Partial);
+        let Claim::Go { token: callback } = meta.claim_callback(&mut job, 2_001) else {
+            panic!("expected completion callback");
+        };
+        let mut other = job.clone();
+        other.id = "other".into();
+        assert_eq!(meta.admit(&other, 1, 2_002), Admission::Admitted);
+        let before = job.clone();
+        assert_eq!(meta.retry(&mut job, 1, "unused".into(), 2_002), Retry::Busy);
+        assert_eq!(job, before);
+        let now = STALE_JOB_MS + 2_002;
+        assert_eq!(
+            meta.retry(&mut job, 1, "unused".into(), now),
+            Retry::Started(vec![1])
+        );
+        assert_eq!(
+            meta.retry(&mut job, 1, "unused".into(), now),
+            Retry::InProgress
+        );
+        assert_eq!(meta.jobs_in_flight(&job.key, now), 1);
+        assert_eq!(job.tracks[0], before.tracks[0]);
+        assert_eq!(job.assets, before.assets);
+        assert_eq!(job.tracks[1].attempts, 0);
+        assert_eq!(job.tracks[1].error, None);
+        assert_eq!(job.failure_reason, None);
+        assert_eq!(job.finished_at, None);
+        assert_eq!(meta.reconcile(&mut job, now + 1), Reconcile::default());
+        assert_eq!(
+            meta.record_callback(&mut job, callback, Some(204), now),
+            CallbackNext::Stop
+        );
+        let token = go(&mut meta, &mut job, 1, now);
+        assert!(
+            meta.complete(&mut job, 1, token, stored("01-02.flac"), now + 1)
+                .notify
+        );
+        assert_eq!(job.status(), JobStatus::Done);
+        assert_eq!(job.files().count(), 3);
+        assert_eq!(
+            meta.retry(&mut job, 1, "unused".into(), now + 2),
+            Retry::NotRetryable
+        );
+    }
+
+    #[test]
+    fn cancelled_retry_isolated_from_cleanup_and_old_lease() {
+        let mut job = job("cancelled", 2, false);
+        let mut meta = Meta::default();
+        assert_eq!(meta.admit(&job, 1, 0), Admission::Admitted);
+        let done = go(&mut meta, &mut job, 0, 0);
+        meta.complete(&mut job, 0, done, stored("01-01.flac"), 1);
+        let cancelled = go(&mut meta, &mut job, 1, 2_000);
+        meta.cancel(&mut job, 2_001);
+        assert_eq!(job.files().count(), 0);
+
+        assert_eq!(
+            meta.retry(&mut job, 1, "fresh".into(), 2_002),
+            Retry::Started(vec![1])
+        );
+        assert_eq!(job.output_id(), "fresh");
+        assert!(meta.cleanup.contains_key("cancelled"));
+        assert!(!meta.cleanup.contains_key(job.output_id()));
+        assert_eq!(meta.acquire(&mut job, 1, 1, 4_000), Acquire::Wait);
+        meta.complete(&mut job, 1, cancelled, stored("stale.flac"), 4_001);
+        assert_eq!(job.tracks[1].state, TaskState::Queued);
+        assert_eq!(job.files().count(), 0);
+        let new = go(&mut meta, &mut job, 1, 4_002);
+        meta.complete(&mut job, 1, new, stored("01-02.flac"), 4_003);
+        assert_eq!(job.status(), JobStatus::Done);
+        assert_eq!(
+            job.files()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>(),
+            ["01-02.flac"]
+        );
+    }
 
     #[test]
     fn queued_job_cancellation_releases_the_key_cap_once() {
@@ -1098,6 +1276,7 @@ mod tests {
             quality: 27,
             callback_url: callback.then(|| "https://hooks.example/done".into()),
             max_retries: None,
+            track_ids: None,
         };
         let plan = Plan {
             title: Some("Synthetic".into()),
@@ -1756,6 +1935,7 @@ mod tests {
             quality: 27,
             callback_url: None,
             max_retries: None,
+            track_ids: None,
         };
         let track = |number| PlannedTrack {
             track_id: "1".into(),

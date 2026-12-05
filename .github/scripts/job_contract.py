@@ -317,8 +317,10 @@ def signed_file(api, key, owner, job):
     api.request("expired signed link", f"{path}?{query}", key, (403,), error="link_invalid_or_expired")
 
 
-def cancel_album(api, owner, key, album_request, receiver):
-    job_id = start(api, key, {**album_request, "callback_url": f"{receiver.base}/callback"})
+def cancel_album(api, owner, key, album_request, receiver=None):
+    if receiver:
+        album_request = {**album_request, "callback_url": f"{receiver.base}/callback"}
+    job_id = start(api, key, album_request)
     path = f"/v1/jobs/{job_id}"
     api.request("another download key cannot cancel", path, owner, (404,),
                 method="DELETE", error="not_found")
@@ -347,6 +349,51 @@ def cancel_album(api, owner, key, album_request, receiver):
     require(files.get("status") == "cancelled" and files.get("files") == [],
             "cancelled job still advertises files")
     return job_id
+
+
+def verify_partial_album_and_retry(api, owner, key, album_request, full):
+    selected = full["tracks"][-1]
+    request = {**album_request, "track_ids": [selected["track_id"]]}
+    api.request("foreign album track", "/v1/jobs", key, (422,),
+                payload={**request, "track_ids": [selected["track_id"], "18446744073709551615"]},
+                error="track_not_in_album")
+    api.request("empty album track selection", "/v1/jobs", key, (400,),
+                payload={**request, "track_ids": []}, error="invalid_track_ids")
+    partial = poll(api, key, start(api, key, request))
+    require(len(partial["tracks"]) == 1 and
+            all(partial["tracks"][0][field] == selected[field]
+                for field in ("track_id", "disc_number", "track_number")),
+            "partial job did not preserve the selected track")
+    saved = full["progress"]["bytes"] - partial["progress"]["bytes"]
+    require(saved > 0, "partial album did not save stored job bytes")
+    signed_file(api, key, owner, partial)
+    print(f"partial album R2 job bytes full={full['progress']['bytes']} "
+          f"partial={partial['progress']['bytes']} saved={saved}", flush=True)
+
+    api.request("retry fully completed job", f"/v1/jobs/{partial['id']}/retry", key, (409,),
+                method="POST", error="job_not_retryable")
+    cancelled_id = cancel_album(api, owner, key, album_request)
+    path = f"/v1/jobs/{cancelled_id}"
+    closed, _ = api.request("read cancelled tracks", path, key, (200,))
+    api.request("anonymous retry", f"{path}/retry", None, (403,),
+                method="POST", error="forbidden")
+    api.request("another download key cannot retry", f"{path}/retry", owner, (404,),
+                method="POST", error="not_found")
+    accepted, _ = api.request("retry cancelled tracks", f"{path}/retry", key, (202,), method="POST")
+    require(accepted["id"] == cancelled_id and accepted["finished_at_ms"] is None,
+            "retry did not reopen the same job")
+    retried = poll(api, key, cancelled_id)
+    files, _ = api.request("list retried files", f"{path}/files", key, (200,))
+    new_files = []
+    for before, after in zip(closed["tracks"], retried["tracks"], strict=True):
+        require(before["track_id"] == after["track_id"], "retry changed track order")
+        if before["status"] == "done":
+            require(after == before, "retry changed a completed track")
+        else:
+            require(after["status"] == "done" and after["file"], "retry did not recover a track")
+            new_files.append(after["file"])
+    require(new_files and sorted(new_files) == sorted(file["name"] for file in files["files"]),
+            "file listing differs from the recovered tracks")
 
 
 def verify_cancellation(api, key, receiver, receipt_key, job_id):
@@ -457,6 +504,7 @@ def run(api, owner, key, receiver, receipt_key, revoke):
     api.request("delivered callback cannot be redelivered", redeliver_path, key, (409,),
                 payload={}, error="callback_not_redeliverable")
 
+    verify_partial_album_and_retry(api, owner, key, album_request, album_job)
     revoke()
     path = f"/v1/match?isrc={ISRC}"
     wait_for_status(api, "revoked service key", path, key, 401, error="unauthorized")

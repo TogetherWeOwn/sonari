@@ -359,7 +359,7 @@
       "post": {
         "operationId": "createDownloadJob",
         "summary": "Create a track, album or playlist download job",
-        "description": "Poll the returned job ID for completion. Album and playlist jobs are limited to 200 tracks. Playlist jobs require the owner key. A callback is optional and its URL must be allowlisted for this key.",
+        "description": "Poll the returned job ID for completion. Album and playlist jobs are limited to 200 tracks per job. Specify track_ids to download only those tracks from an album in release order, with the same cover and booklets. A track outside the album returns 422 when the catalog provides its full track list. Playlist jobs require the owner key. A callback is optional and its URL must be allowlisted for this key.",
         "x-access": "download",
         "parameters": [
           {
@@ -367,7 +367,7 @@
             "in": "header",
             "required": true,
             "description": "Length of the JSON body in bytes.",
-            "schema": {"type": "integer", "minimum": 0, "maximum": 4096}
+            "schema": {"type": "integer", "minimum": 0, "maximum": 8192}
           }
         ],
         "requestBody": {
@@ -481,6 +481,29 @@
         }
       }
     },
+    "/v1/jobs/{id}/retry": {
+      "post": {
+        "operationId": "retryDownloadJob",
+        "summary": "Retry failed or cancelled tracks",
+        "description": "Use the same bearer key that created the job. A finished job with failed or cancelled tracks reopens under its existing ID and uses one in-flight job slot. The selected tracks receive a fresh attempt budget. Assets and completed tracks are left out of the retry. Files removed by cancellation remain unavailable. A duplicate request while the retry is active returns the current job without enqueuing extra work. A job that is still in its first run or has no tracks to retry returns 409. Reopening supersedes any pending callback. The next completion can send a new job.finished callback for the same ID.",
+        "x-access": "download",
+        "parameters": [{"$ref": "#/components/parameters/JobId"}],
+        "responses": {
+          "202": {
+            "description": "Current job detail for the accepted or already-running retry.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
     "/v1/jobs/{id}/callback/redeliver": {
       "post": {
         "operationId": "redeliverJobCallback",
@@ -506,7 +529,7 @@
       "get": {
         "operationId": "listDownloadJobFiles",
         "summary": "List completed job files and signed links",
-        "description": "Links are valid for 15 minutes. Send the same bearer key when following a link. Files may appear while the job is in progress.",
+        "description": "Links are valid for 15 minutes. Send the same bearer key when following a link. Files may appear while the job is in progress. For retried jobs, available files can be listed after earlier files have expired.",
         "x-access": "download",
         "parameters": [{"$ref": "#/components/parameters/JobId"}],
         "responses": {
@@ -1924,11 +1947,13 @@
                   "invalid_search_query",
                   "invalid_search_type",
                   "invalid_since",
+                  "invalid_track_ids",
                   "invalid_upc",
                   "invalid_usage_range",
                   "invalid_usage_selector",
                   "job_ledger_unavailable",
                   "job_not_cancellable",
+                  "job_not_retryable",
                   "jobs_in_flight_limit",
                   "key_not_found",
                   "key_registry_unavailable",
@@ -1952,6 +1977,7 @@
                   "session_upstream_error",
                   "session_upstream_rate_limited",
                   "storage_unavailable",
+                  "track_not_in_album",
                   "track_restricted",
                   "track_unavailable",
                   "transfers_busy",
@@ -2456,14 +2482,24 @@
             "description": "Maximum quality. 27 or 7 asks for high-resolution FLAC, 6 for CD-quality FLAC, and 5 for MP3."
           },
           "callback_url": {"anyOf": [{"type": "string", "format": "uri"}, {"type": "null"}]},
+          "track_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 200,
+            "uniqueItems": true,
+            "items": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^[0-9]+$"}]},
+            "description": "Track selection for album jobs only. IDs are positive decimal identifiers and must be distinct across string and integer forms."
+          },
           "max_retries": {
             "type": "integer",
             "minimum": 0,
             "maximum": 6,
-            "description": "Optional shared ceiling on extra track transfer attempts and automatic callback retries. Manual redelivery resets callback attempts while earlier track retries still count. When this value is set, asset errors are recorded after one processing pass."
+            "description": "Optional shared ceiling per job run on extra track transfer attempts and automatic callback retries. Manual callback redelivery resets callback attempts while earlier track retries still count. When this value is set, asset errors are recorded after one processing pass."
           }
         },
         "additionalProperties": false,
+        "if": {"required": ["track_ids"]},
+        "then": {"properties": {"type": {"const": "album"}}},
         "required": ["type", "id"]
       },
       "JobSummary": {
@@ -2708,7 +2744,7 @@
           "revoked": {"type": "boolean"},
           "jobs_in_flight": {"type": "integer", "minimum": 0},
           "requests_today": {"type": "integer", "minimum": 0, "description": "Recorded routed requests during the UTC day."},
-          "jobs_today": {"type": "integer", "minimum": 0, "description": "Jobs created during the UTC day."}
+          "jobs_today": {"type": "integer", "minimum": 0, "description": "Job runs admitted during the UTC day, including accepted retries."}
         }
       },
       "OwnKeyUsage": {
@@ -3175,11 +3211,13 @@
     },
     "invalid_search_type": {"statuses": [400], "meaning": "The requested search result type is not supported.", "retryable": false},
     "invalid_since": {"statuses": [400], "meaning": "Use an RFC3339 timestamp for since.", "retryable": false},
+    "invalid_track_ids": {"statuses": [400], "meaning": "Supply one to 200 distinct positive track IDs in an array on album jobs only.", "retryable": false},
     "invalid_upc": {"statuses": [400], "meaning": "The value is not a supported UPC, EAN or GTIN.", "retryable": false},
     "invalid_usage_range": {"statuses": [400], "meaning": "Usage dates must be ordered YYYY-MM-DD values in the retained UTC window.", "retryable": false},
     "invalid_usage_selector": {"statuses": [400], "meaning": "Use true or false for all, and omit key when all is true.", "retryable": false},
     "job_ledger_unavailable": {"statuses": [503], "meaning": "The Worker could not access the job ledger.", "retryable": true},
     "job_not_cancellable": {"statuses": [409], "meaning": "The job has already finished.", "retryable": false},
+    "job_not_retryable": {"statuses": [409], "meaning": "Only a finished job with failed or cancelled tracks can start a retry.", "retryable": false},
     "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs.", "retryable": true},
     "key_not_found": {"statuses": [404], "meaning": "No credential or eligible callback policy matches the supplied ID or label.", "retryable": false},
     "key_registry_unavailable": {"statuses": [503], "meaning": "The Worker could not check or update the credential registry.", "retryable": true},
@@ -3223,6 +3261,7 @@
     "session_upstream_error": {"statuses": [502], "meaning": "An upstream error prevented the owner session request from completing.", "retryable": true},
     "session_upstream_rate_limited": {"statuses": [503], "meaning": "The upstream rate-limited the owner session request.", "retryable": true},
     "storage_unavailable": {"statuses": [503], "meaning": "The Worker could not read the stored job file.", "retryable": true},
+    "track_not_in_album": {"statuses": [422], "meaning": "At least one requested track does not belong to this album.", "retryable": false},
     "track_restricted": {
       "statuses": [403],
       "meaning": "The upstream denied playback or download of the track.",

@@ -41,6 +41,7 @@ pub enum Route<'a> {
     CallbackRotate,
     Jobs,
     Job(&'a str),
+    JobRetry(&'a str),
     JobRedeliver(&'a str),
     JobFiles(&'a str),
     JobFile(&'a str, &'a str),
@@ -98,6 +99,7 @@ routes! {
     ["tracks", id, "download"] => Self::TrackDownload(id),
     ["jobs"] => Self::Jobs,
     ["jobs", id] => Self::Job(id),
+    ["jobs", id, "retry"] => Self::JobRetry(id),
     ["jobs", id, "callback", "redeliver"] => Self::JobRedeliver(id),
     ["jobs", id, "files"] => Self::JobFiles(id),
     ["jobs", id, "files", name] => Self::JobFile(id, name),
@@ -151,6 +153,7 @@ impl<'a> Route<'a> {
             Self::CallbackRotate => "/v1/keys/callback/rotate",
             Self::Jobs => "/v1/jobs",
             Self::Job(_) => "/v1/jobs/:id",
+            Self::JobRetry(_) => "/v1/jobs/:id/retry",
             Self::JobRedeliver(_) => "/v1/jobs/:id/callback/redeliver",
             Self::JobFiles(_) => "/v1/jobs/:id/files",
             Self::JobFile(..) => "/v1/jobs/:id/files/:name",
@@ -173,6 +176,7 @@ impl<'a> Route<'a> {
             | Self::TrackDownload(_)
             | Self::Jobs
             | Self::Job(_)
+            | Self::JobRetry(_)
             | Self::JobRedeliver(_)
             | Self::JobFiles(_)
             | Self::JobFile(..) => Access::Download,
@@ -183,7 +187,8 @@ impl<'a> Route<'a> {
     pub fn methods(self) -> &'static [&'static str] {
         match self {
             Self::Jobs => &["GET", "POST"],
-            Self::JobRedeliver(_)
+            Self::JobRetry(_)
+            | Self::JobRedeliver(_)
             | Self::Canary
             | Self::KeyRotate
             | Self::CallbackRotate
@@ -302,6 +307,7 @@ impl<'a> Route<'a> {
             | Self::Jobs
             | Self::Job(_)
             | Self::JobRedeliver(_)
+            | Self::JobRetry(_)
             | Self::JobFiles(_)
             | Self::JobFile(..)
             | Self::Unknown => return Err(ApiError::NOT_FOUND),
@@ -539,6 +545,7 @@ mod tests {
             "/health",
             "/v1/jobs",
             "/v1/jobs/job1",
+            "/v1/jobs/job1/retry",
             "/v1/jobs/job1/callback/redeliver",
             "/v1/jobs/job1/files",
             "/v1/jobs/job1/files/01-01.flac",
@@ -667,6 +674,7 @@ mod tests {
         let cases = [
             ("/v1/jobs", "/v1/jobs", &["GET", "POST"][..]),
             ("/v1/jobs/abc", "/v1/jobs/:id", &["GET", "DELETE"][..]),
+            ("/v1/jobs/abc/retry", "/v1/jobs/:id/retry", &["POST"][..]),
             (
                 "/v1/jobs/abc/callback/redeliver",
                 "/v1/jobs/:id/callback/redeliver",

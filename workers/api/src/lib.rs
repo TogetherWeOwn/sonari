@@ -79,6 +79,7 @@ impl RequestLog {
         match route {
             Route::Job(id)
             | Route::JobRedeliver(id)
+            | Route::JobRetry(id)
             | Route::JobFiles(id)
             | Route::JobFile(id, _)
                 if valid_job_id(id) =>
@@ -241,6 +242,7 @@ async fn handle(
                 return jobs::cancel(env, ctx, id, caller).await;
             }
             Route::Job(id) => return jobs::status(env, id, caller).await,
+            Route::JobRetry(id) => return jobs::retry(env, id, caller).await,
             Route::JobRedeliver(id) => return jobs::redeliver(env, id, caller).await,
             Route::JobFiles(id) => return jobs::files(req, env, ctx, id, caller).await,
             Route::JobFile(id, name) => return jobs::file(req, env, ctx, id, name, caller).await,
@@ -767,6 +769,7 @@ mod tests {
         let cases = [
             (Route::Search, "/v1/search", None),
             (Route::Job(id), "/v1/jobs/:id", Some(id)),
+            (Route::JobRetry(id), "/v1/jobs/:id/retry", Some(id)),
             (
                 Route::JobRedeliver(id),
                 "/v1/jobs/:id/callback/redeliver",
