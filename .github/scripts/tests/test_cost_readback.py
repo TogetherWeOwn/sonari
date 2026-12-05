@@ -22,7 +22,10 @@ class CostReadbackTest(unittest.TestCase):
     def test_selects_one_report_and_preserves_missing_data(self):
         rows = [
             point("summary", "summary", "second", 1, -1, -1, 3, 5, 720),
-            point("/v1/search", "route", "second", 2, 1, 2, 1, 0, 0, 0, 0.5, 0, -1, -1),
+            {
+                **point("/v1/search", "route", "second", 2, 1, 2, 1, 0, 0, 0, 0.5, 0, -1, -1, 3),
+                "blob5": "v2",
+            },
             point("summary", "summary", "first", 1, 3, 22, 3, 5, 720),
             point("/health", "route", "first", 1, 0, 0, 0, 0, 0, 0, -1, 0, -1, -1),
         ]
@@ -32,6 +35,17 @@ class CostReadbackTest(unittest.TestCase):
         self.assertEqual(report["r2"]["class_b_ops"], 5)
         self.assertEqual(list(report["routes"]), ["/v1/search"])
         search = report["routes"]["/v1/search"]
+        self.assertEqual(search["upstream_calls"], 1)
+        self.assertEqual(search["background_upstream_calls"], 3)
         self.assertEqual(search["cache_hit_ratio"], 0.5)
         self.assertEqual(search["cpu_samples"], 0)
         self.assertIsNone(search["cpu_ms_p95"])
+
+    def test_legacy_report_has_no_background_count(self):
+        rows = [
+            point("summary", "summary", "legacy", 1, 3, 22, 3, 5, 720),
+            point("/health", "route", "legacy", 1, 0, 0, 0, 0, 0, 0, -1, 0, -1, -1, 0),
+        ]
+        (report,) = READBACK["reports"](rows, dt.date(2026, 12, 3), dt.date(2026, 12, 4))
+        self.assertEqual(report["routes"]["/health"]["invocations"], 1)
+        self.assertIsNone(report["routes"]["/health"]["background_upstream_calls"])
