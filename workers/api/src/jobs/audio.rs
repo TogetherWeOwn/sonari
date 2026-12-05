@@ -1,13 +1,16 @@
 //! Keep one reusable track per requested quality. Refresh its tags from the retained audio.
-//! Each signed link authorizes only the separately named, expiring job copy.
+//! Each signed link authorizes only the separately named, expiring job copy. The copy is
+//! one streamed R2 write, so its bytes never pass through the Worker.
 
 use std::collections::HashMap;
 
-use catalog_core::jobs::{object_key, track_cache_key, Job, R2Usage, StoredFile, UploadCheckpoint};
+use catalog_core::jobs::{
+    object_key, track_cache_key, Job, R2Usage, StoredFile, UploadCheckpoint, SOURCE_ETAG_METADATA,
+};
 use catalog_core::tagger::{Format, Tags};
 use catalog_core::track_file::FORMATS;
 use futures_util::StreamExt;
-use worker::{Bucket, Env, FixedLengthStream};
+use worker::{Bucket, Env, FixedLengthStream, HttpMetadata, Object, ResponseBody};
 
 use super::ledger::{self, Checkpointed, Command};
 use super::source::{job_query, SourceError, TaggedTrack};
@@ -19,18 +22,44 @@ const TAG_REPAIR_AGE_MS: u64 = 60_000;
 const TAG_REFRESH_AGE_MS: u64 = 86_400_000;
 
 struct CachedTrack {
-    audio: TaggedTrack,
-    uploaded_at: u64,
+    object: Object,
+    format: Format,
+    format_id: u8,
+    tags_complete: bool,
 }
 
 impl CachedTrack {
     fn refresh_due(&self, now: u64) -> bool {
-        let age = now.saturating_sub(self.uploaded_at);
-        age >= if self.audio.tags_complete {
-            TAG_REFRESH_AGE_MS
-        } else {
-            TAG_REPAIR_AGE_MS
-        }
+        refresh_due(self.tags_complete, self.object.uploaded().as_millis(), now)
+    }
+
+    /// Stream the retained bytes through the Worker for the tagger.
+    fn into_tagged(self) -> Result<TaggedTrack, SourceError> {
+        let storage_error = || SourceError::retryable("storage_error");
+        let size = self.object.size();
+        let stream = self
+            .object
+            .body()
+            .ok_or_else(storage_error)?
+            .stream()
+            .map_err(|_| storage_error())?;
+        Ok(TaggedTrack {
+            body: FixedLengthStream::wrap(stream, size)
+                .map(move |chunk| chunk.map_err(|_| storage_error()))
+                .boxed_local(),
+            format: self.format,
+            format_id: self.format_id,
+            tags_complete: self.tags_complete,
+        })
+    }
+}
+
+fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
+    let age = now.saturating_sub(uploaded_at);
+    age >= if tags_complete {
+        TAG_REFRESH_AGE_MS
+    } else {
+        TAG_REPAIR_AGE_MS
     }
 }
 
@@ -52,7 +81,14 @@ pub(super) async fn store_track(
             .head(object_key(job.output_id(), &upload.file.name))
             .await
             .map_err(|_| SourceError::retryable("storage_error"))?;
-        if object.is_some_and(|object| upload.matches(object.size(), &object.etag())) {
+        if object.is_some_and(|object| {
+            let metadata = object.custom_metadata().unwrap_or_default();
+            upload.matches_object(
+                object.size(),
+                &object.etag(),
+                metadata.get(SOURCE_ETAG_METADATA).map(String::as_str),
+            )
+        }) {
             return Ok((upload.file.clone(), true));
         }
     }
@@ -135,7 +171,7 @@ pub(super) async fn store_track(
         if let Ok((_, tags, true)) = tags {
             // The tagger reads from R2. The old object survives a failed rewrite, and either
             // version can serve the job. A vanished object is an error, never a new fill here.
-            if let Ok(track) = retag(cached.audio, tags).await {
+            if let Ok(track) = retag(cached.into_tagged()?, tags).await {
                 let _ = store_audio(env, job, &bucket, &key, track, usage).await;
             }
             cached = read_track(&bucket, &key, job.quality, usage)
@@ -143,50 +179,84 @@ pub(super) async fn store_track(
                 .ok_or_else(|| SourceError::retryable("storage_error"))?;
         }
     }
-    let track = cached.audio;
     // A previous lease's upload can still commit. Its object key must stay distinct.
     let stem = match task.upload {
         Some(_) => format!("{}-{token}", task.stem),
         None => task.stem.clone(),
     };
-    let name = format!("{stem}.{}", track.format.extension());
-    let content_type = track.format.mime();
-    let mut file = StoredFile {
-        name,
-        bytes: 0,
-        content_type: content_type.to_owned(),
-        format_id: Some(track.format_id),
+    let file = StoredFile {
+        name: format!("{stem}.{}", cached.format.extension()),
+        bytes: cached.object.size(),
+        content_type: cached.format.mime().to_owned(),
+        format_id: Some(cached.format_id),
     };
-    let key = object_key(job.output_id(), &file.name);
-    file.bytes = storage::upload_with_checkpoint(
-        &bucket,
-        &key,
-        content_type,
-        HashMap::new(),
-        storage::job_body(env, job, track.body),
-        usage,
-        async |bytes, etag| {
-            let mut file = file.clone();
-            file.bytes = bytes;
-            let result: Checkpointed = ledger::call_idempotent(
-                env,
-                &Command::Checkpoint {
-                    id: job.id.clone(),
-                    track: index,
-                    token,
-                    upload: UploadCheckpoint { file, etag },
-                },
-            )
-            .await
-            .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
-            if !result.saved {
-                return Err(SourceError::retryable("transfer_lease_lost"));
-            }
-            Ok(())
+    storage::ensure_job_can_write(env, job).await?;
+    let source_etag = cached.object.etag();
+    let saved: Checkpointed = ledger::call_idempotent(
+        env,
+        &Command::Checkpoint {
+            id: job.id.clone(),
+            track: index,
+            token,
+            upload: UploadCheckpoint {
+                file: file.clone(),
+                etag: source_etag.clone(),
+            },
         },
+    )
+    .await
+    .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
+    if !saved.saved {
+        return Err(SourceError::retryable("transfer_lease_lost"));
+    }
+    copy_track(
+        &bucket,
+        &object_key(job.output_id(), &file.name),
+        cached.object,
+        &file.content_type,
+        source_etag,
+        usage,
     )
     .await?;
     Ok((file, false))
+}
+
+/// Write the job copy in one R2 request. The retained object's body is a known-length
+/// stream that the runtime pipes into the new object.
+async fn copy_track(
+    bucket: &Bucket,
+    key: &str,
+    source: Object,
+    content_type: &str,
+    source_etag: String,
+    usage: &mut R2Usage,
+) -> Result<(), SourceError> {
+    let storage_error = || SourceError::retryable("storage_error");
+    let bytes = source.size();
+    let Ok(ResponseBody::Stream(body)) = source.body().ok_or_else(storage_error)?.response_body()
+    else {
+        return Err(storage_error());
+    };
+    usage.class_a += 1;
+    usage.bytes_written += bytes;
+    let copy = bucket
+        .put(key, body)
+        .http_metadata(HttpMetadata {
+            content_type: Some(content_type.to_owned()),
+            ..HttpMetadata::default()
+        })
+        .custom_metadata(HashMap::from([(
+            SOURCE_ETAG_METADATA.to_owned(),
+            source_etag,
+        )]))
+        .execute()
+        .await
+        .map_err(|_| storage_error())?
+        .ok_or_else(storage_error)?;
+    if copy.size() != bytes {
+        return Err(SourceError::retryable("storage_checksum_mismatch"));
+    }
+    Ok(())
 }
 
 async fn store_audio(
@@ -268,24 +338,13 @@ async fn read_track(
         Some("audio/mpeg") => Format::Mp3,
         _ => return Err(SourceError::fatal("invalid_cached_audio")),
     };
-    let stream = object
-        .body()
-        .ok_or_else(storage_error)?
-        .stream()
-        .map_err(|_| storage_error())?;
-    let body = FixedLengthStream::wrap(stream, object.size())
-        .map(move |chunk| chunk.map_err(|_| storage_error()))
-        .boxed_local();
     Ok(Some(CachedTrack {
-        audio: TaggedTrack {
-            body,
-            format,
-            format_id,
-            tags_complete: metadata
-                .get("tags-complete")
-                .is_some_and(|value| value == "true"),
-        },
-        uploaded_at: object.uploaded().as_millis(),
+        tags_complete: metadata
+            .get("tags-complete")
+            .is_some_and(|value| value == "true"),
+        object,
+        format,
+        format_id,
     }))
 }
 
@@ -335,21 +394,11 @@ mod tests {
 
     #[test]
     fn incomplete_tags_are_due_for_repair_sooner() {
-        let mut cached = CachedTrack {
-            audio: TaggedTrack {
-                body: stream::empty().boxed_local(),
-                format: Format::Flac,
-                format_id: 6,
-                tags_complete: false,
-            },
-            uploaded_at: 10,
-        };
-        assert!(!cached.refresh_due(0));
-        assert!(!cached.refresh_due(10 + TAG_REPAIR_AGE_MS - 1));
-        assert!(cached.refresh_due(10 + TAG_REPAIR_AGE_MS));
-        cached.audio.tags_complete = true;
-        assert!(!cached.refresh_due(10 + TAG_REFRESH_AGE_MS - 1));
-        assert!(cached.refresh_due(10 + TAG_REFRESH_AGE_MS));
+        assert!(!refresh_due(false, 10, 0));
+        assert!(!refresh_due(false, 10, 10 + TAG_REPAIR_AGE_MS - 1));
+        assert!(refresh_due(false, 10, 10 + TAG_REPAIR_AGE_MS));
+        assert!(!refresh_due(true, 10, 10 + TAG_REFRESH_AGE_MS - 1));
+        assert!(refresh_due(true, 10, 10 + TAG_REFRESH_AGE_MS));
     }
 
     #[test]
