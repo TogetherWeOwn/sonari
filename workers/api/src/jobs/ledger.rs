@@ -20,7 +20,7 @@ use worker::{
 };
 
 use super::{consumer::Task, cover};
-use crate::{cost::Traffic, now_ms, ApiError};
+use crate::{cost::Traffic, keys::registry, now_ms, ApiError};
 
 const META: &str = "meta";
 const UPSTREAM_NEXT: &str = "upstream-next";
@@ -250,6 +250,7 @@ pub struct JobLedger {
     state: State,
     env: Env,
     cover_fill: Mutex<()>,
+    credentials: Mutex<()>,
 }
 
 impl DurableObject for JobLedger {
@@ -258,12 +259,17 @@ impl DurableObject for JobLedger {
             state,
             env,
             cover_fill: Mutex::new(()),
+            credentials: Mutex::new(()),
         }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         if req.path() == cover::FILL_PATH {
             return cover::serve_fill(&self.env, &self.cover_fill, req).await;
+        }
+        if req.path() == registry::PATH {
+            let _guard = self.credentials.lock().await;
+            return registry::serve(&self.state.storage(), &self.env, req).await;
         }
         let command: Command = req.json().await?;
         let storage = self.state.storage();

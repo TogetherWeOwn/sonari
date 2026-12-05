@@ -453,10 +453,12 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
         .map(|value| value.to_string());
     let policy = Policies::parse(policies.as_deref()).map(|policies| policies.policy(&job.key));
     let url = job.callback_url.clone().unwrap_or_default();
-    let sent_at = now_ms() / 1_000;
     // Allowlist, signing key and the creating credential are re-checked at send time, so
     // removing a URL, or revoking or replacing the key, stops its callbacks.
-    let active = crate::credential_active(env, &job.key, &job.key_sha256);
+    let active = match crate::credential_active(env, &job.key, &job.key_sha256).await {
+        Ok(active) => active,
+        Err(_) => return Next::Retry(60),
+    };
     let status = match policy
         .as_ref()
         .ok()
@@ -465,6 +467,12 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
     {
         None => Some(403),
         Some(signing_key) => {
+            let rotated = match crate::keys::registry::callback_keys(env, &job.key).await {
+                Ok(keys) => keys,
+                Err(_) => return Next::Retry(60),
+            };
+            let now = now_ms();
+            let sent_at = now / 1_000;
             let body = json!({
                 "event": "job.finished",
                 "job": job.summary(),
@@ -472,7 +480,14 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
                 "attempt": job.callback.attempts + 1,
             })
             .to_string();
-            post_callback(&url, signing_key, &body, sent_at).await
+            let service_hash =
+                (job.key != catalog_core::jobs::OWNER).then_some(job.key_sha256.as_str());
+            let signatures =
+                match rotated.filter(|keys| keys.matches_policy(signing_key, service_hash)) {
+                    Some(keys) => keys.signatures(body.as_bytes(), now),
+                    None => (callback_signature(signing_key, body.as_bytes()), None),
+                };
+            post_callback(&url, signatures, &body, sent_at).await
         }
     };
     console_log!(
@@ -497,15 +512,18 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
     }
 }
 
-async fn post_callback(url: &str, signing_key: &str, body: &str, sent_at: u64) -> Option<u16> {
+async fn post_callback(
+    url: &str,
+    (signature, next_signature): (String, Option<String>),
+    body: &str,
+    sent_at: u64,
+) -> Option<u16> {
     let headers = Headers::new();
     headers.set("Content-Type", "application/json").ok()?;
-    headers
-        .set(
-            "X-Signature",
-            &callback_signature(signing_key, body.as_bytes()),
-        )
-        .ok()?;
+    headers.set("X-Signature", &signature).ok()?;
+    if let Some(signature) = next_signature {
+        headers.set("X-Signature-Next", &signature).ok()?;
+    }
     headers
         .set("X-Signature-Timestamp", &sent_at.to_string())
         .ok()?;

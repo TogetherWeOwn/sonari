@@ -30,6 +30,13 @@ RELEASE_WORKFLOW_PATHS = {
     ".github/scripts/tests/test_release_key_policies.py",
     "AGENTS.md",
 }
+FIXTURE_LOAD_PATHS = {
+    ".github/scripts/load_test.py",
+    ".github/scripts/tests/test_load_test.py",
+    ".github/scripts/ci_live_checks.py",
+    ".github/scripts/tests/test_ci_live_checks.py",
+    "docs/load-test.md",
+}
 SKIP_MARKER = "[skip live qobuz]"
 
 
@@ -49,10 +56,12 @@ def needs_live_checks(before, head):
     if changed & LAUNCH_ALERT_PATHS and changed <= LAUNCH_ALERT_PATHS | LIVE_CHECK_SUPPORT_PATHS:
         return False
 
-    # Reviewed dependency adaptations, audit policy and release workflow changes
-    # can opt out on a single squash commit while retaining the offline checks.
+    # Reviewed fixture, dependency, audit and release workflow changes can opt
+    # out on a single squash commit while retaining the offline checks.
     if ".github/workflows/ci.yml" in changed and changed <= RELEASE_WORKFLOW_PATHS:
         prefix = "ci: "
+    elif ".github/scripts/load_test.py" in changed and changed <= FIXTURE_LOAD_PATHS:
+        prefix = "test: "
     elif not changed.isdisjoint(DEPENDENCY_PATHS):
         prefix = "chore(deps): "
     elif (

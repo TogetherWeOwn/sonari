@@ -78,6 +78,13 @@ class Client:
         self.keys = keys
 
     def request(self, key, path, method="GET", payload=None):
+        with self.connect() as connection:
+            return self.request_on(connection, key, path, method, payload)
+
+    def connect(self):
+        return closing(HTTPSConnection(self.host, timeout=30))
+
+    def request_on(self, connection, key, path, method="GET", payload=None):
         headers = {"User-Agent": "catalog-fixture-load/1"}
         if key is not None:
             headers["Authorization"] = f"Bearer {self.keys[key]}"
@@ -85,17 +92,18 @@ class Client:
             headers["Content-Type"] = "application/json"
         started = time.monotonic()
         try:
-            with closing(HTTPSConnection(self.host, timeout=30)) as connection:
-                connection.request(method, path, json.dumps(payload) if payload else None, headers)
-                response = connection.getresponse()
-                rid = response.getheader("X-Request-Id") or response.getheader("CF-Ray") or ""
-                require(RID.fullmatch(rid), "Missing request ID")
-                return Reply(
-                    response.status, {} if method == "HEAD" else read_json(response),
-                    {"rid": rid, "bytes": response.getheader("Content-Length"),
-                     "type": response.getheader("Content-Type"), "retry": response.getheader("Retry-After")},
-                    (time.monotonic() - started) * 1_000,
-                )
+            connection.request(method, path, json.dumps(payload) if payload else None, headers)
+            response = connection.getresponse()
+            ray = response.getheader("CF-Ray") or ""
+            rid = response.getheader("X-Request-Id") or ray
+            require(RID.fullmatch(rid), "Missing request ID")
+            return Reply(
+                response.status, {} if method == "HEAD" else read_json(response),
+                {"rid": rid, "bytes": response.getheader("Content-Length"),
+                 "type": response.getheader("Content-Type"), "retry": response.getheader("Retry-After"),
+                 "colo": ray.rpartition("-")[2]},
+                (time.monotonic() - started) * 1_000,
+            )
         except (OSError, HTTPException, ValueError):
             # Socket errors can include the path, which may contain a file signature.
             raise ContractError(f"{method} transport failed") from None
@@ -239,24 +247,39 @@ def files_burst(client, terminal):
     return {"lists": summarize(lists), "heads": summarize(replies), "cross_key_head": 403}
 
 
-def rate_burst(client):
-    # This binding uses distributed, permissive counters. Check that the hot key
-    # sees real 429s, separate from the exact per-key job admission check.
+def rate_probe(client):
+    # Reuse a connection to one edge during the rate window. The separate
+    # catalog burst still tests concurrency across independent connections.
     nonce = secrets.token_hex(4)
     path = f"/v1/search?type=track&q=rate-{nonce}"
-    replies = simultaneous([(0, path)] * 72, client.request)
-    for reply in replies:
-        if reply.status == 429:
-            reply.check(429, "rate_limit_exceeded")
-        else:
+    hot = []
+    started = time.monotonic()
+    with client.connect() as connection:
+        for _ in range(120):
+            if hot and time.monotonic() - started >= 45:
+                break
+            reply = client.request_on(connection, 0, path)
+            hot.append(reply)
+            if reply.status == 429:
+                reply.check(429, "rate_limit_exceeded")
+                require(reply.headers["retry"] == "60", "Wrong request-rate Retry-After")
+                break
             reply.check(200)
-    require(any(reply.status == 429 for reply in replies), "Hot key never saw a request-rate 429")
-    return summarize(replies)
+            time.sleep(0.15)
+        control = client.request_on(connection, 1, path)
+        control.check(200)
+    return {"hot_key": summarize(hot), "control_key": summarize([control]),
+            "by_colo": Counter(reply.headers["colo"] for reply in [*hot, control]),
+            "wall_seconds": round(time.monotonic() - started, 2)}
 
 
 def run(client, sha, report):
     client.verify_fixture(sha)
     started = time.monotonic()
+    report["minute_rate_burst"] = rate_probe(client)
+    require(report["minute_rate_burst"]["hot_key"]["http"].get(429, 0) > 0,
+            "Hot key never saw a request-rate 429")
+    time.sleep(FRESH_RATE_WINDOW_SECONDS)
     # Seed the empty KV session once. The job waves test the maintained session,
     # while telemetry still checks for any write errors throughout the run.
     session = client.request(0, "/v1/session/status")
@@ -291,7 +314,6 @@ def run(client, sha, report):
     # Give the file burst a fresh rate-limit window, independent of status polls.
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["files"] = files_burst(client, terminal)
-    report["minute_rate_burst"] = rate_burst(client)
     report["wall_seconds"] = round(time.monotonic() - started, 2)
 
 
@@ -299,19 +321,23 @@ def telemetry(account, token, script, start, end, cpulimit, track_count):
     def where(key, value):
         return {"key": key, "type": "string", "operation": "eq", "value": value}
 
-    def aggregate(filters, calculations):
+    def query(view, filters, parameters=None, **options):
         status, body = http("POST", f"{CF}/accounts/{account}/workers/observability/telemetry/query", token, {
-            "queryId": "catalog-fixture-load", "dry": True, "view": "calculations",
+            "queryId": "catalog-fixture-load", "dry": True, "view": view,
             "timeframe": {"from": start, "to": end},
+            **options,
             "parameters": {
                 "filters": [where("$metadata.service", script), *filters],
-                "calculations": calculations,
+                **(parameters or {}),
             },
         })
         require(status == 200 and body.get("success") is True,
                 f"Workers Observability query failed (HTTP {status})")
+        return body["result"]
+
+    def aggregate(filters, calculations):
         result = {}
-        for row in body["result"]["calculations"]:
+        for row in query("calculations", filters, {"calculations": calculations})["calculations"]:
             groups = row["aggregates"]
             require(len(groups) <= 1, "Unexpected telemetry groups")
             result[row["calculation"]] = groups[0] if groups else {}
@@ -319,8 +345,13 @@ def telemetry(account, token, script, start, end, cpulimit, track_count):
 
     def cpu(handler):
         field = "cpu_time_ms"
-        rows = aggregate([where("cloudflare.handler_type", handler),
-                          {"key": field, "type": "number", "operation": "exists"}],
+        filters = [where("cloudflare.handler_type", handler),
+                   {"key": field, "type": "number", "operation": "exists"}]
+        if handler == "fetch":
+            # The ledger's internal /command fetch spans share this script name.
+            filters.append({"key": "url.path", "type": "string", "operation": "regex",
+                            "value": "^/(health$|v1/)"})
+        rows = aggregate(filters,
                          [{"operator": op, "key": field, "keyType": "number"}
                           for op in ("median", "p95")])
         p50, p95 = (rows.get(f"{op}({field})", {}) for op in ("median", "p95"))
@@ -340,28 +371,42 @@ def telemetry(account, token, script, start, end, cpulimit, track_count):
                 "messages": int(rows.get(f"sum({field})", {}).get("value") or 0),
                 "max_batch_size": int(rows.get(f"max({field})", {}).get("value") or 0)}
 
+    def transfers():
+        # A track log is emitted when storage finishes. Subtract the storage
+        # duration to estimate its start from the same clock.
+        result = query("events", [where("event", "job_track")], limit=track_count + 1)
+        rows = result["events"]["events"]
+        times = sorted((row["timestamp"] - row["source"]["ms"], row["timestamp"]) for row in rows)
+        adjacent = list(zip(times, times[1:]))
+        return {
+            "tracks": len(times),
+            "min_start_gap_ms": min((start_b - start_a for (start_a, _), (start_b, _) in adjacent),
+                                    default=None),
+            "overlapping_transfers": sum(start_b < end_a for (_, end_a), (start_b, _) in adjacent),
+        }
+
     for attempt in range(5):
         if attempt:
             time.sleep(15)
         result = {
             "cpu_limit_ms": cpulimit,
             "cpu_ms": {handler: cpu(handler) for handler in ("fetch", "queue")},
-            "queue": batches() | {"pace_retries": count("load_queue_backpressure"),
-                                  "tracks": count("job_track")},
+            "queue": batches() | transfers() | {"pace_retries": count("load_queue_backpressure")},
             "fixture_logins": count("load_fixture_login"),
             "kv_write_errors": count("session_cache_write"),
         }
         if (all(cpu["samples"] for cpu in result["cpu_ms"].values())
-                and result["queue"]["tracks"] >= track_count and result["fixture_logins"]):
+                and result["queue"]["tracks"] >= track_count
+                and result["queue"]["batches"] >= track_count and result["fixture_logins"]):
             break
     return result
 
 
 def verify_telemetry(result, track_count):
     queue = result["queue"]
-    require(queue["tracks"] == track_count and queue["batches"] == queue["messages"]
-            and queue["max_batch_size"] == 1 and queue["pace_retries"] > 0,
-            "Queue telemetry did not confirm one-message batches and transfer backpressure")
+    require(queue["tracks"] == track_count <= queue["batches"] == queue["messages"]
+            and queue["max_batch_size"] == 1 and queue["overlapping_transfers"] == 0,
+            "Queue telemetry did not confirm one-message batches and serial transfers")
     require(result["fixture_logins"] > 0 and result["kv_write_errors"] == 0,
             "KV telemetry did not confirm a cold synthetic login without write errors")
     for handler, cpu in result["cpu_ms"].items():

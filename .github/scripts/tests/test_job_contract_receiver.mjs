@@ -20,13 +20,20 @@ function environment() {
   };
 }
 
-function callback(attempt, { corrupt = false, timestamp = Math.floor(Date.now() / 1000) } = {}) {
+function callback(attempt, {
+  corrupt = false,
+  timestamp = Math.floor(Date.now() / 1000),
+  primary = signingKey,
+  next,
+} = {}) {
   const body = JSON.stringify({ event: "job.finished", job, attempt, sent_at: timestamp });
-  const mac = createHmac("sha256", signingKey).update(body).digest("hex");
+  const sign = (key) => `sha256=${createHmac("sha256", key).update(body).digest("hex")}`;
+  const headers = { "X-Signature": sign(primary), "X-Signature-Timestamp": String(timestamp) };
+  if (next) headers["X-Signature-Next"] = sign(next);
   return new Request("https://receiver.example/callback", {
     method: "POST",
     body: corrupt ? `${body}\n` : body,
-    headers: { "X-Signature": `sha256=${mac}`, "X-Signature-Timestamp": String(timestamp) },
+    headers,
   });
 }
 
@@ -56,4 +63,19 @@ test("a modified body or stale timestamp cannot create a receipt", async () => {
   assert.equal((await receiver.fetch(callback(1, { corrupt: true }), env)).status, 401);
   assert.equal((await receiver.fetch(callback(1, { timestamp: 1_700_000_000 }), env)).status, 401);
   assert.equal((await receiver.fetch(receipt(1, receiptKey), env)).status, 404);
+});
+
+test("the receiver accepts both secrets during overlap and only the new one afterward", async () => {
+  const env = environment();
+  const replacement = "replacement-fixture-callback-signing-key";
+  assert.equal((await receiver.fetch(callback(1, { next: replacement }), env)).status, 503);
+  env.CALLBACK_SIGNING_KEY = replacement;
+  env.CALLBACK_PREVIOUS_SIGNING_KEY = signingKey;
+  env.CALLBACK_PREVIOUS_EXPIRES_AT_MS = Date.now() + 60_000;
+  assert.equal((await receiver.fetch(callback(1), env)).status, 503);
+  assert.equal((await receiver.fetch(callback(1, { next: replacement }), env)).status, 503);
+  assert.equal((await receiver.fetch(callback(1, { primary: replacement }), env)).status, 503);
+  env.CALLBACK_PREVIOUS_EXPIRES_AT_MS = Date.now() - 1;
+  assert.equal((await receiver.fetch(callback(1), env)).status, 401);
+  assert.equal((await receiver.fetch(callback(1, { primary: replacement }), env)).status, 503);
 });

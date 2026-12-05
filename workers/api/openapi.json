@@ -316,7 +316,7 @@
             "{$request.body#/callback_url}": {
               "post": {
                 "summary": "Deliver a terminal job event",
-                "description": "Verify the signature over the raw request body using the signing key configured for this callback. The timestamp is Unix seconds and matches signed sent_at in the body. Deliveries may be retried, so handle repeated events for the same job.",
+                "description": "Verify HMAC-SHA256 over the raw request body using an active signing secret. During rotation, either signature header may verify with the current secret. Accept the previous secret only until its rotation cutoff. The timestamp is Unix seconds and matches signed sent_at in the body. Deliveries may be retried, so handle repeated events for the same job.",
                 "security": [],
                 "parameters": [
                   {
@@ -324,6 +324,13 @@
                     "in": "header",
                     "required": true,
                     "description": "HMAC-SHA256 of the raw request body.",
+                    "schema": {"type": "string", "pattern": "^sha256=[a-f0-9]{64}$"}
+                  },
+                  {
+                    "name": "X-Signature-Next",
+                    "in": "header",
+                    "required": false,
+                    "description": "HMAC-SHA256 of the raw request body with the replacement secret, present during overlap.",
                     "schema": {"type": "string", "pattern": "^sha256=[a-f0-9]{64}$"}
                   },
                   {
@@ -389,16 +396,15 @@
       "post": {
         "operationId": "redeliverJobCallback",
         "summary": "Retry a failed job callback",
-        "description": "Use the key that created the job. The original callback URL must still be allowed for that key. Acceptance starts a fresh delivery attempt budget and leaves the job itself in its terminal state.",
+        "description": "Use the key that created the job. The original callback URL must still be allowed for that key. HTTP 200 confirms that a fresh delivery attempt budget was scheduled. Poll job status for the delivery outcome. HTTP 403 covers IDs with no job visible to the caller.",
         "x-access": "download",
         "parameters": [{"$ref": "#/components/parameters/JobId"}],
         "responses": {
-          "202": {
-            "description": "Callback redelivery accepted. The response has no body.",
+          "200": {
+            "description": "Callback redelivery scheduled. The response has no body.",
             "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
           },
           "403": {"$ref": "#/components/responses/Error403"},
-          "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
           "409": {"$ref": "#/components/responses/Error409"},
           "429": {"$ref": "#/components/responses/Error429"},
@@ -633,6 +639,129 @@
           "403": {"$ref": "#/components/responses/Error403"},
           "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/keys": {
+      "get": {
+        "operationId": "listKeys",
+        "summary": "List credential status and last use",
+        "description": "Requires the current owner credential. Credential IDs are safe to use in administrative requests. Last use is recorded on first authentication and refreshed at most once per minute per key.",
+        "x-access": "owner",
+        "responses": {
+          "200": {
+            "description": "Current, retiring, active, expired and revoked credentials.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {
+              "type": "object",
+              "required": ["keys"],
+              "properties": {"keys": {"type": "array", "items": {"$ref": "#/components/schemas/KeyInfo"}}}
+            }}}
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/keys/rotate": {
+      "post": {
+        "operationId": "rotateOwnerKey",
+        "summary": "Mint a replacement owner credential",
+        "description": "The replacement becomes the current owner when this operation succeeds. The previous credential retains ordinary route access until expiry or revocation. During that window, it can recover the same replacement by retrying with the same idempotency key and overlap.",
+        "x-access": "owner",
+        "parameters": [{"$ref": "#/components/parameters/RotationIdempotencyKey"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {"overlap_seconds": {"type": "integer", "minimum": 60, "maximum": 86400, "default": 900}}
+          }}}
+        },
+        "responses": {
+          "200": {
+            "description": "The replacement bearer key. Store it as a secret.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OwnerKeyRotation"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "411": {"$ref": "#/components/responses/Error411"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/keys/{id}": {
+      "delete": {
+        "operationId": "revokeKey",
+        "summary": "Immediately revoke a credential",
+        "description": "Requires the current owner credential. Repeating a revocation succeeds. Rotate the current owner before revoking it by ID.",
+        "x-access": "owner",
+        "parameters": [{
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {"$ref": "#/components/schemas/KeyId"}
+        }],
+        "responses": {
+          "204": {
+            "description": "The key is revoked for subsequent authentication requests.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/keys/callback/rotate": {
+      "post": {
+        "operationId": "rotateCallbackSecret",
+        "summary": "Rotate a callback HMAC signing secret",
+        "description": "Requires the current owner credential and an existing owner or scoped callback policy. During overlap, X-Signature uses the prior secret and X-Signature-Next uses the replacement. After the cutoff, X-Signature uses the replacement and X-Signature-Next is omitted. An overlap of zero cuts over immediately.",
+        "x-access": "owner",
+        "parameters": [{"$ref": "#/components/parameters/RotationIdempotencyKey"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["label"],
+            "properties": {
+              "label": {"type": "string", "minLength": 1, "maxLength": 64},
+              "overlap_seconds": {"type": "integer", "minimum": 0, "maximum": 86400, "default": 900}
+            }
+          }}}
+        },
+        "responses": {
+          "200": {
+            "description": "The replacement HMAC secret. Store it as a secret.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CallbackSecretRotation"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "411": {"$ref": "#/components/responses/Error411"},
+          "413": {"$ref": "#/components/responses/Error413"},
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
@@ -1314,6 +1443,13 @@
         "description": "Catalog identifier from a search result or resolved link.",
         "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
       },
+      "RotationIdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "Use 32 cryptographically random bytes in lowercase hex. Keep the token private and reuse it only to retry the same rotation.",
+        "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
       "TrackId": {
         "name": "id",
         "in": "path",
@@ -1456,13 +1592,13 @@
           "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
           "Allow": {
             "description": "HTTP methods supported by this path.",
-            "schema": {"type": "string", "enum": ["GET", "GET, HEAD", "POST"]}
+            "schema": {"type": "string", "enum": ["GET", "GET, HEAD", "POST", "DELETE"]}
           }
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
       "Error409": {
-        "description": "This job has no callback eligible for redelivery.",
+        "description": "This job has no callback eligible for redelivery, a rotation is in progress, the current owner cannot be revoked, or the retry differs from the original rotation.",
         "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
@@ -1517,6 +1653,37 @@
       }
     },
     "schemas": {
+      "KeyId": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+      "KeyInfo": {
+        "type": "object",
+        "required": ["id", "label", "status", "expires_at_ms", "last_used_at_ms"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/KeyId"},
+          "label": {"type": "string"},
+          "status": {"enum": ["current", "retiring", "active", "expired", "revoked"]},
+          "expires_at_ms": {"type": ["integer", "null"], "minimum": 0, "description": "Retiring owner's deadline in Unix milliseconds."},
+          "last_used_at_ms": {"type": ["integer", "null"], "minimum": 0, "description": "Last recorded successful authentication in Unix milliseconds."}
+        }
+      },
+      "OwnerKeyRotation": {
+        "type": "object",
+        "required": ["id", "api_key", "previous_id", "previous_expires_at_ms"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/KeyId"},
+          "api_key": {"type": "string", "format": "password", "description": "Replacement bearer credential."},
+          "previous_id": {"$ref": "#/components/schemas/KeyId"},
+          "previous_expires_at_ms": {"type": "integer", "minimum": 0, "description": "Unix time in milliseconds."}
+        }
+      },
+      "CallbackSecretRotation": {
+        "type": "object",
+        "required": ["label", "callback_secret", "previous_expires_at_ms"],
+        "properties": {
+          "label": {"type": "string"},
+          "callback_secret": {"type": "string", "format": "password", "description": "Replacement HMAC signing secret."},
+          "previous_expires_at_ms": {"type": ["integer", "null"], "minimum": 0, "description": "Unix time in milliseconds, or null for an immediate cutover."}
+        }
+      },
       "Album": {
         "type": "object",
         "properties": {
@@ -1598,27 +1765,34 @@
               "album_too_large",
               "body_too_large",
               "callback_not_redeliverable",
+              "callback_secret_not_configured",
               "callback_url_not_allowed",
               "canary_key_unavailable",
               "canary_response_mismatch",
               "canary_storage_unavailable",
+              "cannot_revoke_current_owner",
               "duplicate_query_parameter",
               "file_unavailable",
               "files_expired",
               "forbidden",
+              "idempotency_conflict",
               "internal_error",
               "invalid_callback_url",
               "invalid_catalog_url",
               "invalid_duration",
               "invalid_explicit",
               "invalid_featured_type",
+              "invalid_idempotency_key",
               "invalid_identifier",
               "invalid_isrc",
               "invalid_job_type",
               "invalid_json",
+              "invalid_key_id",
+              "invalid_key_label",
               "invalid_library_type",
               "invalid_match_query",
               "invalid_max_retries",
+              "invalid_overlap",
               "invalid_pagination",
               "invalid_quality",
               "invalid_request_url",
@@ -1629,6 +1803,9 @@
               "invalid_usage_selector",
               "job_ledger_unavailable",
               "jobs_in_flight_limit",
+              "key_not_found",
+              "key_registry_unavailable",
+              "key_rotation_in_progress",
               "length_required",
               "link_invalid_or_expired",
               "method_not_allowed",
@@ -2657,8 +2834,9 @@
   "x-error-codes": {
     "album_has_no_tracks": {"statuses": [422], "meaning": "The catalog album contains no usable tracks for a job."},
     "album_too_large": {"statuses": [422], "meaning": "The album is over the 200-track limit or its track list is incomplete."},
-    "body_too_large": {"statuses": [413], "meaning": "The job request exceeds 4,096 bytes."},
+    "body_too_large": {"statuses": [413], "meaning": "The request exceeds the maximum body size for the route."},
     "callback_not_redeliverable": {"statuses": [409], "meaning": "The job has no callback URL or its callback is not in a failed state."},
+    "callback_secret_not_configured": {"statuses": [404], "meaning": "This policy has no configured callback signing secret and allowlisted URL."},
     "callback_url_not_allowed": {
       "statuses": [400, 403],
       "meaning": "The callback URL is outside the key's configured allowlist. Job creation returns 400 and redelivery returns 403."
@@ -2666,6 +2844,7 @@
     "canary_key_unavailable": {"statuses": [503], "meaning": "The dedicated canary credential is unavailable, revoked or invalid."},
     "canary_response_mismatch": {"statuses": [503], "meaning": "A smoke check did not match its fixture or expected result."},
     "canary_storage_unavailable": {"statuses": [503], "meaning": "A canary fixture could not be stored or read."},
+    "cannot_revoke_current_owner": {"statuses": [409], "meaning": "Rotate the current owner credential before revoking it."},
     "duplicate_query_parameter": {"statuses": [400], "meaning": "A query parameter name appears more than once."},
     "file_unavailable": {"statuses": [502], "meaning": "The upstream file host did not provide the requested audio."},
     "files_expired": {
@@ -2674,8 +2853,9 @@
     },
     "forbidden": {
       "statuses": [403],
-      "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation."
+      "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation. Callback redelivery also returns this code when the caller cannot see the job."
     },
+    "idempotency_conflict": {"statuses": [409], "meaning": "The same idempotency key was reused with a different overlap."},
     "internal_error": {"statuses": [500], "meaning": "The Worker could not complete the request due to an internal failure."},
     "invalid_callback_url": {"statuses": [400], "meaning": "The callback URL is neither a string nor null."},
     "invalid_catalog_url": {
@@ -2685,19 +2865,23 @@
     "invalid_duration": {"statuses": [400], "meaning": "Match duration must be a positive integer in seconds."},
     "invalid_explicit": {"statuses": [400], "meaning": "The match explicit preference must be true or false."},
     "invalid_featured_type": {"statuses": [400], "meaning": "The featured collection type is unsupported for this route."},
+    "invalid_idempotency_key": {"statuses": [400], "meaning": "Send 32 cryptographically random bytes as lowercase hex in Idempotency-Key."},
     "invalid_identifier": {
       "statuses": [400],
       "meaning": "An identifier or identifier-like filter has an invalid value for this route."
     },
     "invalid_isrc": {"statuses": [400], "meaning": "The value is not a valid ISRC."},
     "invalid_job_type": {"statuses": [400], "meaning": "Job type must be track, album or playlist."},
-    "invalid_json": {"statuses": [400], "meaning": "The job request could not be read as a JSON object."},
+    "invalid_json": {"statuses": [400], "meaning": "The request could not be read as the expected JSON object."},
+    "invalid_key_id": {"statuses": [400], "meaning": "The credential ID must be the 64 lowercase hex characters returned by inventory."},
+    "invalid_key_label": {"statuses": [400], "meaning": "The callback policy label must be between 1 and 64 UTF-8 bytes."},
     "invalid_library_type": {"statuses": [400], "meaning": "The requested library filter is unsupported for this route."},
     "invalid_match_query": {
       "statuses": [400],
       "meaning": "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together."
     },
     "invalid_max_retries": {"statuses": [400], "meaning": "The job retry ceiling must be an integer from zero through six."},
+    "invalid_overlap": {"statuses": [400], "meaning": "The overlap must be between 60 and 86,400 seconds for owner keys or 0 and 86,400 for callback secrets."},
     "invalid_pagination": {
       "statuses": [400],
       "meaning": "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed."
@@ -2714,7 +2898,10 @@
     "invalid_usage_selector": {"statuses": [400], "meaning": "Use true or false for all, and omit key when all is true."},
     "job_ledger_unavailable": {"statuses": [503], "meaning": "The Worker could not access the job ledger."},
     "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs."},
-    "length_required": {"statuses": [411], "meaning": "A valid Content-Length header is required for job creation."},
+    "key_not_found": {"statuses": [404], "meaning": "No credential or eligible callback policy matches the supplied ID or label."},
+    "key_registry_unavailable": {"statuses": [503], "meaning": "The Worker could not check or update the credential registry."},
+    "key_rotation_in_progress": {"statuses": [409], "meaning": "The previous credential is still in its overlap window."},
+    "length_required": {"statuses": [411], "meaning": "A valid Content-Length header is required for this request."},
     "link_invalid_or_expired": {
       "statuses": [403],
       "meaning": "The proof for a stored-file GET or HEAD is missing, expired, or invalid for the current key and file. GET provides this code in its error body. HEAD returns status 403 and provides this code in X-Error-Code."

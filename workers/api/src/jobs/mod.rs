@@ -63,12 +63,7 @@ pub(crate) fn policies(env: &Env) -> Result<Policies, ApiError> {
     parse(raw.as_deref()).map_err(|_| ApiError::INTERNAL)
 }
 
-pub(crate) async fn create(
-    req: &Request,
-    env: &Env,
-    caller: &Caller,
-    log: &mut crate::RequestLog,
-) -> Result<Response, ApiError> {
+pub(crate) async fn bounded_body(req: &Request, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
     // Refuse oversized or unsized bodies before buffering anything.
     let length = req
         .headers()
@@ -77,7 +72,7 @@ pub(crate) async fn create(
         .flatten()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .ok_or(ApiError::LENGTH_REQUIRED)?;
-    if length > MAX_BODY_BYTES {
+    if length > max_bytes {
         return Err(ApiError::BODY_TOO_LARGE);
     }
     let body = req
@@ -86,9 +81,19 @@ pub(crate) async fn create(
         .bytes()
         .await
         .map_err(|_| ApiError::INVALID_JSON)?;
-    if body.len() > MAX_BODY_BYTES {
+    if body.len() > max_bytes {
         return Err(ApiError::BODY_TOO_LARGE);
     }
+    Ok(body)
+}
+
+pub(crate) async fn create(
+    req: &Request,
+    env: &Env,
+    caller: &Caller,
+    log: &mut crate::RequestLog,
+) -> Result<Response, ApiError> {
+    let body = bounded_body(req, MAX_BODY_BYTES).await?;
     let request = CreateRequest::parse(&body)?;
     if !can_access_kind(caller, request.kind) {
         return Err(ApiError::FORBIDDEN);
@@ -175,9 +180,9 @@ pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
     Ok(())
 }
 
-async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
+async fn find_owned(env: &Env, id: &str, caller: &Caller) -> Result<Option<Job>, ApiError> {
     if !valid_job_id(id) {
-        return Err(ApiError::NOT_FOUND);
+        return Ok(None);
     }
     let job: Option<Job> = ledger::call(
         env,
@@ -187,7 +192,12 @@ async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
         },
     )
     .await?;
-    job.filter(|job| can_access_kind(caller, job.kind()))
+    Ok(job.filter(|job| can_access_kind(caller, job.kind())))
+}
+
+async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
+    find_owned(env, id, caller)
+        .await?
         .ok_or(ApiError::NOT_FOUND)
 }
 
@@ -201,7 +211,9 @@ pub(super) fn status_response(job: &Job) -> Result<Response, ApiError> {
 }
 
 pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
-    let job = read(env, id, caller).await?;
+    let job = find_owned(env, id, caller)
+        .await?
+        .ok_or(ApiError::FORBIDDEN)?;
     let url = job
         .callback_url
         .as_deref()
@@ -221,14 +233,12 @@ pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Re
         },
     )
     .await?;
-    if !accepted.ok_or(ApiError::NOT_FOUND)? {
+    if !accepted.ok_or(ApiError::FORBIDDEN)? {
         return Err(ApiError::CALLBACK_NOT_REDELIVERABLE);
     }
     // The ledger has already armed reconciliation if the immediate queue send fails.
     consumer::enqueue_callback(env, id).await;
-    Response::empty()
-        .map(|response| response.with_status(202))
-        .map_err(|_| ApiError::INTERNAL)
+    Response::empty().map_err(|_| ApiError::INTERNAL)
 }
 
 pub(crate) async fn files(
