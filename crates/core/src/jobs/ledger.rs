@@ -810,7 +810,8 @@ impl Meta {
         next
     }
 
-    /// Reopen a failed delivery with a fresh budget, without reopening the job itself.
+    /// Reopen a failed delivery with a fresh callback attempt count. Any track retries
+    /// already charged to the shared budget still count.
     pub fn redeliver_callback(&mut self, job: &mut Job, now: u64) -> bool {
         if job.callback.state != CallbackState::Failed || job.callback_url.is_none() {
             return false;

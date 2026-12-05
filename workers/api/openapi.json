@@ -1896,7 +1896,7 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 6,
-            "description": "Optional shared ceiling on extra track transfer attempts and automatic callback retries. Asset errors are recorded after the first processing attempt when this value is set."
+            "description": "Optional shared ceiling on extra track transfer attempts and automatic callback retries. Manual redelivery resets callback attempts while earlier track retries still count. When this value is set, asset errors are recorded after one processing pass."
           }
         },
         "additionalProperties": false,
