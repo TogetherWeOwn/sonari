@@ -29,11 +29,18 @@ struct CachedTrack {
     tags_complete: bool,
     /// Digest of the tags in the stored file. Absent on files stored before it was recorded.
     tags_fingerprint: Option<String>,
+    /// When a refresh last confirmed the stored tags without rewriting the object.
+    checked_at: Option<u64>,
 }
 
 impl CachedTrack {
     fn refresh_due(&self, now: u64) -> bool {
-        refresh_due(self.tags_complete, self.object.uploaded().as_millis(), now)
+        let uploaded = self.object.uploaded().as_millis();
+        refresh_due(
+            self.tags_complete,
+            last_touch(uploaded, self.checked_at),
+            now,
+        )
     }
 
     /// Stream the retained bytes through the Worker for the tagger.
@@ -70,6 +77,31 @@ impl CachedTrack {
 
 fn has_tags(complete: bool, stored: Option<&str>, fresh: &str) -> bool {
     complete && stored == Some(fresh)
+}
+
+/// A skipped refresh leaves the object untouched, so its check time lives in a marker.
+fn last_touch(uploaded_at: u64, checked_at: Option<u64>) -> u64 {
+    uploaded_at.max(checked_at.unwrap_or(0))
+}
+
+fn checked_key(key: &str) -> String {
+    format!("{key}.checked")
+}
+
+async fn read_checked(bucket: &Bucket, key: &str, usage: &mut R2Usage) -> Option<u64> {
+    usage.class_b += 1;
+    let marker = bucket.head(checked_key(key)).await.ok()??;
+    Some(marker.uploaded().as_millis())
+}
+
+/// Record that the stored tags were confirmed current. This is a few bytes, against the
+/// full-file rewrite it replaces.
+async fn write_checked(bucket: &Bucket, key: &str, usage: &mut R2Usage) {
+    usage.class_a += 1;
+    let _ = bucket
+        .put(checked_key(key), Vec::<u8>::new())
+        .execute()
+        .await;
 }
 
 fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
@@ -172,6 +204,9 @@ pub(super) async fn store_track(
     )
     .await?;
     if cached.refresh_due(now_ms()) {
+        cached.checked_at = read_checked(&bucket, &key, usage).await;
+    }
+    if cached.refresh_due(now_ms()) {
         storage::ensure_job_can_write(env, job).await?;
         let tags = download::prepare_tags(
             env,
@@ -195,7 +230,9 @@ pub(super) async fn store_track(
                     "outcome": if skipped { "skipped" } else { "rewritten" },
                 })
             );
-            if !skipped {
+            if skipped {
+                write_checked(&bucket, &key, usage).await;
+            } else {
                 // The tagger reads from R2. The old object survives a failed rewrite, and either
                 // version can serve the job. A vanished object is an error, never a new fill here.
                 if let Ok(track) = retag(cached.into_tagged()?, tags).await {
@@ -378,6 +415,7 @@ async fn read_track(
             .get("tags-complete")
             .is_some_and(|value| value == "true"),
         tags_fingerprint: metadata.get("tags-fingerprint").cloned(),
+        checked_at: None,
         object,
         format,
         format_id,
@@ -435,6 +473,26 @@ mod tests {
         assert!(refresh_due(false, 10, 10 + TAG_REPAIR_AGE_MS));
         assert!(!refresh_due(true, 10, 10 + TAG_REFRESH_AGE_MS - 1));
         assert!(refresh_due(true, 10, 10 + TAG_REFRESH_AGE_MS));
+    }
+
+    #[test]
+    fn a_skipped_refresh_is_not_due_again_within_the_refresh_age() {
+        let uploaded = 10;
+        let checked = uploaded + TAG_REFRESH_AGE_MS + 5;
+        assert!(refresh_due(true, last_touch(uploaded, None), checked));
+        assert!(!refresh_due(
+            true,
+            last_touch(uploaded, Some(checked)),
+            checked + 1
+        ));
+        assert!(refresh_due(
+            true,
+            last_touch(uploaded, Some(checked)),
+            checked + TAG_REFRESH_AGE_MS
+        ));
+        // A rewrite newer than the marker takes over.
+        assert_eq!(last_touch(500, Some(100)), 500);
+        assert_eq!(checked_key("audio/v1/42/6"), "audio/v1/42/6.checked");
     }
 
     #[test]
