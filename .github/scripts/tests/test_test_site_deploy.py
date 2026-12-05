@@ -1,4 +1,5 @@
 import importlib
+from copy import deepcopy
 import os
 from pathlib import Path
 import sys
@@ -10,6 +11,15 @@ deploy = importlib.import_module("deploy-worker")
 
 
 class TestSiteDeploy(unittest.TestCase):
+    def test_lifecycle_readback_checks_every_rule_regardless_of_order(self):
+        actual = deepcopy(deploy.LIFECYCLE)
+        actual["rules"].reverse()
+        deploy.verify_lifecycle("downloads", deploy.LIFECYCLE, actual)
+
+        actual["rules"][-1]["deleteObjectsTransition"]["condition"]["maxAge"] = 1
+        with self.assertRaisesRegex(SystemExit, "lifecycle readback differs"):
+            deploy.verify_lifecycle("downloads", deploy.LIFECYCLE, actual)
+
     @patch.dict(os.environ, {
         "GITHUB_SHA": "c" * 40, "TEST_SITE_SHA": "a" * 40, "CREDENTIALS_KV_ID": "b" * 32,
     })
