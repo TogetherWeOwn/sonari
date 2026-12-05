@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use catalog_core::session::SessionError;
 use serde_json::Value;
-use worker::{AbortSignal, Delay, Env, Fetch, Request};
+use worker::{AbortSignal, Delay, Env, Request};
 
 use crate::routes::Call;
 use crate::{cost, now_ms, session, upstream, ApiError, CatalogResponse};
@@ -139,7 +139,7 @@ async fn attempt(
         }
     };
     cost::upstream();
-    let response = match Fetch::Request(request).send_with_signal(&signal).await {
+    let response = match crate::outbound::send(request, &signal).await {
         Ok(response) => response,
         Err(error) => return Ok(Err(io_failure(error))),
     };

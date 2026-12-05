@@ -17,6 +17,7 @@ import tomllib
 import urllib.parse
 
 import job_contract
+import load_test
 from test_site_sweep import Cloudflare, PROPAGATION_DELAYS, queue_attachments, validate_key
 
 MAX_RESPONSE_BYTES = 1 << 20
@@ -671,14 +672,87 @@ def test_site_contract(config, base_url, owner, sha):
     print(f"Generic job contract passed for {sha} at {base_url}", flush=True)
 
 
+def fixture_keys():
+    keys = [random_secrets.token_urlsafe(32) for _ in load_test.LABELS]
+    policies = {
+        label: {
+            "key_sha256": hashlib.sha256(key.encode()).hexdigest(),
+            "scopes": ["catalog", "download"],
+            "max_jobs_in_flight": cap,
+        }
+        for label, key, cap in zip(load_test.LABELS[1:], keys[1:], load_test.CAPS[1:], strict=True)
+    }
+    policies["owner"] = {"max_jobs_in_flight": load_test.CAPS[0]}
+    return keys, {
+        "OWNER_API_KEY": keys[0],
+        "KEY_POLICIES": json.dumps(policies),
+        "API_KEYS": "[]",
+        "QOBUZ_APP_ID": "000000001",
+        "QOBUZ_APP_SECRET": "fixture-app",
+        "QOBUZ_USER_AUTH_TOKEN": "fixture-user",
+    }
+
+
+def test_site_load(key):
+    if not re.fullmatch(r"load[0-9]+x[0-9]+", key):
+        raise SystemExit("Load site key must identify a single run and attempt")
+    config = worker_config(True, key)
+    sha, script = config["vars"]["DEPLOY_COMMIT"], config["name"]
+    subdomain = required("WORKERS_DEV_SUBDOMAIN")
+    if not re.fullmatch(r"[a-z0-9-]+", subdomain):
+        raise SystemExit("Invalid WORKERS_DEV_SUBDOMAIN")
+    cf = Cloudflare(required("CLOUDFLARE_API_TOKEN"), required("CLOUDFLARE_ACCOUNT_ID"))
+    keys, secrets = fixture_keys()
+    base_url = f"https://{script}.{subdomain}.workers.dev"
+    client = load_test.Client(base_url, script, keys)
+    report = {
+        "commit": sha,
+        "site": script,
+        "caps": dict(zip(load_test.LABELS, load_test.CAPS, strict=True)),
+        "result": "failed",
+    }
+    report_path = Path(required("LOAD_REPORT_PATH"))
+
+    try:
+        check_test_site_routing(script)
+        if cf.read(f"workers/scripts/{script}/settings") is not None:
+            raise SystemExit("Load test requires a fresh Worker")
+        provision_site_kv(config)
+        provision(config, SITE_LIFECYCLE)
+        deploy(config, secrets, sha)
+        check_test_site_routing(script, deployed=True)
+        status, health = health_check(base_url, sha)
+        if status != 200 or health.get("upstream") != "load-fixtures":
+            raise SystemExit("Refusing to send load to a Worker without the fixture marker")
+        verify_transfer_concurrency(config)
+        start = time.time_ns() // 1_000_000
+        load_test.run(client, sha, report)
+        end = time.time_ns() // 1_000_000
+        report["telemetry"] = load_test.telemetry(
+            cf.a, os.environ.get("LOAD_OBSERVABILITY_TOKEN") or cf.t, script, start, end,
+            config["limits"]["cpu_ms"], report["jobs"]["tracks"],
+        )
+        load_test.verify_telemetry(report["telemetry"], report["jobs"]["tracks"])
+        report["result"] = "passed"
+    except job_contract.ContractError as exc:
+        report["failure"] = str(exc)
+        raise SystemExit(f"Load test failed: {exc}") from None
+    finally:
+        report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+        print(report_path.read_text(), flush=True)
+
+
 def main():
     args = sys.argv[1:]
+    if len(args) == 2 and args[0] == "test-site-load":
+        test_site_load(args[1])
+        return
     if args in (["staging"], ["production"]):
         environment, key = args[0], None
     elif len(args) == 2 and args[0] in ("test-site", "test-site-contract"):
         environment, key = args
     else:
-        raise SystemExit("Expected staging, production, test-site <key>, or test-site-contract <key>")
+        raise SystemExit("Expected staging, production, test-site <key>, test-site-contract <key>, or test-site-load <key>")
     config = worker_config(environment != "production", key)
     subdomain = required("WORKERS_DEV_SUBDOMAIN")
     if not re.fullmatch(r"[a-z0-9-]+", subdomain):

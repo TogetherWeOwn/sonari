@@ -25,6 +25,11 @@ pub(crate) fn pace(next: &mut u64, now: u64, cooldown: Option<u32>) -> u64 {
 }
 
 pub(crate) async fn permit(env: &Env) -> Result<(), ApiError> {
+    // No upstream service to protect in the fixture Worker. Keep job transfer
+    // pacing active so consumer backpressure is still exercised.
+    if cfg!(feature = "load-fixtures") {
+        return Ok(());
+    }
     let deadline = now_ms() + MAX_INLINE_WAIT_MS;
     loop {
         let wait: u64 = ledger::call(env, &Command::UpstreamPace { cooldown: None }).await?;

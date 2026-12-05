@@ -301,10 +301,7 @@ impl Observability {
             ));
         let request = Request::new_with_init(&self.endpoint, &init).ok()?;
         let timeout = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(20_000));
-        let mut response = Fetch::Request(request)
-            .send_with_signal(&timeout)
-            .await
-            .ok()?;
+        let mut response = crate::outbound::send(request, &timeout).await.ok()?;
         if response.status_code() != 200 {
             return None;
         }
