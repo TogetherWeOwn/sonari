@@ -67,6 +67,7 @@ struct RequestLog {
     cache_stale: bool,
     /// Audit trail: which configured key called (label only, never the key) and which job.
     key: Option<String>,
+    usage_hash: Option<String>,
     job: Option<String>,
 }
 
@@ -114,16 +115,35 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         ..RequestLog::default()
     };
     let (result, activity) = cost::measure(handle(&req, &env, &ctx, route, &mut log)).await;
+    if let Some(hash) = log.usage_hash.take() {
+        let traffic = if matches!(route, Route::TlsTrace) {
+            cost::Traffic::default()
+        } else {
+            activity.traffic
+        };
+        keys::record_request(&env, &ctx, hash, started, traffic, &log);
+    }
     let (mut response, error) = match result {
         Ok(response) => (response, None),
-        Err(error) => (error.response(&log.request_id)?, Some(error.code())),
+        Err(error) => {
+            let mut response = error.response(&log.request_id)?;
+            if matches!(route, Route::JobFile(..)) && req.inner().method() == "HEAD" {
+                response.headers_mut().set("X-Error-Code", error.code())?;
+            }
+            (response, Some(error.code()))
+        }
     };
     if response.status_code() == 405 {
-        response.headers_mut().set("Allow", route.method())?;
+        response
+            .headers_mut()
+            .set("Allow", &route.methods().join(", "))?;
     }
-    response
-        .headers_mut()
-        .set("Cache-Control", "private, no-store")?;
+    let cache_control = if matches!(route, Route::JobFile(..)) {
+        "private, no-store, no-transform"
+    } else {
+        "private, no-store"
+    };
+    response.headers_mut().set("Cache-Control", cache_control)?;
     response
         .headers_mut()
         .set("X-Request-Id", &log.request_id)?;
@@ -145,6 +165,7 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
         _ => return,
     }
     let ((), activity) = cost::measure(async {
+        jobs::sweep(&env).await;
         session::hourly(&env).await;
         credentials::hourly(&env).await;
     })
@@ -180,7 +201,7 @@ async fn handle(
         return Err(ApiError::NOT_FOUND);
     }
     // The raw method: workers-rs reads unknown extension methods as GET.
-    if req.inner().method() != route.method() {
+    if !route.methods().contains(&req.inner().method().as_str()) {
         return Err(ApiError::METHOD_NOT_ALLOWED);
     }
     // Only routed requests spend the key's request budget.
@@ -191,7 +212,7 @@ async fn handle(
             Route::KeyUsage => return keys::summary(env, caller).await,
             _ => {}
         }
-        keys::record_request(env, ctx, caller, &log.request_id);
+        log.usage_hash = Some(caller.key_sha256());
     }
     if matches!(route, Route::Health) {
         return health(env, log.version.as_deref());
@@ -200,6 +221,7 @@ async fn handle(
     if let Some(caller) = &caller {
         match route {
             Route::Canary => return canary::prepare(env).await,
+            Route::Usage => return keys::history(req, env, caller).await,
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) => return jobs::status(env, id, caller).await,
             Route::JobRedeliver(id) => return jobs::redeliver(env, id, caller).await,
@@ -753,7 +775,7 @@ mod tests {
     fn key_self_authenticates_before_usage_reads() {
         let route = Route::from_path("/v1/keys/self");
         assert_eq!(route.name(), "/v1/keys/self");
-        assert_eq!(route.method(), "GET");
+        assert_eq!(route.methods(), ["GET"]);
         let key = Some("Bearer service-key");
         let revoked = policies(true);
         // A legacy reader entry must not re-enable a revoked service key.
@@ -790,7 +812,7 @@ mod tests {
         }
         let summary = Route::from_path("/v1/keys/usage");
         assert_eq!(summary.name(), "/v1/keys/usage");
-        assert_eq!(summary.method(), "GET");
+        assert_eq!(summary.methods(), ["GET"]);
         assert_eq!(
             authorize(key, "owner-key", "", &active, summary.access())
                 .err()

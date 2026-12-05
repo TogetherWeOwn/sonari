@@ -1,6 +1,6 @@
 //! Best-effort artwork reuse in the private downloads bucket.
 
-use catalog_core::jobs::R2Usage;
+use catalog_core::jobs::{hex, R2Usage};
 use catalog_core::tagger::{picture_size, Picture, MAX_PICTURE_BYTES};
 use futures_util::lock::Mutex;
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,7 @@ impl<'a> CoverCache<'a> {
         )
         .await;
         self.usage.add(access.usage);
+        crate::cost::cache(access.outcome == Outcome::Hit);
         console_log!(
             "{}",
             json!({
@@ -67,7 +68,7 @@ impl<'a> CoverCache<'a> {
 }
 
 fn cache_key(url: &Url) -> String {
-    format!("cache/covers/v1/{:x}", Sha256::digest(url.as_str()))
+    format!("cache/covers/v1/{}", hex(&Sha256::digest(url.as_str())))
 }
 
 // Only validated JPEGs and PNGs enter the cache. Other pictures still take the original

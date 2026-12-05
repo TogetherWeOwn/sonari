@@ -31,6 +31,7 @@ pub enum Route<'a> {
     Match,
     KeySelf,
     KeyUsage,
+    Usage,
     Jobs,
     Job(&'a str),
     JobRedeliver(&'a str),
@@ -74,6 +75,7 @@ routes! {
     ["match"] => Self::Match,
     ["keys", "self"] => Self::KeySelf,
     ["keys", "usage"] => Self::KeyUsage,
+    ["usage"] => Self::Usage,
     ["session", "status"] => Self::SessionStatus,
     ["ops", "smoke-canary"] => Self::Canary,
     ["ops", "tls"] => Self::TlsTrace,
@@ -129,6 +131,7 @@ impl<'a> Route<'a> {
             Self::Match => "/v1/match",
             Self::KeySelf => "/v1/keys/self",
             Self::KeyUsage => "/v1/keys/usage",
+            Self::Usage => "/v1/usage",
             Self::Jobs => "/v1/jobs",
             Self::Job(_) => "/v1/jobs/:id",
             Self::JobRedeliver(_) => "/v1/jobs/:id/callback/redeliver",
@@ -140,7 +143,7 @@ impl<'a> Route<'a> {
     pub fn access(self) -> Access {
         match self {
             Self::SessionStatus | Self::TlsTrace | Self::KeyUsage | Self::Canary => Access::Owner,
-            Self::OpenApi | Self::KeySelf => Access::AnyKey,
+            Self::OpenApi | Self::KeySelf | Self::Usage => Access::AnyKey,
             Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
             Self::TrackFile(_)
             | Self::TrackDownload(_)
@@ -153,10 +156,11 @@ impl<'a> Route<'a> {
         }
     }
 
-    pub fn method(self) -> &'static str {
+    pub fn methods(self) -> &'static [&'static str] {
         match self {
-            Self::Jobs | Self::JobRedeliver(_) | Self::Canary => "POST",
-            _ => "GET",
+            Self::Jobs | Self::JobRedeliver(_) | Self::Canary => &["POST"],
+            Self::JobFile(..) => &["GET", "HEAD"],
+            _ => &["GET"],
         }
     }
 
@@ -258,6 +262,7 @@ impl<'a> Route<'a> {
             | Self::TrackDownload(_)
             | Self::KeySelf
             | Self::KeyUsage
+            | Self::Usage
             | Self::Jobs
             | Self::Job(_)
             | Self::JobRedeliver(_)
@@ -465,7 +470,7 @@ mod tests {
         ];
         for (path, ttl) in cases {
             let route = Route::from_path(path.split('?').next().unwrap());
-            assert_eq!(route.method(), "GET", "{path}");
+            assert_eq!(route.methods(), ["GET"], "{path}");
             assert_eq!(route.access(), Access::Catalog, "{path}");
             assert_eq!(cache_entry(path).map(|(_, ttl)| ttl), Some(ttl), "{path}");
         }
@@ -582,25 +587,25 @@ mod tests {
     #[test]
     fn job_routes_need_the_download_scope() {
         let cases = [
-            ("/v1/jobs", "/v1/jobs", "POST"),
-            ("/v1/jobs/abc", "/v1/jobs/:id", "GET"),
+            ("/v1/jobs", "/v1/jobs", &["POST"][..]),
+            ("/v1/jobs/abc", "/v1/jobs/:id", &["GET"][..]),
             (
                 "/v1/jobs/abc/callback/redeliver",
                 "/v1/jobs/:id/callback/redeliver",
-                "POST",
+                &["POST"][..],
             ),
-            ("/v1/jobs/abc/files", "/v1/jobs/:id/files", "GET"),
+            ("/v1/jobs/abc/files", "/v1/jobs/:id/files", &["GET"][..]),
             (
                 "/v1/jobs/abc/files/01-01.flac",
                 "/v1/jobs/:id/files/:name",
-                "GET",
+                &["GET", "HEAD"][..],
             ),
         ];
-        for (path, name, method) in cases {
+        for (path, name, methods) in cases {
             let route = Route::from_path(path);
             assert_eq!(route.name(), name);
             assert_eq!(route.access(), Access::Download, "{path}");
-            assert_eq!(route.method(), method);
+            assert_eq!(route.methods(), methods);
         }
         assert_eq!(
             Route::from_path("/v1/session/status").access(),

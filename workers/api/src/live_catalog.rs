@@ -103,7 +103,7 @@ impl Failure {
             Self::Unavailable(seconds) => {
                 ApiError::UPSTREAM_UNAVAILABLE.with_retry_after(seconds.unwrap_or(5).max(1))
             }
-            Self::Timeout => ApiError::UPSTREAM_TIMEOUT.with_retry_after(5),
+            Self::Timeout => ApiError::UPSTREAM_CATALOG_TIMEOUT.with_retry_after(5),
         }
     }
 
@@ -283,6 +283,14 @@ impl Breaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_timeout_has_a_retryable_service_unavailable_error() {
+        let error = Failure::Timeout.response();
+        assert_eq!(error.status(), 503);
+        assert_eq!(error.code(), "upstream_catalog_timeout");
+        assert_eq!(error.retry_after(), Some(5));
+    }
 
     #[test]
     fn retries_are_bounded_and_backoff_is_jittered() {

@@ -434,43 +434,26 @@
       "get": {
         "operationId": "downloadJobFile",
         "summary": "Download or resume a stored job file",
-        "description": "Follow the URL returned by the files listing and send the same bearer key. An unsupported Range is ignored. If-Range takes an ETag and a mismatch returns the full file.",
+        "description": "Send the same bearer key with the signed URL from the files listing. Repeat single-range GET requests to resume successive chunks of the file. Unsupported units, malformed headers, or multiple ranges in one request are ignored. If-None-Match is evaluated first. A nonmatching If-Range returns the entire file. When a link expires, obtain a fresh link from the files listing and resume using the same validator.",
         "x-access": "download",
         "parameters": [
           {"$ref": "#/components/parameters/JobId"},
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "description": "Stored filename.",
-            "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$"}
-          },
-          {
-            "name": "expires",
-            "in": "query",
-            "required": true,
-            "description": "Expiry in Unix seconds from the signed link.",
-            "schema": {"type": "integer", "minimum": 0}
-          },
-          {
-            "name": "signature",
-            "in": "query",
-            "required": true,
-            "description": "Signature from the signed link.",
-            "schema": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}
-          },
+          {"$ref": "#/components/parameters/JobFileName"},
+          {"$ref": "#/components/parameters/JobFileExpiry"},
+          {"$ref": "#/components/parameters/JobFileSignature"},
+          {"$ref": "#/components/parameters/JobFileIfNoneMatch"},
           {
             "name": "Range",
             "in": "header",
             "required": false,
-            "description": "Optional single byte range, such as bytes=0-1023 or bytes=-512.",
+            "description": "One byte range, such as bytes=0-1023, bytes=1024-, or bytes=-512.",
             "schema": {"type": "string"}
           },
           {
             "name": "If-Range",
             "in": "header",
             "required": false,
-            "description": "Optional ETag validator for Range.",
+            "description": "Send the strong ETag or the exact HTTP-date from Last-Modified. Weak ETags are treated as a mismatch.",
             "schema": {"type": "string"}
           }
         ],
@@ -479,13 +462,11 @@
             "description": "Entire stored file.",
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-              "Content-Disposition": {"description": "Suggested attachment filename.", "schema": {"type": "string"}},
-              "Content-Length": {
-                "description": "Number of bytes in this response body.",
-                "schema": {"type": "integer", "minimum": 0}
-              },
-              "ETag": {"description": "Validator for resuming the same file.", "schema": {"type": "string"}},
-              "Accept-Ranges": {"description": "Unit supported for byte ranges.", "schema": {"const": "bytes"}}
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "Content-Length": {"$ref": "#/components/headers/JobFileLength"},
+              "Content-Disposition": {"$ref": "#/components/headers/JobFileDisposition"}
             },
             "content": {
               "audio/flac": {"schema": {"type": "string", "format": "binary"}},
@@ -499,17 +480,12 @@
             "description": "Requested byte range.",
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-              "Content-Disposition": {"description": "Suggested attachment filename.", "schema": {"type": "string"}},
-              "Content-Length": {
-                "description": "Number of bytes in this response body.",
-                "schema": {"type": "integer", "minimum": 0}
-              },
-              "ETag": {"description": "Validator for resuming the same file.", "schema": {"type": "string"}},
-              "Accept-Ranges": {"description": "Unit supported for byte ranges.", "schema": {"const": "bytes"}},
-              "Content-Range": {
-                "description": "Returned byte interval and total file length, or bytes */length for an unsatisfiable request.",
-                "schema": {"type": "string"}
-              }
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "Content-Length": {"$ref": "#/components/headers/JobFileLength"},
+              "Content-Disposition": {"$ref": "#/components/headers/JobFileDisposition"},
+              "Content-Range": {"$ref": "#/components/headers/JobFileRange"}
             },
             "content": {
               "audio/flac": {"schema": {"type": "string", "format": "binary"}},
@@ -519,15 +495,13 @@
               "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
             }
           },
-          "416": {
-            "description": "Unsatisfiable single byte range. The body is empty.",
+          "304": {
+            "description": "A current entity tag matched If-None-Match. The body is empty.",
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-              "Accept-Ranges": {"description": "Unit supported for byte ranges.", "schema": {"const": "bytes"}},
-              "Content-Range": {
-                "description": "Returned byte interval and total file length, or bytes */length for an unsatisfiable request.",
-                "schema": {"type": "string"}
-              }
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"}
             }
           },
           "400": {"$ref": "#/components/responses/Error400"},
@@ -535,6 +509,130 @@
           "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
           "410": {"$ref": "#/components/responses/Error410"},
+          "416": {
+            "description": "Unsatisfiable single byte range. The body is empty.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "Content-Range": {"$ref": "#/components/headers/JobFileRange"}
+            }
+          },
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "inspectJobFile",
+        "summary": "Read headers for a stored job file",
+        "description": "Send the original bearer key with the signed URL. Range and If-Range are ignored. Every response has an empty body.",
+        "x-access": "download",
+        "parameters": [
+          {"$ref": "#/components/parameters/JobId"},
+          {"$ref": "#/components/parameters/JobFileName"},
+          {"$ref": "#/components/parameters/JobFileExpiry"},
+          {"$ref": "#/components/parameters/JobFileSignature"},
+          {"$ref": "#/components/parameters/JobFileIfNoneMatch"}
+        ],
+        "responses": {
+          "200": {
+            "description": "The stored file metadata, including the same Content-Type and Content-Length as a full GET. The body is empty.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "Content-Length": {"$ref": "#/components/headers/JobFileLength"},
+              "Content-Disposition": {"$ref": "#/components/headers/JobFileDisposition"}
+            }
+          },
+          "304": {
+            "description": "A current entity tag matched If-None-Match. The body is empty.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"}
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "403": {
+            "description": "Bearer authorization failed or the signature is missing, invalid, or expired.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "404": {
+            "description": "The requested resource is absent or not visible.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "410": {
+            "description": "The file recorded for the job is no longer available in storage.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "429": {
+            "description": "The request budget was exceeded.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"},
+              "Retry-After": {"description": "Seconds before retrying.", "schema": {"const": 60}}
+            }
+          },
+          "500": {
+            "description": "Internal error.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "503": {
+            "description": "Job ledger or storage unavailable.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          }
+        }
+      }
+    },
+    "/v1/usage": {
+      "get": {
+        "operationId": "getDailyUsage",
+        "summary": "Read daily usage by API key",
+        "description": "Returns inclusive UTC days, oldest first, within today and the preceding 30 days. Omit both dates for today. Omit from to start on to, or omit to to end today. Days without recorded activity return zeros. Traffic from in-progress requests can take time to appear.",
+        "x-access": "any-key",
+        "parameters": [
+          {"name": "from", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "to", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "key", "in": "query", "description": "Defaults to the calling key. The owner can specify another configured key label.", "schema": {"type": "string"}},
+          {"name": "all", "in": "query", "description": "Set to true as the owner to include all configured keys, including revoked service keys. Omit key when using all=true.", "schema": {"type": "boolean", "default": false}}
+        ],
+        "responses": {
+          "200": {
+            "description": "Daily usage for the requested credentials.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MeteredUsage"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
@@ -1230,6 +1328,40 @@
         "description": "Identifier returned when the job was created.",
         "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
       },
+      "JobFileName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "Stored filename.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$"
+        }
+      },
+      "JobFileExpiry": {
+        "name": "expires",
+        "in": "query",
+        "required": true,
+        "description": "Expiry in Unix seconds from the signed link.",
+        "schema": {"type": "integer", "minimum": 0}
+      },
+      "JobFileSignature": {
+        "name": "signature",
+        "in": "query",
+        "required": true,
+        "description": "Signature from the signed link.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        }
+      },
+      "JobFileIfNoneMatch": {
+        "name": "If-None-Match",
+        "in": "header",
+        "required": false,
+        "description": "Use * or a comma-separated list of entity tags. Weak and strong tags match by their opaque value.",
+        "schema": {"type": "string"}
+      },
       "SearchQuery": {
         "name": "q",
         "in": "query",
@@ -1264,6 +1396,34 @@
       "UpstreamRetryAfter": {
         "description": "When present, the number of seconds to wait before retrying an upstream failure or cooldown.",
         "schema": {"type": "integer", "minimum": 1}
+      },
+      "JobFileAcceptRanges": {
+        "description": "Supported range unit.",
+        "schema": {"const": "bytes"}
+      },
+      "JobFileETag": {
+        "description": "Strong entity tag for this stored file.",
+        "schema": {"type": "string"}
+      },
+      "JobFileLastModified": {
+        "description": "R2 upload timestamp as an HTTP-date, with second precision.",
+        "schema": {"type": "string"}
+      },
+      "JobFileLength": {
+        "description": "Byte count for the selected response, or the full file size on HEAD.",
+        "schema": {"type": "integer", "minimum": 0}
+      },
+      "JobFileDisposition": {
+        "description": "Attachment with an ASCII filename and a UTF-8 percent-encoded filename*.",
+        "schema": {"type": "string"}
+      },
+      "JobFileRange": {
+        "description": "Returned byte interval and total size, or bytes */size for an unsatisfiable request.",
+        "schema": {"type": "string"}
+      },
+      "JobFileErrorCode": {
+        "description": "Stable code from the error catalog for a bodyless HEAD error.",
+        "schema": {"type": "string"}
       }
     },
     "responses": {
@@ -1295,8 +1455,8 @@
         "headers": {
           "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
           "Allow": {
-            "description": "HTTP method supported by this path.",
-            "schema": {"type": "string", "enum": ["GET", "POST"]}
+            "description": "HTTP methods supported by this path.",
+            "schema": {"type": "string", "enum": ["GET", "GET, HEAD", "POST"]}
           }
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
@@ -1458,12 +1618,15 @@
               "invalid_json",
               "invalid_library_type",
               "invalid_match_query",
+              "invalid_max_retries",
               "invalid_pagination",
               "invalid_quality",
               "invalid_request_url",
               "invalid_search_query",
               "invalid_search_type",
               "invalid_upc",
+              "invalid_usage_range",
+              "invalid_usage_selector",
               "job_ledger_unavailable",
               "jobs_in_flight_limit",
               "length_required",
@@ -1491,6 +1654,7 @@
               "unknown_field",
               "unsupported_file",
               "upstream_authentication_required",
+              "upstream_catalog_timeout",
               "upstream_circuit_open",
               "upstream_credentials_unavailable",
               "upstream_error",
@@ -1793,6 +1957,10 @@
             "properties": {
               "title": {"type": ["string", "null"]},
               "upc": {"type": ["string", "null"]},
+              "failure_reason": {
+                "type": ["string", "null"],
+                "description": "Job-level error code when the remaining work was stopped."
+              },
               "tracks": {
                 "type": "array",
                 "items": {
@@ -1805,6 +1973,15 @@
                     "isrc": {"type": ["string", "null"]},
                     "status": {"type": "string", "enum": ["queued", "running", "done", "failed"]},
                     "attempts": {"type": "integer", "minimum": 0},
+                    "retry_count": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Number of transfer attempts after the first."
+                    },
+                    "last_error_code": {
+                      "type": ["string", "null"],
+                      "description": "Most recent track error code, including after a successful retry."
+                    },
                     "file": {"type": ["string", "null"]},
                     "bytes": {"type": ["integer", "null"]},
                     "format_id": {"type": ["integer", "null"]},
@@ -1818,6 +1995,8 @@
                     "isrc",
                     "status",
                     "attempts",
+                    "retry_count",
+                    "last_error_code",
                     "file",
                     "bytes",
                     "format_id",
@@ -1858,7 +2037,7 @@
                 ]
               }
             },
-            "required": ["title", "upc", "tracks", "assets", "callback"]
+            "required": ["title", "upc", "failure_reason", "tracks", "assets", "callback"]
           }
         ]
       },
@@ -1922,7 +2101,13 @@
             "default": 27,
             "description": "Maximum quality. 27 or 7 asks for high-resolution FLAC, 6 for CD-quality FLAC, and 5 for MP3."
           },
-          "callback_url": {"anyOf": [{"type": "string", "format": "uri"}, {"type": "null"}]}
+          "callback_url": {"anyOf": [{"type": "string", "format": "uri"}, {"type": "null"}]},
+          "max_retries": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 6,
+            "description": "Optional shared ceiling on extra track transfer attempts and automatic callback retries. Manual redelivery resets callback attempts while earlier track retries still count. When this value is set, asset errors are recorded after one processing pass."
+          }
         },
         "additionalProperties": false,
         "required": ["type", "id"]
@@ -2034,6 +2219,37 @@
         "type": "object",
         "properties": {"id": {"type": ["string", "null"]}, "name": {"type": ["string", "null"]}},
         "required": ["id", "name"]
+      },
+      "MeteredUsage": {
+        "type": "object",
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["label", "days"],
+              "properties": {
+                "label": {"type": "string"},
+                "days": {"type": "array", "items": {"$ref": "#/components/schemas/DailyMeteredUsage"}}
+              }
+            }
+          }
+        }
+      },
+      "DailyMeteredUsage": {
+        "type": "object",
+        "required": ["day", "jobs_started", "jobs_succeeded", "jobs_failed", "r2_bytes_served", "upstream_calls", "cache_hits", "cache_misses"],
+        "properties": {
+          "day": {"type": "string", "format": "date"},
+          "jobs_started": {"type": "integer", "minimum": 0, "description": "Jobs admitted on this UTC date."},
+          "jobs_succeeded": {"type": "integer", "minimum": 0, "description": "Jobs reaching done on this UTC date."},
+          "jobs_failed": {"type": "integer", "minimum": 0, "description": "Jobs reaching failed or partial on this UTC date."},
+          "r2_bytes_served": {"type": "integer", "minimum": 0, "description": "Payload lengths of successful file responses, including the selected length of a 206 response. A disconnected client may receive less."},
+          "upstream_calls": {"type": "integer", "minimum": 0, "description": "Music-store requests attempted for the key, including retries, request-triggered credential refresh and CDN downloads during a job."},
+          "cache_hits": {"type": "integer", "minimum": 0, "description": "Catalog response and job audio, cover, or booklet cache hits attributed to the key."},
+          "cache_misses": {"type": "integer", "minimum": 0, "description": "Catalog response and job audio, cover, or booklet cache misses attributed to the key."}
+        }
       },
       "KeyUsage": {
         "type": "object",
@@ -2481,6 +2697,7 @@
       "statuses": [400],
       "meaning": "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together."
     },
+    "invalid_max_retries": {"statuses": [400], "meaning": "The job retry ceiling must be an integer from zero through six."},
     "invalid_pagination": {
       "statuses": [400],
       "meaning": "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed."
@@ -2493,12 +2710,14 @@
     },
     "invalid_search_type": {"statuses": [400], "meaning": "The requested search result type is not supported."},
     "invalid_upc": {"statuses": [400], "meaning": "The value is not a supported UPC, EAN or GTIN."},
+    "invalid_usage_range": {"statuses": [400], "meaning": "Usage dates must be ordered YYYY-MM-DD values in the retained UTC window."},
+    "invalid_usage_selector": {"statuses": [400], "meaning": "Use true or false for all, and omit key when all is true."},
     "job_ledger_unavailable": {"statuses": [503], "meaning": "The Worker could not access the job ledger."},
     "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs."},
     "length_required": {"statuses": [411], "meaning": "A valid Content-Length header is required for job creation."},
     "link_invalid_or_expired": {
       "statuses": [403],
-      "meaning": "The signed file link is missing its proof, expired, or invalid for the current key and file."
+      "meaning": "The proof for a stored-file GET or HEAD is missing, expired, or invalid for the current key and file. GET provides this code in its error body. HEAD returns status 403 and provides this code in X-Error-Code."
     },
     "method_not_allowed": {"statuses": [405], "meaning": "The method is unsupported for the route. Read the Allow header."},
     "not_found": {
@@ -2550,6 +2769,7 @@
       "statuses": [502],
       "meaning": "The catalog request was rejected because upstream authentication was required."
     },
+    "upstream_catalog_timeout": {"statuses": [503], "meaning": "The upstream catalog request exceeded its last attempt deadline."},
     "upstream_circuit_open": {
       "statuses": [503],
       "meaning": "This Worker isolate has temporarily paused upstream catalog calls after failures."
@@ -2561,7 +2781,7 @@
       "meaning": "The upstream throttled the request or the shared upstream pacing clock could not grant a permit in time. Honor Retry-After when present."
     },
     "upstream_rejected_query": {"statuses": [400], "meaning": "The upstream rejected the catalog query."},
-    "upstream_timeout": {"statuses": [503], "meaning": "The upstream catalog request exceeded its last attempt deadline."},
+    "upstream_timeout": {"statuses": [502], "meaning": "The upstream file host timed out before starting a queued track transfer."},
     "upstream_unavailable": {"statuses": [503], "meaning": "The upstream catalog returned a server error or could not be reached."}
   }
 }

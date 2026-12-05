@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use catalog_core::jobs::{PartBuffer, R2Usage, PART_BYTES};
+use catalog_core::jobs::{multipart_etag, object_checksum, PartBuffer, R2Usage, PART_BYTES};
 use futures_util::StreamExt;
 use worker::{Bucket, HttpMetadata};
 
@@ -27,8 +27,29 @@ pub(super) async fn upload_with_metadata(
     key: &str,
     content_type: &str,
     custom: HashMap<String, String>,
+    body: Chunks,
+    usage: &mut R2Usage,
+) -> Result<u64, SourceError> {
+    upload_with_checkpoint(
+        bucket,
+        key,
+        content_type,
+        custom,
+        body,
+        usage,
+        async |_, _| Ok(()),
+    )
+    .await
+}
+
+pub(super) async fn upload_with_checkpoint(
+    bucket: &Bucket,
+    key: &str,
+    content_type: &str,
+    custom: HashMap<String, String>,
     mut body: Chunks,
     usage: &mut R2Usage,
+    checkpoint: impl AsyncFnOnce(u64, String) -> Result<(), SourceError>,
 ) -> Result<u64, SourceError> {
     let metadata = || HttpMetadata {
         content_type: Some(content_type.to_owned()),
@@ -82,25 +103,32 @@ pub(super) async fn upload_with_metadata(
         return Err(error);
     }
     let tail = buffer.finish();
-    usage.class_a += 1;
-    usage.bytes_written += tail.len() as u64;
-    match upload {
+    let (object, expected) = match upload {
         None => {
             if total == 0 {
                 return Err(SourceError::retryable("empty_file"));
             }
-            bucket
+            let checksum = object_checksum(&tail);
+            let etag: String = checksum.iter().map(|byte| format!("{byte:02x}")).collect();
+            checkpoint(total, etag.clone()).await?;
+            usage.class_a += 1;
+            usage.bytes_written += total;
+            let object = bucket
                 .put(key, tail)
                 .http_metadata(metadata())
                 .custom_metadata(custom)
+                .md5(checksum)
                 .execute()
                 .await
-                .map_err(|_| storage())?;
+                .map_err(|_| storage())?
+                .ok_or_else(storage)?;
+            (object, etag)
         }
         Some(multipart) => {
             if !tail.is_empty() {
                 let number = u16::try_from(parts.len() + 1).map_err(|_| storage())?;
                 usage.class_a += 1;
+                usage.bytes_written += tail.len() as u64;
                 match multipart.upload_part(number, tail).await {
                     Ok(part) => parts.push(part),
                     Err(_) => {
@@ -109,15 +137,36 @@ pub(super) async fn upload_with_metadata(
                     }
                 }
             }
-            let upload_id = multipart.upload_id().await;
-            if multipart.complete(parts).await.is_err() {
-                // `complete` consumes the handle; reopen it to release the stored parts.
-                if let Ok(open) = bucket.resume_multipart_upload(key, upload_id) {
-                    let _ = open.abort().await;
+            let etag = multipart_etag(parts.iter().map(|part| part.etag())).ok_or_else(storage);
+            let ready = async {
+                let etag = etag?;
+                checkpoint(total, etag.clone()).await?;
+                Ok::<_, SourceError>(etag)
+            }
+            .await;
+            let etag = match ready {
+                Ok(etag) => etag,
+                Err(error) => {
+                    let _ = multipart.abort().await;
+                    return Err(error);
                 }
-                return Err(storage());
+            };
+            let upload_id = multipart.upload_id().await;
+            usage.class_a += 1;
+            match multipart.complete(parts).await {
+                Ok(object) => (object, etag),
+                Err(_) => {
+                    // `complete` consumes the handle; reopen it to release the stored parts.
+                    if let Ok(open) = bucket.resume_multipart_upload(key, upload_id) {
+                        let _ = open.abort().await;
+                    }
+                    return Err(storage());
+                }
             }
         }
+    };
+    if object.size() != total || object.etag() != expected {
+        return Err(SourceError::retryable("storage_checksum_mismatch"));
     }
     Ok(total)
 }

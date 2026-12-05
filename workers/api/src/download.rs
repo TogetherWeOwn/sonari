@@ -83,10 +83,11 @@ pub(crate) async fn tagged(
     request_id: Option<&str>,
     cache: Option<&mut CoverCache<'_>>,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
+    let queued = cache.is_some();
     let (track, tags, tags_complete) =
         prepare_tags(env, &track_id.to_string(), query, cache).await?;
     let file = track_file::resolve(env, track_id, quality, request_id).await?;
-    let source = open_file(env, file.url.expose()).await?;
+    let source = open_file(env, file.url.expose(), queued).await?;
     let (format, body) = start(source, tags).await?;
     Ok(TaggedFile {
         track,
@@ -163,6 +164,7 @@ pub(crate) async fn fetch_cover(env: &Env, url: &Url) -> Option<Picture> {
 async fn open_file(
     env: &Env,
     url: &str,
+    queued: bool,
 ) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
     let url = Url::parse(url).map_err(|_| ApiError::UPSTREAM)?;
     let headers = Headers::new();
@@ -187,11 +189,15 @@ async fn open_file(
     )));
     let response = match future::select(send, timeout).await {
         future::Either::Left((Ok(response), _)) => response,
+        future::Either::Right(_) if queued => return Err(ApiError::UPSTREAM_TIMEOUT),
         _ => return Err(file_unavailable()),
     };
     upstream::observe(env, &response).await?;
-    if response.status_code() != 200 {
-        return Err(file_unavailable());
+    match response.status_code() {
+        200 => {}
+        408 if queued => return Err(ApiError::UPSTREAM_TIMEOUT),
+        404 | 410 if queued => return Err(ApiError::NOT_FOUND),
+        _ => return Err(file_unavailable()),
     }
     let expected = declared_length(&response);
     let body = body_stream(&response).map_err(|_| file_unavailable())?;
@@ -400,20 +406,27 @@ fn disposition(track: &Track, track_id: u64, format: Format) -> String {
         (artist, "") => artist.to_owned(),
         (artist, title) => format!("{artist} - {title}"),
     };
-    let name: String = stem
+    let stem = safe_file_stem(&stem);
+    let name = format!("{}.{}", stem.trim(), format.extension());
+    let ascii: String = name
         .chars()
+        .map(|character| if character.is_ascii() { character } else { '_' })
+        .collect();
+    attachment_disposition(&ascii, &name)
+}
+
+pub(crate) fn safe_file_stem(stem: &str) -> String {
+    stem.chars()
         .map(|character| match character {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             character if character.is_control() => '_',
             character => character,
         })
         .take(200)
-        .collect();
-    let name = format!("{}.{}", name.trim(), format.extension());
-    let ascii: String = name
-        .chars()
-        .map(|character| if character.is_ascii() { character } else { '_' })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn attachment_disposition(ascii: &str, name: &str) -> String {
     let encoded: String = name
         .bytes()
         .map(|byte| match byte {

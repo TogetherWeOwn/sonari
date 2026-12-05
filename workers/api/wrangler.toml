@@ -55,6 +55,7 @@ max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 100
 max_concurrency = 1
+dead_letter_queue = "catalog-api-jobs-dead"
 
 [[durable_objects.bindings]]
 name = "JOB_LEDGER"
@@ -105,6 +106,7 @@ max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 100
 max_concurrency = 1
+dead_letter_queue = "catalog-api-jobs-staging-dead"
 
 [[env.staging.durable_objects.bindings]]
 name = "JOB_LEDGER"

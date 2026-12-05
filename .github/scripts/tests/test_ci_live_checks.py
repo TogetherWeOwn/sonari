@@ -1,0 +1,42 @@
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ci_live_checks
+
+
+class LiveChecksTest(unittest.TestCase):
+    def test_dependency_files_skip_live_checks(self):
+        for paths in ("Cargo.lock\0", "crates/core/Cargo.toml\0Cargo.lock\0"):
+            with self.subTest(paths=paths), patch.object(ci_live_checks, "git", return_value=paths):
+                self.assertFalse(ci_live_checks.needs_live_checks("base", "head"))
+
+    def test_dependency_adaptations_need_explicit_marker_on_a_single_commit(self):
+        paths = "Cargo.lock\0crates/core/src/jobs/signing.rs\0"
+        marker = "chore(deps): update crypto [skip live qobuz]"
+        for changes, history, subject, expected in (
+            (paths, "head base", marker, False),
+            (paths, "head base", "fix: change signing", True),
+            (paths, "head parent", marker, True),
+            (paths, "head base elsewhere", marker, True),
+            ("crates/core/src/jobs/signing.rs\0", "head base", marker, True),
+        ):
+            with self.subTest(changes=changes, history=history, subject=subject):
+                with patch.object(ci_live_checks, "git", side_effect=[changes, history, subject]):
+                    self.assertEqual(ci_live_checks.needs_live_checks("base", "head"), expected)
+
+    def test_release_workflow_skip_requires_marker_and_no_runtime_changes(self):
+        paths = ".github/workflows/ci.yml\0.github/scripts/ci_live_checks.py\0AGENTS.md\0"
+        marker = "ci: pin reviewed release [skip live qobuz]"
+        for changes, history, subject, expected in (
+            (paths, "head base", marker, False),
+            (paths, "head base", "ci: pin reviewed release", True),
+            (paths, "head parent", marker, True),
+            (paths + "workers/api/src/lib.rs\0", "head base", marker, True),
+            (paths + ".github/scripts/deploy-worker.py\0", "head base", marker, True),
+        ):
+            with self.subTest(changes=changes, history=history, subject=subject):
+                with patch.object(ci_live_checks, "git", side_effect=[changes, history, subject]):
+                    self.assertEqual(ci_live_checks.needs_live_checks("base", "head"), expected)

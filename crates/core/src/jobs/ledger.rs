@@ -68,6 +68,20 @@ pub struct StoredFile {
     pub format_id: Option<u8>,
 }
 
+/// Expected identity persisted before making a complete track object visible in R2.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct UploadCheckpoint {
+    pub file: StoredFile,
+    /// R2's content checksum (the multipart ETag for a multipart upload).
+    pub etag: String,
+}
+
+impl UploadCheckpoint {
+    pub fn matches(&self, size: u64, etag: &str) -> bool {
+        self.file.bytes == size && self.etag == etag
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TrackTask {
     pub track_id: String,
@@ -83,6 +97,12 @@ pub struct TrackTask {
     pub retry_at: u64,
     pub file: Option<StoredFile>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub retry_count: u32,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub upload: Option<UploadCheckpoint>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -140,12 +160,17 @@ pub struct Job {
     /// Last ledger activity; reconciliation resends work for jobs that stall.
     pub touched_at: u64,
     pub finished_at: Option<u64>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
     pub callback_url: Option<String>,
     pub callback: Callback,
     pub tracks: Vec<TrackTask>,
     pub assets: Vec<AssetTask>,
     #[serde(default)]
     pub retries_used: u32,
+    /// Optional shared limit on extra track transfers and automatic callback deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -183,6 +208,9 @@ impl Job {
                     retry_at: 0,
                     file: None,
                     error: None,
+                    retry_count: 0,
+                    last_error_code: None,
+                    upload: None,
                 }
             })
             .collect();
@@ -225,11 +253,13 @@ impl Job {
             created_at: now,
             touched_at: now,
             finished_at: None,
+            failure_reason: None,
             callback_url: request.callback_url.clone(),
             callback: Callback::default(),
             tracks,
             assets,
             retries_used: 0,
+            max_retries: request.max_retries,
         }
     }
 
@@ -307,6 +337,7 @@ impl Job {
         let mut value = self.summary();
         value["title"] = json!(self.title);
         value["upc"] = json!(self.upc);
+        value["failure_reason"] = json!(self.failure_reason);
         value["tracks"] = self
             .tracks
             .iter()
@@ -319,6 +350,8 @@ impl Job {
                     "isrc": track.isrc,
                     "status": track.state,
                     "attempts": track.attempts,
+                    "retry_count": track.retry_count,
+                    "last_error_code": track.last_error_code.as_ref().or(track.error.as_ref()),
                     "file": track.file.as_ref().map(|file| &file.name),
                     "bytes": track.file.as_ref().map(|file| file.bytes),
                     "format_id": track.file.as_ref().and_then(|file| file.format_id),
@@ -342,7 +375,9 @@ impl Job {
             CallbackState::None if self.callback_url.is_none() => Value::Null,
             _ => json!({
                 "status": if self.callback.state == CallbackState::Failed
-                    && self.callback.attempts >= CALLBACK_ATTEMPTS
+                    && (self.callback.attempts >= CALLBACK_ATTEMPTS
+                        || (!callback_rejected(self.callback.last_status)
+                            && self.callback_retry_budget_exhausted()))
                 {
                     json!("dead_lettered")
                 } else {
@@ -358,6 +393,14 @@ impl Job {
         value
     }
 
+    fn callback_retry_budget_exhausted(&self) -> bool {
+        self.max_retries.is_some_and(|max| {
+            self.retries_used
+                .saturating_add(self.callback.attempts.saturating_sub(1))
+                >= max
+        })
+    }
+
     pub fn owned_by(&self, key_sha256: &str) -> bool {
         !self.key_sha256.is_empty() && self.key_sha256 == key_sha256
     }
@@ -367,6 +410,11 @@ impl Job {
 pub enum CallbackNext {
     Stop,
     Retry { delay_seconds: u32 },
+}
+
+fn callback_rejected(status: Option<u16>) -> bool {
+    // Redirects and 4xx other than 408/429 mean the receiver rejected the request itself.
+    status.is_some_and(|status| (300..500).contains(&status) && status != 408 && status != 429)
 }
 
 /// Exponential backoff for callback deliveries: 30 s doubling, capped at one hour.
@@ -386,6 +434,8 @@ pub struct Lease {
     pub token: u64,
     #[serde(default)]
     pub audio_key: Option<String>,
+    #[serde(default)]
+    recover_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -420,7 +470,9 @@ pub enum Acquire {
     Wait,
     /// The start interval or the last failed attempt's backoff has yet to elapse.
     Later(u32),
-    /// The track or job has no transfer attempts left.
+    /// The transfer budget is exhausted. This lease may only verify a committed object.
+    Recover { token: u64 },
+    /// The track has neither transfer attempts nor a checkpoint left.
     Exhausted,
     /// Nothing to do: the track already finished or the job is gone.
     Skip,
@@ -531,6 +583,9 @@ impl Meta {
         if task.state.terminal() {
             return Acquire::Skip;
         }
+        if task.retry_at > now {
+            return Acquire::Later(seconds_until(task.retry_at, now));
+        }
         let audio_key = track_cache_key(&task.track_id, job.quality);
         let held = self.leases.iter().any(|lease| {
             (lease.job == job.id && lease.track == index)
@@ -539,17 +594,19 @@ impl Meta {
         if held || self.leases.len() >= max_concurrency.max(1) as usize {
             return Acquire::Wait;
         }
-        let next = self.next_transfer_at.max(task.retry_at);
-        if next > now {
-            return Acquire::Later(seconds_until(next, now));
+        if self.next_transfer_at > now {
+            return Acquire::Later(seconds_until(self.next_transfer_at, now));
         }
-        if task.attempts >= MAX_ATTEMPTS
-            || (task.attempts > 0 && job.retries_used >= MAX_JOB_RETRIES)
-        {
+        let recover = !can_attempt(task.attempts, job.retries_used, job.max_retries);
+        if recover && task.upload.is_none() {
             return Acquire::Exhausted;
         }
-        job.retries_used += u32::from(task.attempts > 0);
-        task.attempts += 1;
+        if !recover {
+            let retry = u32::from(task.attempts > 0);
+            job.retries_used += retry;
+            task.retry_count += retry;
+            task.attempts += 1;
+        }
         task.state = TaskState::Running;
         job.touched_at = now;
         self.next_transfer_at = now + TRANSFER_INTERVAL_MS;
@@ -561,8 +618,39 @@ impl Meta {
             until: now + LEASE_MS,
             token,
             audio_key,
+            recover_only: recover,
         });
-        Acquire::Go { token }
+        if recover {
+            Acquire::Recover { token }
+        } else {
+            Acquire::Go { token }
+        }
+    }
+
+    pub fn checkpoint_upload(
+        &self,
+        job: &mut Job,
+        index: usize,
+        token: u64,
+        upload: UploadCheckpoint,
+        now: u64,
+    ) -> bool {
+        if !self
+            .live_lease(&job.id, index, now)
+            .is_some_and(|lease| lease.token == token && !lease.recover_only)
+        {
+            return false;
+        }
+        let Some(track) = job
+            .tracks
+            .get_mut(index)
+            .filter(|track| !track.state.terminal())
+        else {
+            return false;
+        };
+        track.upload = Some(upload);
+        job.touched_at = now;
+        true
     }
 
     /// Take an account-wide transfer slot for a direct (non-job) download. Direct slots share
@@ -581,6 +669,7 @@ impl Meta {
             until: now + LEASE_MS,
             token,
             audio_key: None,
+            recover_only: false,
         });
         Some(token)
     }
@@ -610,7 +699,7 @@ impl Meta {
         else {
             return Completion::default();
         };
-        self.leases.remove(position);
+        let lease = self.leases.remove(position);
         let Some(task) = job.tracks.get_mut(index) else {
             return Completion::default();
         };
@@ -618,25 +707,30 @@ impl Meta {
             return Completion::default();
         }
         job.touched_at = now;
+        task.retry_at = 0;
         let mut retry = false;
         match outcome {
             Outcome::Stored(file) => {
                 task.state = TaskState::Done;
                 task.file = Some(file);
                 task.error = None;
+                task.upload = None;
             }
             Outcome::Failed {
                 error,
                 retryable,
                 retry_delay,
             } => {
+                task.last_error_code = Some(error.clone());
                 task.error = Some(error);
+                let transfer_retry = can_attempt(task.attempts, job.retries_used, job.max_retries);
                 retry =
-                    retryable && task.attempts < MAX_ATTEMPTS && job.retries_used < MAX_JOB_RETRIES;
-                task.retry_at = now + u64::from(retry_delay) * 1_000;
+                    retryable && !lease.recover_only && (transfer_retry || task.upload.is_some());
                 task.state = if retry {
+                    task.retry_at = now + u64::from(retry_delay) * 1_000;
                     TaskState::Queued
                 } else {
+                    task.upload = None;
                     TaskState::Failed
                 };
             }
@@ -647,27 +741,14 @@ impl Meta {
         }
     }
 
-    /// A delivery that waited too long for a slot fails its track, unless another delivery
-    /// is transferring it right now.
-    pub fn give_up(&mut self, job: &mut Job, index: usize, error: &str, now: u64) -> Completion {
-        if self.live_lease(&job.id, index, now).is_some() {
-            return Completion::default();
-        }
-        self.leases
-            .retain(|lease| !(lease.job == job.id && lease.track == index));
-        let Some(task) = job.tracks.get_mut(index) else {
-            return Completion::default();
-        };
-        if task.state.terminal() {
-            return Completion::default();
-        }
+    /// Close a track with no transfer attempts or recoverable upload left.
+    pub fn exhaust_track(&mut self, job: &mut Job, index: usize, now: u64) -> bool {
+        let task = &mut job.tracks[index];
         task.state = TaskState::Failed;
-        task.error = Some(error.to_owned());
+        task.error = Some("retry_budget_exhausted".to_owned());
+        task.last_error_code.clone_from(&task.error);
         job.touched_at = now;
-        Completion {
-            retry: false,
-            notify: self.settle(job, now),
-        }
+        self.settle(job, now)
     }
 
     /// Record asset results, given in the job's asset order.
@@ -700,6 +781,9 @@ impl Meta {
     /// Running transfers keep their leases (and account slots) until they finish or expire.
     pub fn abandon(&mut self, job: &mut Job, error: &str, now: u64) -> bool {
         let error = Some(error.to_owned());
+        if !job.is_terminal() {
+            job.failure_reason.clone_from(&error);
+        }
         for track in job
             .tracks
             .iter_mut()
@@ -707,6 +791,8 @@ impl Meta {
         {
             track.state = TaskState::Failed;
             track.error.clone_from(&error);
+            track.last_error_code.clone_from(&error);
+            track.upload = None;
         }
         for asset in job
             .assets
@@ -765,12 +851,14 @@ impl Meta {
         callback.last_status = status;
         callback.at = Some(now);
         callback.claimed_until = None;
+        let retry_budget_exhausted = job.callback_retry_budget_exhausted();
+        let callback = &mut job.callback;
         let next = if status.is_some_and(|status| (200..300).contains(&status)) {
             callback.state = CallbackState::Delivered;
             CallbackNext::Stop
         } else if callback.attempts >= CALLBACK_ATTEMPTS
-            // Redirects and 4xx other than 408/429 mean the receiver rejected the request itself.
-            || status.is_some_and(|status| (300..500).contains(&status) && status != 408 && status != 429)
+            || retry_budget_exhausted
+            || callback_rejected(status)
         {
             callback.state = CallbackState::Failed;
             CallbackNext::Stop
@@ -788,7 +876,8 @@ impl Meta {
         next
     }
 
-    /// Reopen a failed delivery with a fresh budget, without reopening the job itself.
+    /// Reopen a failed delivery with a fresh callback attempt count. Any track retries
+    /// already charged to the shared budget still count.
     pub fn redeliver_callback(&mut self, job: &mut Job, now: u64) -> bool {
         if job.callback.state != CallbackState::Failed || job.callback_url.is_none() {
             return false;
@@ -816,7 +905,7 @@ impl Meta {
                     .tracks
                     .iter()
                     .enumerate()
-                    .filter(|(_, track)| !track.state.terminal())
+                    .filter(|(_, track)| !track.state.terminal() && track.retry_at <= now)
                     .map(|(index, _)| index)
                     .collect();
                 plan.assets = job.assets.iter().any(|asset| !asset.state.terminal());
@@ -866,6 +955,11 @@ impl Meta {
     }
 }
 
+fn can_attempt(attempts: u32, retries_used: u32, max_retries: Option<u32>) -> bool {
+    attempts < MAX_ATTEMPTS
+        && (attempts == 0 || retries_used < max_retries.unwrap_or(MAX_JOB_RETRIES))
+}
+
 fn seconds_until(time: u64, now: u64) -> u32 {
     u32::try_from(time.saturating_sub(now).div_ceil(1_000))
         .unwrap_or(u32::MAX)
@@ -883,6 +977,7 @@ mod tests {
             id: "a1".into(),
             quality: 27,
             callback_url: callback.then(|| "https://hooks.example/done".into()),
+            max_retries: None,
         };
         let plan = Plan {
             title: Some("Synthetic".into()),
@@ -1062,23 +1157,6 @@ mod tests {
     }
 
     #[test]
-    fn giving_up_never_touches_a_running_transfer() {
-        let mut meta = Meta::default();
-        let mut album = job("j1", 2, false);
-        meta.admit(&album, 1, 0);
-        go(&mut meta, &mut album, 0, 0);
-        assert_eq!(
-            meta.give_up(&mut album, 0, "wait_exhausted", 1),
-            Completion::default()
-        );
-        assert_eq!(album.tracks[0].state, TaskState::Running);
-        assert_eq!(meta.in_flight(), 1);
-        meta.give_up(&mut album, 1, "wait_exhausted", 1);
-        assert_eq!(album.tracks[1].state, TaskState::Failed);
-        assert_eq!(meta.in_flight(), 1);
-    }
-
-    #[test]
     fn failures_retry_then_fail_and_mixed_results_are_partial() {
         let mut meta = Meta::default();
         let mut album = job("j1", 2, true);
@@ -1116,6 +1194,100 @@ mod tests {
     }
 
     #[test]
+    fn album_finishes_after_injected_upstream_failures() {
+        let mut album = job("j1", 2, false);
+        let mut meta = Meta::default();
+        meta.admit(&album, 1, 0);
+        meta.complete_assets(&mut album, cover(), 0);
+        let mut now = 0;
+        for (index, errors) in [
+            (0, vec!["upstream_error", "upstream_timeout"]),
+            (1, vec!["upstream_rate_limited"]),
+        ] {
+            for (attempt, error) in errors.iter().enumerate() {
+                let token = go(&mut meta, &mut album, index, now);
+                let delay = track_retry_delay(attempt as u32 + 1, 0.0, 0);
+                let result = meta.complete(
+                    &mut album,
+                    index,
+                    token,
+                    Outcome::Failed {
+                        error: (*error).to_owned(),
+                        retryable: true,
+                        retry_delay: delay,
+                    },
+                    now,
+                );
+                assert!(result.retry);
+                now += u64::from(delay) * 1_000;
+                assert_eq!(
+                    meta.acquire(&mut album, index, 4, now - 1),
+                    Acquire::Later(1)
+                );
+            }
+            let token = go(&mut meta, &mut album, index, now);
+            meta.complete(&mut album, index, token, stored("track.flac"), now);
+            let detail = album.detail();
+            assert_eq!(detail["tracks"][index]["retry_count"], errors.len());
+            assert_eq!(
+                detail["tracks"][index]["last_error_code"],
+                *errors.last().unwrap()
+            );
+            assert!(detail["tracks"][index]["error"].is_null());
+            now += TRANSFER_INTERVAL_MS;
+        }
+        assert_eq!(album.status(), JobStatus::Done);
+    }
+
+    #[test]
+    fn a_recovered_upload_checks_size_and_checksum_and_needs_no_new_transfer() {
+        let mut album = job("j1", 1, false);
+        let mut meta = Meta::default();
+        meta.admit(&album, 1, 0);
+        for attempt in 0..MAX_ATTEMPTS - 1 {
+            go(&mut meta, &mut album, 0, u64::from(attempt) * LEASE_MS);
+        }
+        let last_attempt = u64::from(MAX_ATTEMPTS - 1) * LEASE_MS;
+        let first = go(&mut meta, &mut album, 0, last_attempt);
+        let Outcome::Stored(file) = stored("01-01.flac") else {
+            unreachable!()
+        };
+        let checkpoint = UploadCheckpoint {
+            file,
+            etag: "checksum".into(),
+        };
+        assert!(meta.checkpoint_upload(&mut album, 0, first, checkpoint.clone(), last_attempt + 1));
+        // The upload committed, but the consumer died before recording completion.
+        let mut album: Job = serde_json::from_slice(&serde_json::to_vec(&album).unwrap()).unwrap();
+        let now = last_attempt + LEASE_MS + 2;
+        let Acquire::Recover { token: next } = meta.acquire(&mut album, 0, 4, now) else {
+            panic!("expected a recovery-only lease");
+        };
+        assert_eq!(album.tracks[0].attempts, MAX_ATTEMPTS);
+        assert!(!meta.checkpoint_upload(&mut album, 0, first, checkpoint, now));
+        let checkpoint = album.tracks[0].upload.clone().unwrap();
+        assert!(!meta.checkpoint_upload(&mut album, 0, next, checkpoint.clone(), now));
+        assert!(!checkpoint.matches(9, "checksum"));
+        assert!(!checkpoint.matches(10, "different"));
+        assert!(checkpoint.matches(10, "checksum"));
+        let mut missing = album.clone();
+        let mut missing_meta = meta.clone();
+        assert!(
+            !missing_meta
+                .complete(&mut missing, 0, next, failure(true), now)
+                .retry
+        );
+        assert_eq!(missing.tracks[0].state, TaskState::Failed);
+        assert!(missing.tracks[0].upload.is_none());
+
+        meta.complete(&mut album, 0, next, Outcome::Stored(checkpoint.file), now);
+        assert_eq!(album.tracks[0].state, TaskState::Done);
+        assert_eq!(album.tracks[0].retry_count, MAX_ATTEMPTS - 1);
+        assert!(album.tracks[0].upload.is_none());
+        assert_eq!(meta.acquire(&mut album, 0, 4, now), Acquire::Skip);
+    }
+
+    #[test]
     fn retry_delay_increases_with_jitter_and_honors_the_bounded_header() {
         assert_eq!(track_retry_delay(1, 0.0, 0), 8);
         assert_eq!(track_retry_delay(1, 0.5, 0), 10);
@@ -1123,6 +1295,85 @@ mod tests {
         assert_eq!(track_retry_delay(2, 1.0, 0), 24);
         assert_eq!(track_retry_delay(2, 1.0, 60), 60);
         assert_eq!(track_retry_delay(2, 1.0, 999), 300);
+    }
+
+    #[test]
+    fn requested_retry_limit_is_shared_by_tracks_and_callbacks() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 2, true);
+        album.max_retries = Some(1);
+
+        let first = go(&mut meta, &mut album, 0, 0);
+        assert!(meta.complete(&mut album, 0, first, failure(true), 0).retry);
+        let retry = go(&mut meta, &mut album, 0, 8_000);
+
+        let mut album: Job = serde_json::from_value(serde_json::to_value(album).unwrap()).unwrap();
+        assert_eq!(album.retries_used, 1);
+        meta.complete(&mut album, 0, retry, stored("01-01.flac"), 8_000);
+        let second = go(&mut meta, &mut album, 1, 10_000);
+        assert!(
+            !meta
+                .complete(&mut album, 1, second, failure(true), 10_000)
+                .retry
+        );
+        assert!(meta.complete_assets(&mut album, vec![Err("unavailable".into())], 11_000));
+
+        let delivery = claim(&mut meta, &mut album, 11_000);
+        assert_eq!(
+            meta.record_callback(&mut album, delivery, Some(503), 11_000),
+            CallbackNext::Stop
+        );
+        assert_eq!(album.detail()["callback"]["status"], "dead_lettered");
+    }
+
+    #[test]
+    fn zero_retry_limit_covers_lost_transfers_and_callback_claims() {
+        let mut meta = Meta::default();
+        let mut track = job("track", 1, true);
+        track.max_retries = Some(0);
+
+        go(&mut meta, &mut track, 0, 0);
+        assert_eq!(meta.acquire(&mut track, 0, 1, LEASE_MS), Acquire::Exhausted);
+        meta.exhaust_track(&mut track, 0, LEASE_MS);
+        assert!(meta.complete_assets(&mut track, vec![Err("unavailable".into())], LEASE_MS));
+
+        claim(&mut meta, &mut track, LEASE_MS);
+        assert_eq!(
+            meta.claim_callback(&mut track, LEASE_MS + CALLBACK_CLAIM_MS),
+            Claim::Drop
+        );
+        assert_eq!(track.callback.attempts, 1);
+        assert_eq!(track.detail()["callback"]["status"], "dead_lettered");
+    }
+
+    #[test]
+    fn zero_retry_limit_allows_reading_a_checkpoint_after_an_ambiguous_upload() {
+        let mut meta = Meta::default();
+        let mut track = job("track", 1, false);
+        track.max_retries = Some(0);
+        let token = go(&mut meta, &mut track, 0, 0);
+        let Outcome::Stored(file) = stored("01-01.flac") else {
+            unreachable!()
+        };
+        let checkpoint = UploadCheckpoint {
+            file: file.clone(),
+            etag: "checksum".into(),
+        };
+        assert!(meta.checkpoint_upload(&mut track, 0, token, checkpoint, 1));
+        let outcome = Outcome::Failed {
+            error: "storage_error".into(),
+            retryable: true,
+            retry_delay: 8,
+        };
+        assert!(meta.complete(&mut track, 0, token, outcome, 2).retry);
+        let Acquire::Recover { token } = meta.acquire(&mut track, 0, 1, 8_002) else {
+            panic!("expected a recovery-only lease");
+        };
+        meta.complete(&mut track, 0, token, Outcome::Stored(file), 8_002);
+        assert_eq!(track.tracks[0].state, TaskState::Done);
+        assert_eq!(track.tracks[0].attempts, 1);
+        assert_eq!(track.tracks[0].retry_count, 0);
+        assert_eq!(track.retries_used, 0);
     }
 
     #[test]
@@ -1361,6 +1612,11 @@ mod tests {
         let plan = meta.reconcile(&mut album, STALE_JOB_MS);
         assert!(plan.callback && plan.tracks.is_empty());
         assert_eq!(album.status(), JobStatus::Partial);
+        assert_eq!(album.detail()["failure_reason"], "job_stalled");
+        assert_eq!(
+            album.detail()["tracks"][1]["last_error_code"],
+            "job_stalled"
+        );
         assert!(meta.active.is_empty());
         // A callback whose message was lost is redriven once it is overdue.
         assert_eq!(
@@ -1379,6 +1635,7 @@ mod tests {
             id: "a1".into(),
             quality: 27,
             callback_url: None,
+            max_retries: None,
         };
         let track = |number| PlannedTrack {
             track_id: "1".into(),

@@ -51,10 +51,14 @@ mod tests {
                 template
             );
             let operations = paths[template].as_object().unwrap();
-            let method = route.method().to_ascii_lowercase();
+            let methods: BTreeSet<_> = route
+                .methods()
+                .iter()
+                .map(|method| method.to_ascii_lowercase())
+                .collect();
             assert_eq!(
-                operations.keys().collect::<Vec<_>>(),
-                [&method],
+                operations.keys().cloned().collect::<BTreeSet<_>>(),
+                methods,
                 "{template}"
             );
             let (access, denial) = match route.access() {
@@ -63,17 +67,34 @@ mod tests {
                 Access::Owner => ("owner", "403"),
                 Access::Download => ("download", "403"),
             };
-            let operation = &operations[&method];
-            assert_eq!(operation["x-access"], access, "{template}");
-            assert_eq!(
-                operation["responses"][denial]["$ref"],
-                format!("#/components/responses/Error{denial}"),
-                "{template} must document the route's authentication failure"
-            );
-            assert!(
-                operation.get("security").is_none(),
-                "{template} must inherit bearer auth"
-            );
+            for method in methods {
+                let operation = &operations[&method];
+                assert_eq!(operation["x-access"], access, "{template}");
+                if method == "head" {
+                    let denied = &operation["responses"][denial];
+                    assert_eq!(
+                        denied["headers"]["X-Error-Code"]["$ref"],
+                        "#/components/headers/JobFileErrorCode",
+                        "{template} must document the HEAD error code header"
+                    );
+                    for response in operation["responses"].as_object().unwrap().values() {
+                        assert!(
+                            response.get("content").is_none(),
+                            "{template} HEAD is bodyless"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        operation["responses"][denial]["$ref"],
+                        format!("#/components/responses/Error{denial}"),
+                        "{template} must document the route's authentication failure"
+                    );
+                }
+                assert!(
+                    operation.get("security").is_none(),
+                    "{template} must inherit bearer auth"
+                );
+            }
         }
     }
 

@@ -193,7 +193,7 @@ async fn probe_health(env: &Env, version: Option<&str>) -> Result<(), ApiError> 
         && body["ok"] == true
         && body["name"].as_str().is_some_and(|name| !name.is_empty())
         && matches!(route, Route::Health)
-        && route.method() == "GET"
+        && route.methods() == ["GET"]
         && valid_sha)
         .then_some(())
         .ok_or(ApiError::CANARY_RESPONSE_MISMATCH)
@@ -305,6 +305,7 @@ pub(super) fn fixture_job(now: u64) -> Job {
         id: "123".into(),
         quality: 5,
         callback_url: None,
+        max_retries: None,
     };
     let plan = Plan {
         title: Some("Canary fixture".into()),
@@ -355,6 +356,6 @@ mod tests {
     fn provision_requires_owner_and_post() {
         let route = Route::from_path("/v1/ops/smoke-canary");
         assert_eq!(route.access(), Access::Owner);
-        assert_eq!(route.method(), "POST");
+        assert_eq!(route.methods(), ["POST"]);
     }
 }

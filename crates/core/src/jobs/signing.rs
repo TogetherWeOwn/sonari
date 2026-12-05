@@ -1,4 +1,4 @@
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -77,6 +77,10 @@ mod tests {
     #[test]
     fn links_verify_only_for_the_signing_key_and_before_expiry() {
         let signature = link_signature(KEY, "job", "01-01.flac", 1_900);
+        assert_eq!(
+            signature,
+            "b086ca58f3224c04851e2cdbd44df5bbdd4b387593602cdcebcdcf6812af2f7b"
+        );
         assert!(verify_link(
             KEY,
             "job",
