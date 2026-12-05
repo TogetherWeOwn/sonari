@@ -31,6 +31,8 @@ jobs:
   rust:
     if: github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && inputs.stage_only)
     name: Rust checks
+    env:
+      CARGO_DENY_VERSION: '0.22.3'
     # Main packages the staged Worker on GitHub-hosted runners.
     runs-on: >-
       ${{ github.event_name == 'pull_request'
@@ -98,6 +100,32 @@ jobs:
           key: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
           # Main test-site runs can build PR code. Release builds fetch dependencies directly.
           lookup-only: ${{ github.event_name == 'push' }}
+      - name: Cache prebuilt cargo-deny
+        if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only != 'true'
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/cargo-deny.tar.gz
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_DENY_VERSION }}
+      - name: Check Rust dependencies
+        if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only != 'true'
+        shell: bash
+        run: |
+          case "$(uname -m)" in
+            x86_64) checksum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
+            aarch64) checksum=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d ;;
+            *) echo 'Unsupported architecture for cargo-deny' >&2; exit 1 ;;
+          esac
+          release="cargo-deny-$CARGO_DENY_VERSION-$(uname -m)-unknown-linux-musl"
+          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+          if [[ ! -f "$archive" ]]; then
+            curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+              "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$release.tar.gz"
+          fi
+          # Verify restored archives as well as fresh downloads.
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+          tool_dir=$(mktemp -d "$RUNNER_TEMP/cargo-deny.XXXXXX")
+          tar -xzf "$archive" -C "$tool_dir" --strip-components=1 "$release/cargo-deny"
+          PATH="$tool_dir:$PATH" cargo +stable deny --locked check advisories bans licenses sources
       - name: Lint
         if: steps.scope.outputs.docs_only != 'true'
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
