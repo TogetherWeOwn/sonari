@@ -91,38 +91,103 @@ class Client:
     def __init__(self, base):
         self.base = base
         self.host = urlsplit(base).netloc
+        self.error_codes = {}
 
     def request(self, label, path, key, expected, *, payload=None, error=None,
-                read=read_json, quiet=False):
+                read=read_json, quiet=False, method=None, send_headers=None, expect_headers=None):
         headers = {"User-Agent": "catalog-job-contract/1.0"}
         if key is not None:
             headers["Authorization"] = f"Bearer {key}"
         if payload is not None:
             headers["Content-Type"] = "application/json"
+        headers.update(send_headers or {})
+        method = method or ("POST" if payload is not None else "GET")
         try:
             with closing(HTTPSConnection(self.host, timeout=30)) as connection:
                 connection.request(
-                    "POST" if payload is not None else "GET", path,
+                    method, path,
                     body=json.dumps(payload) if payload is not None else None, headers=headers,
                 )
                 response = connection.getresponse()
-                rid = response.getheader("X-Request-Id") or response.getheader("CF-Ray") or ""
+                worker_rid = response.getheader("X-Request-Id") or ""
+                rid = worker_rid or response.getheader("CF-Ray") or ""
                 rid = rid if RID.fullmatch(rid) else "missing"
                 status = response.status
                 if not quiet or status not in expected:
                     print(f"{label} HTTP {status} rid={rid}", flush=True)
                 require(status in expected, f"{label} returned an unexpected HTTP status")
                 require(rid != "missing", f"{label} returned no request ID")
+                for header, value in (expect_headers or {}).items():
+                    require(response.getheader(header) == value, f"{label} returned the wrong {header}")
                 if status < 400:
                     return (read(response) if read else None), rid
-                body = read_json(response)
-                require(error is None or body.get("error") == error, f"{label} returned the wrong error code")
-                require(error is None or body.get("request_id") == rid,
-                        f"{label} returned an inconsistent request ID")
+                require(worker_rid == rid, f"{label} returned no Worker request ID")
+                body = self.check_error(label, response, method, error, rid)
                 return body, rid
         except (OSError, HTTPException, ValueError):
             # Never include response bodies, signed paths, headers, or socket exceptions.
             raise ContractError(f"{label} request failed") from None
+
+    def check_error(self, label, response, method, expected, rid):
+        body = {}
+        if method == "HEAD":
+            require(response.read(1) == b"", f"{label} returned a HEAD body")
+            code = response.getheader("X-Error-Code")
+        else:
+            require((response.getheader("Content-Type") or "").split(";")[0] == "application/json",
+                    f"{label} returned a non-JSON error")
+            body = read_json(response)
+            details = obj(body.get("error"))
+            require(body.keys() == {"error"}
+                    and details.keys() == {"code", "message", "retryable", "request_id"}
+                    and isinstance(details["message"], str) and details["message"].strip()
+                    and type(details["retryable"]) is bool and details["request_id"] == rid,
+                    f"{label} returned an invalid error envelope")
+            code = details["code"]
+        require(isinstance(code, str) and (expected is None or code == expected),
+                f"{label} returned the wrong error code")
+        entry = self.error_codes.get(code, {})
+        require(response.status in entry.get("statuses", []),
+                f"{label} returned an undocumented error code or status")
+        if method != "HEAD":
+            require(details["retryable"] is entry.get("retryable") and details["message"] == entry.get("meaning"),
+                    f"{label} returned error details that differ from OpenAPI")
+        if response.status in (429, 503):
+            delay = response.getheader("Retry-After") or ""
+            require(re.fullmatch(r"[1-9][0-9]*", delay) is not None,
+                    f"{label} returned an invalid Retry-After")
+        return body
+
+
+def verify_errors(api, owner):
+    spec, _ = api.request("private OpenAPI", "/v1/openapi.json", owner, (200,))
+    api.error_codes = obj(spec.get("x-error-codes"))
+    require(api.error_codes and obj(spec.get("paths")), "OpenAPI is missing its error catalog or paths")
+
+    for template, operations in spec["paths"].items():
+        if template == "/health":
+            continue
+        path = template.replace("{id}", "00000000-0000-4000-8000-000000000000").replace("{name}", "01-01.flac")
+        for method, operation in operations.items():
+            owner_required = operation["x-access"] in ("owner", "download")
+            status, code = (403, "forbidden") if owner_required else (401, "unauthorized")
+            api.request(f"anonymous {method.upper()} {template}", path, None, (status,),
+                        error=code, method=method.upper(),
+                        expect_headers={"WWW-Authenticate": "Bearer"} if status == 401 else None)
+
+    api.request("unsupported health method", "/health", None, (405,), method="POST",
+                error="method_not_allowed", expect_headers={"Allow": "GET"})
+    api.request("HEAD on a GET-only route", "/health", None, (405,), method="HEAD",
+                error="method_not_allowed", expect_headers={"Allow": "GET"})
+    api.request("unknown path without a key", "/unknown-contract-path", None, (401,), error="unauthorized")
+    api.request("unknown path with a key", "/unknown-contract-path", owner, (404,), error="not_found")
+    api.request("missing search query", "/v1/search", owner, (400,), error="invalid_search_query")
+    api.request("duplicate pagination parameter", "/v1/search?q=fixture&limit=1&limit=2", owner, (400,),
+                error="duplicate_query_parameter")
+    api.request("unknown job field", "/v1/jobs", owner, (400,), payload={"unexpected": True},
+                error="unknown_field")
+    api.request("oversized job", "/v1/jobs", owner, (413,), payload={"id": "0" * 4096},
+                error="body_too_large")
 
 
 def wait_for_status(client, label, path, key, status, *, error=None):
@@ -237,6 +302,9 @@ def signed_file(api, key, owner, job):
     tags, _ = api.request(f"fetch {job['type']} FLAC", live_path, key, (200,), read=flac_comments)
     require(track.get("isrc") in tags.get("ISRC", set()) and job.get("upc") in tags.get("UPC", set()),
             "FLAC tags did not contain the job's ISRC and UPC")
+    api.request("unsatisfiable stored file range", live_path, key, (416,), error="range_not_satisfiable",
+                send_headers={"Range": f"bytes={item['bytes']}-"},
+                expect_headers={"Content-Range": f"bytes */{item['bytes']}", "Accept-Ranges": "bytes"})
     api.request("another download key", live_path, owner, (403,), error="link_invalid_or_expired")
     api.request("anonymous file link", live_path, None, (403,), error="forbidden")
     # Sign the past timestamp with the same MAC as a genuine link to isolate expiry from tampering.

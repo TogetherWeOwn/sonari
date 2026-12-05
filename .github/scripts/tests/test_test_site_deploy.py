@@ -42,6 +42,15 @@ class TestSiteDeploy(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "checks missing or failed"):
             deploy.smoke_canary("https://example.test", "owner", sha)
 
+    @patch.object(deploy, "request")
+    def test_canary_http_failure_reports_code_and_request_id(self, request):
+        request.return_value = (503, {"error": {
+            "code": "canary_response_mismatch",
+            "request_id": "canary-ray",
+        }})
+        with self.assertRaisesRegex(SystemExit, "error=canary_response_mismatch, request_id=canary-ray"):
+            deploy.smoke_canary("https://example.test", "owner", "a" * 40)
+
     def test_lifecycle_readback_checks_every_rule_regardless_of_order(self):
         actual = deepcopy(deploy.LIFECYCLE)
         actual["rules"].reverse()
@@ -137,7 +146,7 @@ class TestSiteDeploy(unittest.TestCase):
             (200, {"ok": True, "commit": sha}),
             (404, {}),
             (522, {}),
-            (401, {"error": "unauthorized", "request_id": "test1"}),
+            (401, {"error": {"code": "unauthorized", "request_id": "test1"}}),
             (200, {"items": [{"id": "test", "title": "Test", "quality": {}}]}),
         ]
         path, count = deploy.smoke_search(url, "owner", sha)
@@ -170,7 +179,7 @@ class TestSiteDeploy(unittest.TestCase):
         sha = "a" * 40
         request.side_effect = [
             (200, {"ok": True, "commit": sha}),
-            (404, {"error": "not_found", "request_id": "test1"}),
+            (404, {"error": {"code": "not_found", "request_id": "test1"}}),
         ]
         with self.assertRaisesRegex(SystemExit, "Unknown key smoke failed"):
             deploy.smoke_search("https://example.workers.dev", "owner", sha)

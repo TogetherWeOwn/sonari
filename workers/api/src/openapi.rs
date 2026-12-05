@@ -61,11 +61,12 @@ mod tests {
                 methods,
                 "{template}"
             );
-            let (access, denial) = match route.access() {
-                Access::AnyKey => ("any-key", "401"),
-                Access::Catalog => ("catalog", "401"),
-                Access::Owner => ("owner", "403"),
-                Access::Download => ("download", "403"),
+            let (access, denial) = match (route, route.access()) {
+                (Route::Health, _) => ("public", "405"),
+                (_, Access::AnyKey) => ("any-key", "401"),
+                (_, Access::Catalog) => ("catalog", "401"),
+                (_, Access::Owner) => ("owner", "403"),
+                (_, Access::Download) => ("download", "403"),
             };
             for method in methods {
                 let operation = &operations[&method];
@@ -90,22 +91,24 @@ mod tests {
                         "{template} must document the route's authentication failure"
                     );
                 }
-                assert!(
-                    operation.get("security").is_none(),
-                    "{template} must inherit bearer auth"
-                );
+                if matches!(route, Route::Health) {
+                    assert_eq!(operation["security"], serde_json::json!([]));
+                } else {
+                    assert!(
+                        operation.get("security").is_none(),
+                        "{template} must inherit bearer auth"
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn openapi_error_codes_and_http_statuses_match_the_worker() {
+    fn every_worker_error_matches_the_openapi_contract() {
         let spec = document("Example").unwrap();
         let catalog = spec["x-error-codes"].as_object().unwrap();
         let mut published = BTreeSet::new();
         for (code, error) in catalog {
-            let meaning = error["meaning"].as_str().unwrap();
-            assert!(!meaning.trim().is_empty(), "{code}");
             let statuses = error["statuses"].as_array().unwrap();
             assert!(!statuses.is_empty(), "{code}");
             for status in statuses {
@@ -113,16 +116,99 @@ mod tests {
                 assert!(published.insert((code.as_str(), status)), "{code} {status}");
             }
         }
-        let implemented: BTreeSet<_> = ApiError::CATALOG.iter().copied().collect();
+        let schema = &spec["components"]["schemas"]["ApiError"];
+        let codes = serde_json::json!(catalog.keys().collect::<Vec<_>>());
         assert_eq!(
-            implemented.len(),
-            ApiError::CATALOG.len(),
-            "duplicate error code and status pair"
+            schema,
+            &serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["error"],
+                "properties": {
+                    "error": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["code", "message", "retryable", "request_id"],
+                        "properties": {
+                            "code": {"type": "string", "enum": codes},
+                            "message": {"type": "string", "minLength": 1},
+                            "retryable": {"type": "boolean"},
+                            "request_id": {"type": "string", "minLength": 1}
+                        }
+                    }
+                }
+            })
         );
+        let mut implemented = BTreeSet::new();
+        for error in ApiError::CATALOG {
+            let code = error.code();
+            let status = error.status();
+            let entry = &catalog[code];
+            assert!(implemented.insert((code, status)), "{code} {status}");
+            assert!(!entry["meaning"].as_str().unwrap().trim().is_empty());
+            assert!(entry["retryable"].is_boolean());
+            assert_eq!(
+                error.body("contract-request"),
+                serde_json::json!({
+                    "error": {
+                        "code": code,
+                        "message": entry["meaning"],
+                        "retryable": entry["retryable"],
+                        "request_id": "contract-request",
+                    },
+                }),
+                "{code} {status}"
+            );
+            if matches!(status, 429 | 503) {
+                assert!(error.retry_after_header().is_some_and(|delay| delay > 0));
+            }
+        }
         assert_eq!(published, implemented);
-        assert_eq!(
-            spec["components"]["schemas"]["ApiError"]["properties"]["error"]["enum"],
-            serde_json::json!(catalog.keys().collect::<Vec<_>>())
-        );
+    }
+
+    #[test]
+    fn openapi_route_errors_use_the_shared_contract() {
+        let spec = document("Example").unwrap();
+        for (path, operations) in spec["paths"].as_object().unwrap() {
+            for (method, operation) in operations.as_object().unwrap() {
+                for (status, response) in operation["responses"].as_object().unwrap() {
+                    if !status.starts_with(['4', '5']) {
+                        continue;
+                    }
+                    let resolve = |value: &Value| {
+                        value["$ref"]
+                            .as_str()
+                            .map(|reference| {
+                                spec.pointer(reference.strip_prefix('#').unwrap())
+                                    .unwrap()
+                                    .clone()
+                            })
+                            .unwrap_or_else(|| value.clone())
+                    };
+                    let response = resolve(response);
+                    let headers = &response["headers"];
+                    assert_eq!(
+                        headers["X-Request-Id"]["$ref"], "#/components/headers/RequestId",
+                        "{method} {path} {status}",
+                    );
+                    if method == "head" {
+                        assert_eq!(
+                            headers["X-Error-Code"]["$ref"],
+                            "#/components/headers/JobFileErrorCode"
+                        );
+                        assert!(response.get("content").is_none());
+                    } else {
+                        assert_eq!(
+                            response["content"]["application/json"]["schema"]["$ref"],
+                            "#/components/schemas/ApiError",
+                            "{method} {path} {status}",
+                        );
+                    }
+                    if matches!(status.as_str(), "429" | "503") {
+                        assert_eq!(resolve(&headers["Retry-After"])["required"], true);
+                    }
+                }
+            }
+        }
     }
 }

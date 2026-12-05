@@ -453,54 +453,47 @@ fn stored_file_response(
     title: Option<&str>,
     recorded_type: &str,
 ) -> Result<Response, ApiError> {
-    let (status, body) = match selection {
-        FileResponse::NotModified => (304, ResponseBody::Empty),
-        FileResponse::Unsatisfiable => (416, ResponseBody::Empty),
-        FileResponse::Head => (200, ResponseBody::Empty),
+    let etag = object.http_etag();
+    let last_modified = httpdate::fmt_http_date(modified_time(object.uploaded().as_millis()));
+    let size = object.size();
+    let (status, length) = match &selection {
+        FileResponse::NotModified => (304, 0),
+        FileResponse::Unsatisfiable => {
+            return Err(ApiError::range_not_satisfiable(size, etag, last_modified));
+        }
+        FileResponse::Head | FileResponse::Full => (200, size),
+        FileResponse::Partial(bytes) => (206, bytes.end - bytes.start),
+    };
+    let body = match selection {
         FileResponse::Full | FileResponse::Partial(_) => {
             // A failed R2 precondition returns only metadata. Let the client retry.
-            let body = object
+            object
                 .body()
                 .ok_or(ApiError::STORAGE_UNAVAILABLE)?
                 .response_body()
-                .map_err(|_| ApiError::INTERNAL)?;
-            let status = if matches!(selection, FileResponse::Partial(_)) {
-                206
-            } else {
-                200
-            };
-            (status, body)
+                .map_err(|_| ApiError::INTERNAL)?
         }
+        _ => ResponseBody::Empty,
     };
     let mut response = Response::builder().with_status(status).body(body);
     let headers = response.headers_mut();
     let set = |header, value: &str| headers.set(header, value).map_err(|_| ApiError::INTERNAL);
     for (header, value) in [
         ("Accept-Ranges", "bytes".into()),
-        ("ETag", object.http_etag()),
-        (
-            "Last-Modified",
-            httpdate::fmt_http_date(modified_time(object.uploaded().as_millis())),
-        ),
+        ("ETag", etag),
+        ("Last-Modified", last_modified),
     ] {
         set(header, &value)?;
     }
-    let size = object.size();
-    let length = match &selection {
-        FileResponse::NotModified => return Ok(response),
-        FileResponse::Unsatisfiable => {
-            set("Content-Range", &format!("bytes */{size}"))?;
-            return Ok(response);
-        }
-        FileResponse::Partial(bytes) => {
-            set(
-                "Content-Range",
-                &format!("bytes {}-{}/{size}", bytes.start, bytes.end - 1),
-            )?;
-            bytes.end - bytes.start
-        }
-        FileResponse::Head | FileResponse::Full => size,
-    };
+    if status == 304 {
+        return Ok(response);
+    }
+    if let FileResponse::Partial(bytes) = &selection {
+        set(
+            "Content-Range",
+            &format!("bytes {}-{}/{size}", bytes.start, bytes.end - 1),
+        )?;
+    }
     let metadata = object.http_metadata();
     set(
         "Content-Type",
@@ -727,7 +720,10 @@ mod tests {
         assert!(found(vec![booklet.clone()]).is_ok());
         let expired = found(vec!["jobs/test/another.pdf".into()]).err().unwrap();
         assert_eq!(expired.status(), 410);
-        assert_eq!(expired.body("test-request")["error"], "files_expired");
+        assert_eq!(
+            expired.body("test-request")["error"]["code"],
+            "files_expired"
+        );
     }
 
     #[test]

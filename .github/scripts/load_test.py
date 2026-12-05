@@ -12,7 +12,7 @@ from threading import Barrier
 import time
 from urllib.parse import urlsplit
 
-from job_contract import JOB_ID, RID, ContractError, read_json, require
+from job_contract import JOB_ID, RID, ContractError, obj, read_json, require
 from test_site_sweep import CF, http
 
 
@@ -31,10 +31,13 @@ class Reply:
     headers: dict
     milliseconds: float
 
+    def error_code(self):
+        code = obj(self.body.get("error")).get("code") or self.headers.get("error_code")
+        return code if isinstance(code, str) else "unknown"
+
     def check(self, status, code=None):
-        require(self.status == status and (code is None or self.body.get("error") == code),
-                f"Expected HTTP {status} {code or ''}, got {self.status} "
-                f"{self.body.get('error', '')} rid={self.headers['rid']}")
+        require(self.status == status and (code is None or self.error_code() == code),
+                f"Expected HTTP {status} {code or ''}, got {self.status} rid={self.headers['rid']}")
 
 
 def nearest_rank(values, percentile):
@@ -46,8 +49,7 @@ def summarize(replies):
     return {
         "requests": len(replies),
         "http": dict(Counter(reply.status for reply in replies)),
-        "errors": dict(Counter(reply.body.get("error", "unknown") for reply in replies
-                               if reply.status >= 400)),
+        "errors": dict(Counter(reply.error_code() for reply in replies if reply.status >= 400)),
         "wall_ms_p50": nearest_rank(latency, 0.50),
         "wall_ms_p95": nearest_rank(latency, 0.95),
     }
@@ -101,7 +103,7 @@ class Client:
                 response.status, {} if method == "HEAD" else read_json(response),
                 {"rid": rid, "bytes": response.getheader("Content-Length"),
                  "type": response.getheader("Content-Type"), "retry": response.getheader("Retry-After"),
-                 "colo": ray.rpartition("-")[2]},
+                 "colo": ray.rpartition("-")[2], "error_code": response.getheader("X-Error-Code")},
                 (time.monotonic() - started) * 1_000,
             )
         except (OSError, HTTPException, ValueError):

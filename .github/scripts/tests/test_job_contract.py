@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 from pathlib import Path
 import sys
 import time
@@ -12,6 +13,35 @@ import job_contract as contract
 
 
 class JobContractTests(unittest.TestCase):
+    def test_rejects_bad_error_envelopes_and_undocumented_statuses(self):
+        client = contract.Client("https://example.workers.dev")
+        entry = {"statuses": [503], "retryable": True, "meaning": "Try again."}
+        client.error_codes = {"upstream_unavailable": entry}
+        valid = {"error": {
+            "code": "upstream_unavailable", "message": entry["meaning"],
+            "retryable": True, "request_id": "test-rid",
+        }}
+        for status, body, retry_after, failure in [
+            (503, valid, "1", None),
+            (503, valid, None, "invalid Retry-After"),
+            (503, {"error": "upstream_unavailable", "request_id": "test-rid"}, "1", "invalid error envelope"),
+            (503, {"error": {**valid["error"], "request_id": "unrelated"}}, "1", "invalid error envelope"),
+            (503, {"error": {**valid["error"], "code": "unlisted"}}, "1", "undocumented error code"),
+            (502, valid, "1", "undocumented error code"),
+        ]:
+            with self.subTest(status=status, failure=failure):
+                response = Mock(status=status)
+                response.read.return_value = json.dumps(body).encode()
+                response.getheader.side_effect = {
+                    "Content-Type": "application/json",
+                    "Retry-After": retry_after,
+                }.get
+                if failure is None:
+                    self.assertEqual(client.check_error("catalog", response, "GET", None, "test-rid"), valid)
+                else:
+                    with self.assertRaisesRegex(contract.ContractError, failure):
+                        client.check_error("catalog", response, "GET", None, "test-rid")
+
     def test_reads_isrc_and_upc_from_flac_metadata(self):
         def string(value):
             return len(value).to_bytes(4, "little") + value
@@ -60,7 +90,7 @@ class JobContractTests(unittest.TestCase):
                 {"name": name, "content_type": "audio/flac", "bytes": 1234, "url": link},
             ]}, "test-rid"),
             ({"UPC": {contract.UPC}, "ISRC": {contract.ISRC}}, "test-rid"),
-            ({}, "test-rid"), ({}, "test-rid"), ({}, "test-rid"),
+            ({}, "test-rid"), ({}, "test-rid"), ({}, "test-rid"), ({}, "test-rid"),
         ]
         contract.signed_file(api, key, "fixture-owner-key", job)
         query = parse_qs(urlsplit(api.request.call_args.args[1]).query)

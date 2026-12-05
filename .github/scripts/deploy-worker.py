@@ -124,8 +124,12 @@ def request(base_url, path, key=None, method="GET", body=None):
     return status, value if isinstance(value, dict) else {}
 
 
+def error_code(response):
+    return job_contract.obj(response.get("error")).get("code")
+
+
 def request_id(response):
-    value = response.get("request_id")
+    value = job_contract.obj(response.get("error")).get("request_id")
     return value if isinstance(value, str) and REQUEST_ID.fullmatch(value) else None
 
 
@@ -134,6 +138,16 @@ CANARY_CHECKS = {"health", "bad_key", "canary_key", "catalog_search", "job_statu
 
 def smoke_canary(base_url, owner, sha):
     status, report = request(base_url, "/v1/ops/smoke-canary", owner, method="POST")
+    if status != 200:
+        code = error_code(report)
+        if code not in (
+            "canary_key_unavailable", "canary_response_mismatch", "canary_storage_unavailable",
+            "forbidden", "internal_error", "job_ledger_unavailable", "key_registry_unavailable",
+            "rate_limit_exceeded", "rate_limit_unavailable",
+        ):
+            code = "unknown"
+        rid = request_id(report) or "missing"
+        raise SystemExit(f"Smoke canary failed (HTTP {status}, error={code}, request_id={rid})")
     checks = report.get("checks")
     passed = set()
     if isinstance(checks, list):
@@ -143,8 +157,7 @@ def smoke_canary(base_url, owner, sha):
                 if isinstance(name, str):
                     passed.add(name)
     if (
-        status != 200
-        or report.get("ok") is not True
+        report.get("ok") is not True
         or report.get("version") != sha
         or passed != CANARY_CHECKS
     ):
@@ -499,7 +512,7 @@ def smoke_search(base_url, owner, sha):
             break
         time.sleep(delay)
         status, denied = request(base_url, path, "deploy-smoke-unknown-key")
-    if status != 401 or not request_id(denied) or denied.get("error") != "unauthorized":
+    if status != 401 or not request_id(denied) or error_code(denied) != "unauthorized":
         raise SystemExit(f"Unknown key smoke failed for {base_url} (HTTP {status})")
     status, catalog = request(base_url, path, owner)
     items = catalog.get("items")
@@ -525,7 +538,7 @@ def smoke(base_url, owner, sha):
         if catalog_path == ISRC_PATH and isinstance(value, list):
             exact = value and all(isinstance(item, dict) and item.get("isrc") == ISRC for item in value)
             value = value if exact else None
-        if status != 200 and isinstance(body, dict) and body.get("error") == "session_expired":
+        if status != 200 and isinstance(body, dict) and error_code(body) == "session_expired":
             raise SystemExit("Qobuz sign-in expired")
         if status != 200 or type(value) is not kind:
             raise SystemExit(f"{base_url} catalog view smoke failed: {catalog_path} (HTTP {status}, bad {field})")
@@ -545,14 +558,14 @@ def smoke(base_url, owner, sha):
 
     for path in ("/", "/docs", "/v1/search"):
         status, denied = request(base_url, path)
-        if status != 401 or denied.get("error") != "unauthorized":
+        if status != 401 or error_code(denied) != "unauthorized":
             raise SystemExit(f"Anonymous {path} smoke failed (HTTP {status})")
     print(f"{base_url} {sha} anonymous_routes=401")
 
     session_path = "/v1/session/status"
     for key in (None, "deploy-smoke-unknown-key"):
         status, denied = request(base_url, session_path, key)
-        if status != 403 or denied.get("error") != "forbidden":
+        if status != 403 or error_code(denied) != "forbidden":
             raise SystemExit(f"Session status authorization smoke failed (HTTP {status})")
     status, session = request(base_url, session_path, owner)
     if (
@@ -560,28 +573,28 @@ def smoke(base_url, owner, sha):
         or type(session.get("refreshed_at_ms")) is not int
         or session.keys() != {"active", "refreshed_at_ms"}
     ):
-        failure = session.get("error")
+        failure = error_code(session)
         if failure == "session_expired":
             raise SystemExit("Qobuz sign-in expired")
         raise SystemExit(f"Session status smoke failed (HTTP {status})")
     for key in (None, "deploy-smoke-unknown-key"):
         status, denied = request(base_url, "/v1/me", key)
-        if status != 403 or denied.get("error") != "forbidden":
+        if status != 403 or error_code(denied) != "forbidden":
             raise SystemExit(f"Owner view authorization smoke failed (HTTP {status})")
     print(f"{base_url} {sha} session=200 non_owner=403")
 
     job = '{"type":"album","id":"0"}'
     for key in (None, "deploy-smoke-unknown-key"):
         status, denied = request(base_url, "/v1/jobs", key, "POST", job)
-        if status != 403 or denied.get("error") != "forbidden":
+        if status != 403 or error_code(denied) != "forbidden":
             raise SystemExit(f"Job authorization smoke failed (HTTP {status})")
     missing = "/v1/jobs/00000000-0000-4000-8000-000000000000"
     status, reply = request(base_url, missing, owner)
-    if status != 404 or reply.get("error") != "not_found":
-        raise SystemExit(f"Job ledger smoke failed (HTTP {status}, {reply.get('error')})")
+    if status != 404 or error_code(reply) != "not_found":
+        raise SystemExit(f"Job ledger smoke failed (HTTP {status})")
     status, reply = request(base_url, missing + "/files/01-01.flac", owner)
-    if status != 403 or reply.get("error") != "link_invalid_or_expired":
-        raise SystemExit(f"Job file link smoke failed (HTTP {status}, {reply.get('error')})")
+    if status != 403 or error_code(reply) != "link_invalid_or_expired":
+        raise SystemExit(f"Job file link smoke failed (HTTP {status})")
     print(f"{base_url} {sha} jobs=403/404 unsigned_link=403")
 
 
@@ -618,6 +631,7 @@ def test_site_contract(config, base_url, owner, sha):
     job_contract.require(health.get("ok") is True and health.get("commit") == sha,
                          "contract site is not running the requested SHA")
     check_test_site_routing(config["name"], deployed=True)
+    job_contract.verify_errors(api, owner)
     receiver_name = config["name"].removesuffix("-api") + "-callback"
     receiver = job_contract.Client(base_url.replace(f"//{config['name']}.", f"//{receiver_name}."))
     service_key, signing_key, receipt_key = (random_secrets.token_urlsafe(32) for _ in range(3))
@@ -806,7 +820,7 @@ def main():
             check_test_site_routing(config["name"], deployed=True)
             path, count = smoke_search(base_url, secrets["OWNER_API_KEY"], sha)
             status, denied = request(base_url, path)
-            if status != 401 or denied.get("error") != "unauthorized":
+            if status != 401 or error_code(denied) != "unauthorized":
                 raise SystemExit(f"Anonymous search smoke failed for {base_url} (HTTP {status})")
             print(f"{base_url} {sha} health=200 search=200 items={count} anonymous=401 unknown_key=401")
             return
