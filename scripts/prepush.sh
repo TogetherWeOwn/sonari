@@ -12,6 +12,7 @@ require() {
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
+git_dir=$(git rev-parse --absolute-git-dir)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
@@ -30,11 +31,12 @@ check_commit() {
     fi
     # Gitleaks can return success when its Git subprocess fails. Verify the
     # same patch command first, and force a format independent of user config.
-    git log -p -U0 "${log_options[@]}" "$range" -- >/dev/null
+    GIT_DIR="$git_dir" git -C "$git_dir" log -p -U0 "${log_options[@]}" "$range" -- >/dev/null
     printf '[extend]\nuseDefault = true\n' > "$tmp/gitleaks.toml"
-    gitleaks git --no-banner --redact=100 --config "$tmp/gitleaks.toml" \
+    # Gitleaks also reads .gitleaksignore from its source directory.
+    GIT_DIR="$git_dir" gitleaks git --no-banner --redact=100 --config "$tmp/gitleaks.toml" \
         --gitleaks-ignore-path "$tmp" --ignore-gitleaks-allow \
-        --log-opts="${log_options[*]} $range --" "$root"
+        --log-opts="${log_options[*]} $range --" "$git_dir"
 
     scope_base=$(git merge-base "$tip" "$scope_base" 2>/dev/null || git hash-object -t tree /dev/null)
     git diff --no-ext-diff --no-renames --name-only -z "$scope_base" "$tip" > "$tmp/paths"
