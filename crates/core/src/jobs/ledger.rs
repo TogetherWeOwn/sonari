@@ -146,6 +146,9 @@ pub struct Job {
     pub assets: Vec<AssetTask>,
     #[serde(default)]
     pub retries_used: u32,
+    /// Optional shared limit on extra track transfers and automatic callback deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -230,6 +233,7 @@ impl Job {
             tracks,
             assets,
             retries_used: 0,
+            max_retries: request.max_retries,
         }
     }
 
@@ -342,7 +346,9 @@ impl Job {
             CallbackState::None if self.callback_url.is_none() => Value::Null,
             _ => json!({
                 "status": if self.callback.state == CallbackState::Failed
-                    && self.callback.attempts >= CALLBACK_ATTEMPTS
+                    && (self.callback.attempts >= CALLBACK_ATTEMPTS
+                        || (!callback_rejected(self.callback.last_status)
+                            && self.callback_retry_budget_exhausted()))
                 {
                     json!("dead_lettered")
                 } else {
@@ -358,6 +364,14 @@ impl Job {
         value
     }
 
+    fn callback_retry_budget_exhausted(&self) -> bool {
+        self.max_retries.is_some_and(|max| {
+            self.retries_used
+                .saturating_add(self.callback.attempts.saturating_sub(1))
+                >= max
+        })
+    }
+
     pub fn owned_by(&self, key_sha256: &str) -> bool {
         !self.key_sha256.is_empty() && self.key_sha256 == key_sha256
     }
@@ -367,6 +381,11 @@ impl Job {
 pub enum CallbackNext {
     Stop,
     Retry { delay_seconds: u32 },
+}
+
+fn callback_rejected(status: Option<u16>) -> bool {
+    // Redirects and 4xx other than 408/429 mean the receiver rejected the request itself.
+    status.is_some_and(|status| (300..500).contains(&status) && status != 408 && status != 429)
 }
 
 /// Exponential backoff for callback deliveries: 30 s doubling, capped at one hour.
@@ -544,7 +563,7 @@ impl Meta {
             return Acquire::Later(seconds_until(next, now));
         }
         if task.attempts >= MAX_ATTEMPTS
-            || (task.attempts > 0 && job.retries_used >= MAX_JOB_RETRIES)
+            || (task.attempts > 0 && job.retries_used >= job.max_retries.unwrap_or(MAX_JOB_RETRIES))
         {
             return Acquire::Exhausted;
         }
@@ -631,8 +650,9 @@ impl Meta {
                 retry_delay,
             } => {
                 task.error = Some(error);
-                retry =
-                    retryable && task.attempts < MAX_ATTEMPTS && job.retries_used < MAX_JOB_RETRIES;
+                retry = retryable
+                    && task.attempts < MAX_ATTEMPTS
+                    && job.retries_used < job.max_retries.unwrap_or(MAX_JOB_RETRIES);
                 task.retry_at = now + u64::from(retry_delay) * 1_000;
                 task.state = if retry {
                     TaskState::Queued
@@ -765,12 +785,14 @@ impl Meta {
         callback.last_status = status;
         callback.at = Some(now);
         callback.claimed_until = None;
+        let retry_budget_exhausted = job.callback_retry_budget_exhausted();
+        let callback = &mut job.callback;
         let next = if status.is_some_and(|status| (200..300).contains(&status)) {
             callback.state = CallbackState::Delivered;
             CallbackNext::Stop
         } else if callback.attempts >= CALLBACK_ATTEMPTS
-            // Redirects and 4xx other than 408/429 mean the receiver rejected the request itself.
-            || status.is_some_and(|status| (300..500).contains(&status) && status != 408 && status != 429)
+            || retry_budget_exhausted
+            || callback_rejected(status)
         {
             callback.state = CallbackState::Failed;
             CallbackNext::Stop
@@ -788,7 +810,8 @@ impl Meta {
         next
     }
 
-    /// Reopen a failed delivery with a fresh budget, without reopening the job itself.
+    /// Reopen a failed delivery with a fresh callback attempt count. Any track retries
+    /// already charged to the shared budget still count.
     pub fn redeliver_callback(&mut self, job: &mut Job, now: u64) -> bool {
         if job.callback.state != CallbackState::Failed || job.callback_url.is_none() {
             return false;
@@ -883,6 +906,7 @@ mod tests {
             id: "a1".into(),
             quality: 27,
             callback_url: callback.then(|| "https://hooks.example/done".into()),
+            max_retries: None,
         };
         let plan = Plan {
             title: Some("Synthetic".into()),
@@ -1123,6 +1147,55 @@ mod tests {
         assert_eq!(track_retry_delay(2, 1.0, 0), 24);
         assert_eq!(track_retry_delay(2, 1.0, 60), 60);
         assert_eq!(track_retry_delay(2, 1.0, 999), 300);
+    }
+
+    #[test]
+    fn requested_retry_limit_is_shared_by_tracks_and_callbacks() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 2, true);
+        album.max_retries = Some(1);
+
+        let first = go(&mut meta, &mut album, 0, 0);
+        assert!(meta.complete(&mut album, 0, first, failure(true), 0).retry);
+        let retry = go(&mut meta, &mut album, 0, 8_000);
+
+        let mut album: Job = serde_json::from_value(serde_json::to_value(album).unwrap()).unwrap();
+        assert_eq!(album.retries_used, 1);
+        meta.complete(&mut album, 0, retry, stored("01-01.flac"), 8_000);
+        let second = go(&mut meta, &mut album, 1, 10_000);
+        assert!(
+            !meta
+                .complete(&mut album, 1, second, failure(true), 10_000)
+                .retry
+        );
+        assert!(meta.complete_assets(&mut album, vec![Err("unavailable".into())], 11_000));
+
+        let delivery = claim(&mut meta, &mut album, 11_000);
+        assert_eq!(
+            meta.record_callback(&mut album, delivery, Some(503), 11_000),
+            CallbackNext::Stop
+        );
+        assert_eq!(album.detail()["callback"]["status"], "dead_lettered");
+    }
+
+    #[test]
+    fn zero_retry_limit_covers_lost_transfers_and_callback_claims() {
+        let mut meta = Meta::default();
+        let mut track = job("track", 1, true);
+        track.max_retries = Some(0);
+
+        go(&mut meta, &mut track, 0, 0);
+        assert_eq!(meta.acquire(&mut track, 0, 1, LEASE_MS), Acquire::Exhausted);
+        meta.give_up(&mut track, 0, "retry_budget_exhausted", LEASE_MS);
+        assert!(meta.complete_assets(&mut track, vec![Err("unavailable".into())], LEASE_MS));
+
+        claim(&mut meta, &mut track, LEASE_MS);
+        assert_eq!(
+            meta.claim_callback(&mut track, LEASE_MS + CALLBACK_CLAIM_MS),
+            Claim::Drop
+        );
+        assert_eq!(track.callback.attempts, 1);
+        assert_eq!(track.detail()["callback"]["status"], "dead_lettered");
     }
 
     #[test]
@@ -1379,6 +1452,7 @@ mod tests {
             id: "a1".into(),
             quality: 27,
             callback_url: None,
+            max_retries: None,
         };
         let track = |number| PlannedTrack {
             track_id: "1".into(),

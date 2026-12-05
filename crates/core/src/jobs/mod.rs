@@ -39,6 +39,7 @@ pub struct CreateRequest {
     pub id: String,
     pub quality: u8,
     pub callback_url: Option<String>,
+    pub max_retries: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +49,7 @@ pub enum CreateError {
     InvalidJobType,
     InvalidJson,
     InvalidQuality,
+    InvalidMaxRetries,
     UnknownField,
 }
 
@@ -55,10 +57,12 @@ impl CreateRequest {
     pub fn parse(body: &[u8]) -> Result<Self, CreateError> {
         let value: Value = serde_json::from_slice(body).map_err(|_| CreateError::InvalidJson)?;
         let object = value.as_object().ok_or(CreateError::InvalidJson)?;
-        if object
-            .keys()
-            .any(|key| !matches!(key.as_str(), "type" | "id" | "quality" | "callback_url"))
-        {
+        if object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "type" | "id" | "quality" | "callback_url" | "max_retries"
+            )
+        }) {
             return Err(CreateError::UnknownField);
         }
         let kind = match object.get("type").and_then(Value::as_str) {
@@ -99,11 +103,22 @@ impl CreateRequest {
             Some(Value::String(url)) => Some(url.clone()),
             Some(_) => return Err(CreateError::InvalidCallbackUrl),
         };
+        let max_retries = match object.get("max_retries") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .filter(|&value| value <= MAX_JOB_RETRIES)
+                    .ok_or(CreateError::InvalidMaxRetries)?,
+            ),
+        };
         Ok(Self {
             kind,
             id,
             quality,
             callback_url,
+            max_retries,
         })
     }
 }
@@ -251,12 +266,14 @@ mod tests {
         assert_eq!(parsed.kind, JobKind::Album);
         assert_eq!(parsed.quality, 7);
         assert_eq!(parsed.callback_url, None);
+        assert_eq!(parsed.max_retries, None);
         let parsed = CreateRequest::parse(
-            br#"{"type":"track","id":123,"callback_url":"https://hooks.example/done"}"#,
+            br#"{"type":"track","id":123,"callback_url":"https://hooks.example/done","max_retries":0}"#,
         )
         .unwrap();
         assert_eq!(parsed.id, "123");
         assert_eq!(parsed.quality, DEFAULT_QUALITY);
+        assert_eq!(parsed.max_retries, Some(0));
         assert_eq!(
             parsed.callback_url.as_deref(),
             Some("https://hooks.example/done")
@@ -272,6 +289,14 @@ mod tests {
         }
         for (body, error) in [
             (&b"nope"[..], CreateError::InvalidJson),
+            (
+                br#"{"type":"track","id":"1","max_retries":7}"#,
+                CreateError::InvalidMaxRetries,
+            ),
+            (
+                br#"{"type":"track","id":"1","max_retries":-1}"#,
+                CreateError::InvalidMaxRetries,
+            ),
             (
                 br#"{"type":"artist","id":"1"}"#,
                 CreateError::InvalidJobType,

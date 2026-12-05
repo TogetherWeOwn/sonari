@@ -57,6 +57,7 @@ errors! {
     INVALID_JSON => (400, "invalid_json"),
     INVALID_LIBRARY_TYPE => (400, "invalid_library_type"),
     INVALID_MATCH_QUERY => (400, "invalid_match_query"),
+    INVALID_MAX_RETRIES => (400, "invalid_max_retries"),
     INVALID_PAGINATION => (400, "invalid_pagination"),
     INVALID_QUALITY => (400, "invalid_quality"),
     INVALID_REQUEST_URL => (400, "invalid_request_url"),
@@ -155,6 +156,7 @@ impl From<CreateError> for ApiError {
             CreateError::InvalidIdentifier => Self::INVALID_IDENTIFIER,
             CreateError::InvalidJobType => Self::INVALID_JOB_TYPE,
             CreateError::InvalidJson => Self::INVALID_JSON,
+            CreateError::InvalidMaxRetries => Self::INVALID_MAX_RETRIES,
             CreateError::InvalidQuality => Self::INVALID_QUALITY,
             CreateError::UnknownField => Self::UNKNOWN_FIELD,
         }

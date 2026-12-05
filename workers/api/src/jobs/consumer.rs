@@ -300,7 +300,9 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
         );
     }
     crate::cost::r2(usage);
-    if let Some(retry_after) = retry.filter(|_| attempts < ASSET_ATTEMPTS) {
+    if let Some(retry_after) =
+        retry.filter(|_| job.max_retries.is_none() && attempts < ASSET_ATTEMPTS)
+    {
         // Stored objects are overwritten on the next attempt; nothing is recorded yet.
         let _ = ledger::call::<serde_json::Value>(env, &Command::Usage { usage }).await;
         return Next::Retry(track_retry_delay(
