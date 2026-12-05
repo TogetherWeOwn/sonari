@@ -10,6 +10,8 @@ mod report;
 
 pub(crate) use report::daily;
 
+pub(crate) const CREDENTIAL_REFRESH: &str = "credential_refresh";
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Activity {
     pub(crate) traffic: Traffic,
