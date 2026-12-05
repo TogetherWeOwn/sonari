@@ -309,15 +309,20 @@ async fn handle(
 
 fn health(env: &Env, version: Option<&str>) -> std::result::Result<Response, ApiError> {
     let configured = env.var("APP_NAME").ok().map(|value| value.to_string());
+    let body = health_body(catalog_core::app_name(configured.as_deref()), version);
+    Response::from_json(&body).map_err(|_| ApiError::INTERNAL)
+}
+
+pub(crate) fn health_body(name: &str, version: Option<&str>) -> Value {
     let mut body = json!({
         "ok": true,
-        "name": catalog_core::app_name(configured.as_deref()),
+        "name": name,
         "commit": version,
     });
     if cfg!(feature = "load-fixtures") {
         body["upstream"] = json!("load-fixtures");
     }
-    Response::from_json(&body).map_err(|_| ApiError::INTERNAL)
+    body
 }
 
 async fn authenticate(

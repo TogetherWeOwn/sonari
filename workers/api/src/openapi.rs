@@ -17,6 +17,11 @@ pub(crate) fn response(title: &str) -> Result<Response, ApiError> {
 }
 
 #[cfg(test)]
+pub(crate) mod contract;
+#[cfg(test)]
+mod drift;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 

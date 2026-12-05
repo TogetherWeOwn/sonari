@@ -29,6 +29,8 @@ export interface MatchCandidate {
   };
   explicit: boolean | null;
   confidence: number;
+  /** Human-readable explanation of confidence; display only. */
+  reason: string;
 }
 
 export interface MatchResult {
