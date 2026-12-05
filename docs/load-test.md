@@ -6,9 +6,9 @@ runs the load, and uploads a JSON report and inventory readback. The cleanup ste
 runs after success or failure. The daily test-site sweep also covers interrupted
 runs.
 
-The test-sites API token needs Workers Observability Read for the telemetry
-queries. A separate account-scoped token can be supplied as
-`LOAD_OBSERVABILITY_TOKEN` in the same GitHub environment.
+The telemetry queries use `LOAD_OBSERVABILITY_TOKEN`, an account-scoped Workers
+Observability Read token in the `test-sites` GitHub environment. If it is unset,
+the runner uses the deploy token, which then needs Workers Observability Read.
 
 The fixture build generates synthetic catalog, session, and FLAC replies at
 the Worker fetch boundary. It uses three disposable API keys with job caps of
@@ -18,12 +18,82 @@ job admission, queue transfer pacing, request-rate binding, KV session cache and
 private R2 paths with real Cloudflare bindings. The results describe synthetic
 three-track albums and exclude the upstream provider's latency and capacity.
 
-The runner seeds the synthetic session in the fresh KV namespace, sends 54
-simultaneous search and match requests, and waits for the request-rate window
-to clear before submitting 20 concurrent albums in its first job wave.
+The runner first sends a bounded series of hot-key requests over one HTTPS
+connection. It checks for a request-rate 429 with `Retry-After: 60`, then checks
+that a second key gets a 200 on the same connection. It records the Cloudflare
+location counts so the rate result can be interpreted in the context of that
+edge's approximate limit.
+
+After the rate window clears, the runner seeds the synthetic session in the
+fresh KV namespace, sends 54 simultaneous search and match requests, and waits
+for that rate window to clear before submitting 20 concurrent album requests.
 Across five waves it requires 20 successful albums and 60 stored tracks,
 checking per-key quota responses and job lifetimes. It fires concurrent status
-polls, lists the files, and issues 60 signed file HEADs. A separate hot-key burst
-checks request-rate 429s. The report distinguishes Cloudflare CPU from
-client-observed wall time and records queue retries, batch sizes, and session
-cache write errors. The test measures concurrent load with an active session.
+polls, lists the files, and issues 60 signed file HEADs. The job quota checks
+require exact admission caps and a distinct `jobs_in_flight_limit` 429.
+
+The telemetry report gives Cloudflare CPU for public HTTP requests and queue
+invocations. Client wall time includes network and queue waits. Queue telemetry
+records batch size, transfer timing, and pacing retries. A run can drain the
+backlog serially without pacing retries when Cloudflare spaces the deliveries.
+Session telemetry counts fixture logins and KV write errors. The synthetic session
+is warmed before the job load.
+The overall runner duration includes the rate probe and three 61-second waits
+for rate windows to clear.
+
+## December 5, 2026 measurements
+
+The original Actions run and its unchanged retry both completed the album
+workload and failed to observe a request-rate 429 on fresh connections. The
+retest used the same fixture Worker package and the updated client. Cloudflare
+applies the request limit per location and synchronizes counts in the
+background. [Original run](https://github.com/TogetherWeOwn/sonari/actions/runs/47482161756) · [Unchanged retry](https://github.com/TogetherWeOwn/sonari/actions/runs/47483513254) · [Rate limit behavior](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/#accuracy)
+
+The corrected runner passed against `ts-sonari-load1796449579281x1-api` using
+fixture Worker commit `af07550b9db8f471ef3356330704fcf677465c20`. It finished in
+382.99 seconds including the cooldowns. The cleanup sweep removed the Worker,
+credential KV namespace, both queues and the private R2 bucket, then reported
+zero resources remaining.
+
+| Workload | Result | Wall time p50 / p95 |
+| --- | --- | ---: |
+| 54 simultaneous catalog requests, 27 search and 27 match | 54 HTTP 200 | 107.42 / 233.94 ms |
+| Album jobs across five waves | 20 complete, 60 tracks stored | 21.33 / 32.55 s |
+| 60 simultaneous signed file HEADs | 60 HTTP 200, cross-key HEAD HTTP 403 | 120.33 / 160.13 ms |
+
+The first wave submitted 20 album requests simultaneously. Four were admitted
+and 16 returned `jobs_in_flight_limit` 429s. Across all five waves, 48
+submissions produced 20 admissions and 28 job-cap 429s.
+
+| Key | Peak active jobs | Accepted albums | Job-cap 429s |
+| --- | ---: | ---: | ---: |
+| `owner` | 2 | 10 | 12 |
+| `load-a` | 1 | 5 | 8 |
+| `load-b` | 1 | 5 | 8 |
+
+Over one connection at AMS, the hot key received 63 HTTP 200s and then
+`rate_limit_exceeded` with `Retry-After: 60`. The control key received HTTP 200
+on the same connection.
+
+The first status burst returned 18 queued snapshots. The single consumer
+processed 60 single-message batches. The minimum estimated gap between
+transfer starts was 2.480 seconds. Cloudflare logged zero overlapping transfers
+and zero pacing retries. The active session produced one synthetic login and
+zero session-cache write errors.
+
+| Cloudflare CPU sample | Samples | p50 | p95 |
+| --- | ---: | ---: | ---: |
+| Public HTTP fetch | 302 | 3 ms | 23 ms |
+| Queue invocation | 60 | 8 ms | 10 ms |
+
+### KV write limit
+
+A scratch workers.dev Worker with a fresh KV namespace wrote distinct values to
+the same key through the runtime binding. Twelve successive calls took 690 ms.
+Eleven writes succeeded and the twelfth threw a KV 429. In the same deployment,
+one invocation completed an initial write and eight parallel overwrites to
+another key in 56 ms. A control key write and a write after a two-second gap also
+succeeded. Cloudflare documents one write per second to the same key. The
+accepted bursts show that rejection alone cannot serialize concurrent writes.
+Cleanup reported zero remaining resources for the scratch site and namespace.
+[Workers KV write limits](https://developers.cloudflare.com/kv/api/write-key-value-pairs/#limits-to-kv-writes-to-the-same-key)
