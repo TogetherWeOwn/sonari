@@ -573,3 +573,62 @@ fn owned_chunks_tag_like_borrowed_chunks_and_audio_is_not_copied() {
     assert_eq!(out.as_ptr(), address);
     assert_eq!(out.len(), 4096);
 }
+
+#[test]
+fn fingerprint_follows_what_the_writers_emit() {
+    let base = tags();
+    assert_eq!(base.fingerprint(), tags().fingerprint());
+    assert_eq!(base.fingerprint().len(), 32);
+    let changed = |edit: &dyn Fn(&mut Tags)| {
+        let mut other = tags();
+        edit(&mut other);
+        assert_ne!(base.fingerprint(), other.fingerprint());
+    };
+    changed(&|t| t.title = Some("Other".into()));
+    changed(&|t| t.artists = vec!["Ana Ruiz, The Övertones".into()]);
+    changed(&|t| t.replaygain_track_gain = Some(-6.0));
+    changed(&|t| t.work = None);
+    changed(&|t| t.cover = None);
+    changed(&|t| t.cover.as_mut().unwrap().data.push(0));
+    // Input the writers drop does not change the file, so it does not change the digest.
+    let mut same = tags();
+    same.title = Some("  Night Drive (Live)  ".into());
+    same.label = Some("Example Records".into());
+    same.genre = Some(" Pop".into());
+    same.copyright = Some("2026 Example Records".into());
+    same.replaygain_track_gain = Some(-5.931);
+    assert_eq!(base.fingerprint(), same.fingerprint());
+    let mut oversized = tags();
+    oversized.cover = Some(Picture {
+        mime: "image/png".into(),
+        data: vec![0; MAX_PICTURE_BYTES + 1],
+    });
+    let mut none = tags();
+    none.cover = None;
+    assert_eq!(oversized.fingerprint(), none.fingerprint());
+}
+
+#[test]
+fn writer_output_changes_need_a_new_tagger_revision() {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(TAGGER_REVISION.to_be_bytes());
+    for name in ["tagged.flac", "tagged.mp3"] {
+        hash.update(
+            std::fs::read(format!(
+                "{}/src/tagger/testdata/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        );
+    }
+    let digest: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        digest, "24175c8fdda3994bd3551f96fcdc373ef009fc14103c1771c07ade5efff732ad",
+        "the golden tagged files changed: bump TAGGER_REVISION, then update this digest"
+    );
+}

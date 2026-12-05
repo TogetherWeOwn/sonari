@@ -27,11 +27,20 @@ struct CachedTrack {
     format: Format,
     format_id: u8,
     tags_complete: bool,
+    /// Digest of the tags in the stored file. Absent on files stored before it was recorded.
+    tags_fingerprint: Option<String>,
+    /// When a refresh last confirmed the stored tags without rewriting the object.
+    checked_at: Option<u64>,
 }
 
 impl CachedTrack {
     fn refresh_due(&self, now: u64) -> bool {
-        refresh_due(self.tags_complete, self.object.uploaded().as_millis(), now)
+        let uploaded = self.object.uploaded().as_millis();
+        refresh_due(
+            self.tags_complete,
+            last_touch(uploaded, self.checked_at),
+            now,
+        )
     }
 
     /// Stream the retained bytes through the Worker for the tagger.
@@ -51,8 +60,48 @@ impl CachedTrack {
             format: self.format,
             format_id: self.format_id,
             tags_complete: self.tags_complete,
+            tags_fingerprint: self.tags_fingerprint.unwrap_or_default(),
         })
     }
+
+    /// A complete file already carries exactly these tags, so rewriting it would only
+    /// stream the same bytes back through the Worker.
+    fn has_tags(&self, fingerprint: &str) -> bool {
+        has_tags(
+            self.tags_complete,
+            self.tags_fingerprint.as_deref(),
+            fingerprint,
+        )
+    }
+}
+
+fn has_tags(complete: bool, stored: Option<&str>, fresh: &str) -> bool {
+    complete && stored == Some(fresh)
+}
+
+/// A skipped refresh leaves the object untouched, so its check time lives in a marker.
+fn last_touch(uploaded_at: u64, checked_at: Option<u64>) -> u64 {
+    uploaded_at.max(checked_at.unwrap_or(0))
+}
+
+fn checked_key(key: &str) -> String {
+    format!("{key}.checked")
+}
+
+async fn read_checked(bucket: &Bucket, key: &str, usage: &mut R2Usage) -> Option<u64> {
+    usage.class_b += 1;
+    let marker = bucket.head(checked_key(key)).await.ok()??;
+    Some(marker.uploaded().as_millis())
+}
+
+/// Record that the stored tags were confirmed current. This is a few bytes, against the
+/// full-file rewrite it replaces.
+async fn write_checked(bucket: &Bucket, key: &str, usage: &mut R2Usage) {
+    usage.class_a += 1;
+    let _ = bucket
+        .put(checked_key(key), Vec::<u8>::new())
+        .execute()
+        .await;
 }
 
 fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
@@ -155,6 +204,9 @@ pub(super) async fn store_track(
     )
     .await?;
     if cached.refresh_due(now_ms()) {
+        cached.checked_at = read_checked(&bucket, &key, usage).await;
+    }
+    if cached.refresh_due(now_ms()) {
         storage::ensure_job_can_write(env, job).await?;
         let tags = download::prepare_tags(
             env,
@@ -170,14 +222,26 @@ pub(super) async fn store_track(
         )
         .await;
         if let Ok((_, tags, true)) = tags {
-            // The tagger reads from R2. The old object survives a failed rewrite, and either
-            // version can serve the job. A vanished object is an error, never a new fill here.
-            if let Ok(track) = retag(cached.into_tagged()?, tags).await {
-                let _ = store_audio(env, job, &bucket, &key, track, usage).await;
+            let skipped = cached.has_tags(&tags.fingerprint());
+            worker::console_log!(
+                "{}",
+                serde_json::json!({
+                    "event": "retag",
+                    "outcome": if skipped { "skipped" } else { "rewritten" },
+                })
+            );
+            if skipped {
+                write_checked(&bucket, &key, usage).await;
+            } else {
+                // The tagger reads from R2. The old object survives a failed rewrite, and either
+                // version can serve the job. A vanished object is an error, never a new fill here.
+                if let Ok(track) = retag(cached.into_tagged()?, tags).await {
+                    let _ = store_audio(env, job, &bucket, &key, track, usage).await;
+                }
+                cached = read_track(&bucket, &key, job.quality, usage)
+                    .await?
+                    .ok_or_else(|| SourceError::retryable("storage_error"))?;
             }
-            cached = read_track(&bucket, &key, job.quality, usage)
-                .await?
-                .ok_or_else(|| SourceError::retryable("storage_error"))?;
         }
     }
     // A previous lease's upload can still commit. Its object key must stay distinct.
@@ -277,6 +341,7 @@ async fn store_audio(
     let metadata = HashMap::from([
         ("format-id".to_owned(), track.format_id.to_string()),
         ("tags-complete".to_owned(), track.tags_complete.to_string()),
+        ("tags-fingerprint".to_owned(), track.tags_fingerprint),
     ]);
     storage::upload_with_metadata(
         bucket,
@@ -349,6 +414,8 @@ async fn read_track(
         tags_complete: metadata
             .get("tags-complete")
             .is_some_and(|value| value == "true"),
+        tags_fingerprint: metadata.get("tags-fingerprint").cloned(),
+        checked_at: None,
         object,
         format,
         format_id,
@@ -409,6 +476,45 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_refresh_is_not_due_again_within_the_refresh_age() {
+        let uploaded = 10;
+        let checked = uploaded + TAG_REFRESH_AGE_MS + 5;
+        assert!(refresh_due(true, last_touch(uploaded, None), checked));
+        assert!(!refresh_due(
+            true,
+            last_touch(uploaded, Some(checked)),
+            checked + 1
+        ));
+        assert!(refresh_due(
+            true,
+            last_touch(uploaded, Some(checked)),
+            checked + TAG_REFRESH_AGE_MS
+        ));
+        // A rewrite newer than the marker takes over.
+        assert_eq!(last_touch(500, Some(100)), 500);
+        assert_eq!(checked_key("audio/v1/42/6"), "audio/v1/42/6.checked");
+    }
+
+    #[test]
+    fn unchanged_complete_tags_are_not_rewritten() {
+        let fresh = Tags {
+            title: Some("Song".to_owned()),
+            ..Tags::default()
+        }
+        .fingerprint();
+        let changed = Tags {
+            title: Some("Song (Remaster)".to_owned()),
+            ..Tags::default()
+        }
+        .fingerprint();
+        assert!(has_tags(true, Some(&fresh), &fresh));
+        assert!(!has_tags(true, Some(&changed), &fresh));
+        // Files stored before the fingerprint existed, and incomplete files, are rewritten.
+        assert!(!has_tags(true, None, &fresh));
+        assert!(!has_tags(false, Some(&fresh), &fresh));
+    }
+
+    #[test]
     fn refresh_replaces_tags_using_only_cached_audio() {
         for (format, format_id, bytes) in [
             (
@@ -428,6 +534,7 @@ mod tests {
                     format,
                     format_id,
                     tags_complete: false,
+                    tags_fingerprint: String::new(),
                 };
                 let tags = Tags {
                     title: Some(title.to_owned()),
