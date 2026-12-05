@@ -5,12 +5,12 @@ edition = "2021"
 publish = false
 
 [dependencies]
-base64 = "0.22"
-hmac = "0.12"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
+hmac = "0.13"
 md5 = "0.8"
 regex = { version = "1", default-features = false, features = ["std", "perf-literal", "unicode-perl"] }
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 unicode-normalization = "0.1"
