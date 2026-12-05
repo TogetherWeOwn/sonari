@@ -89,7 +89,9 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
 async fn handle(message: &Message<Task>, env: &Env) -> Next {
     let attempts = message.attempts();
     match message.body() {
-        Task::Track { job, track } => run_track(env, job, *track, attempts, None).await,
+        Task::Track { job, track } => {
+            run_track(env, job, *track, attempts, None, R2Usage::default()).await
+        }
         Task::Copy { job, track } => run_copy(env, job, *track, attempts).await,
         Task::Assets { job } => run_assets(env, job, attempts).await,
         Task::Callback { job } => deliver_callback(env, job).await,
@@ -114,12 +116,18 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
     let Some(job) = job else {
         return Next::Ack;
     };
+    // A finished or missing track needs no queue hop; the transfer queue never has to see it.
+    match job.tracks.get(index) {
+        Some(task) if !task.state.terminal() => {}
+        _ => return Next::Ack,
+    }
     let mut usage = R2Usage::default();
     let retained = audio::retained(env, &job, index, &mut usage).await;
-    crate::cost::r2(usage);
     if retained.is_some() {
-        return run_track(env, id, index, attempts, retained).await;
+        // The read that found the audio counts toward the job's daily operations.
+        return run_track(env, id, index, attempts, retained, usage).await;
     }
+    crate::cost::r2(usage);
     // The transfer queue also decides what to do with a finished or cancelled job's track.
     let task = Task::Track {
         job: id.to_owned(),
@@ -137,6 +145,7 @@ async fn run_track(
     index: usize,
     attempts: u32,
     retained: Option<audio::Retained>,
+    mut usage: R2Usage,
 ) -> Next {
     let delivery_started = now_ms();
     let copy = retained.is_some();
@@ -177,7 +186,6 @@ async fn run_track(
     };
     let started = now_ms();
     let acquire_ms = started.saturating_sub(delivery_started);
-    let mut usage = R2Usage::default();
     let (result, activity) = cost::measure(audio::store_track(
         env,
         &job,

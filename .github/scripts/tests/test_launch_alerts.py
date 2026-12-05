@@ -76,6 +76,26 @@ class LaunchAlertTest(unittest.TestCase):
         collector.queue_metrics.return_value["oldest_message_timestamp_ms"] = int(ten_minutes_ago.timestamp() * 1000)
         self.assertGreaterEqual(collector.queue_age(), 600)
 
+    def test_backlog_age_is_the_older_of_the_copy_and_transfer_queues(self):
+        target = check.Target("catalog.example.com", "catalog", "jobs", "jobs-dead", "1" * 32, "jobs-copy")
+        collector = check.Collector("account", target, None, None, self.now, self.now)
+        ten_minutes_ago = datetime.now(timezone.utc) - timedelta(minutes=10)
+        waiting = {"backlog_count": 1, "oldest_message_timestamp_ms": int(ten_minutes_ago.timestamp() * 1000)}
+        empty = {"backlog_count": 0, "oldest_message_timestamp_ms": 0}
+        collector.queue_metrics = Mock(side_effect=lambda name: waiting if name == "jobs-copy" else empty)
+        self.assertGreaterEqual(collector.queue_age(), 600)
+
+    def test_targets_follow_the_transfer_queue_and_add_the_copy_queue(self):
+        import tomllib
+        from pathlib import Path
+        config = tomllib.loads(Path("workers/api/wrangler.toml").read_text())
+        target = check.Target.from_config(config, "1" * 32, None)
+        self.assertEqual((target.queue, target.copy_queue), ("catalog-api-jobs", "catalog-api-jobs-copy"))
+        self.assertEqual(target.dead_letter_queue, "catalog-api-jobs-dead")
+        site = check.Target.from_config(
+            {"env": {"test-site": {"name": "ts-sonari"}}}, None, "ts-sonari-pr1-api.example.workers.dev")
+        self.assertEqual(site.copy_queue, "ts-sonari-pr1-jobs-copy")
+
     def test_blocker_opens_on_breach_only_and_closes_on_confirmed_recovery(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "blockers.md"
