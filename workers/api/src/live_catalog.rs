@@ -41,7 +41,7 @@ impl<'a> Client<'a> {
 
     pub(crate) async fn get(&self, call: &Call) -> Result<Value, ApiError> {
         let result = async {
-            let (token, generation) = session::catalog_token(self.env);
+            let (token, generation) = session::catalog_token(self.env).map_err(session_error)?;
             let mut outcome = crate::catalog_with_app(
                 self.env,
                 call,
@@ -56,13 +56,7 @@ impl<'a> Client<'a> {
                 let (token, generation) =
                     session::refresh_catalog_token(self.env, generation, self.request_id)
                         .await
-                        .map_err(|error| {
-                            if error == SessionError::Expired {
-                                ApiError::from(error).with_retry_after(60)
-                            } else {
-                                ApiError::CREDENTIALS
-                            }
-                        })?;
+                        .map_err(session_error)?;
                 outcome =
                     crate::catalog_with_app(self.env, call, Some(token.expose()), true).await?;
                 if matches!(&outcome, CatalogResponse::Failure(error)
@@ -86,6 +80,14 @@ impl<'a> Client<'a> {
             self.degraded.set(true);
         }
         result
+    }
+}
+
+fn session_error(error: SessionError) -> ApiError {
+    if error == SessionError::Expired {
+        ApiError::from(error).with_retry_after(session::EXPIRED_BACKOFF_SECONDS)
+    } else {
+        ApiError::CREDENTIALS
     }
 }
 
@@ -265,7 +267,7 @@ impl Breaker {
                 }
             }
             Some(failure) => {
-                self.failures += 1;
+                self.failures = self.failures.saturating_add(1);
                 let cooldown = failure.cooldown_ms();
                 if permit.probe
                     || self.failures >= FAILURES_TO_OPEN
