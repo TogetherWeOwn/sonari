@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::Url;
 
 use crate::resolve::{resolve_url, valid_id, Kind};
 
@@ -285,7 +286,11 @@ pub fn plan(
     for goodie in album["goodies"].as_array().into_iter().flatten() {
         if let Some(url) = goodie["url"]
             .as_str()
-            .filter(|url| url.starts_with("https://") && url.to_ascii_lowercase().ends_with(".pdf"))
+            .filter(|url| url.starts_with("https://"))
+            .filter(|url| {
+                Url::parse(url)
+                    .is_ok_and(|parsed| parsed.path().to_ascii_lowercase().ends_with(".pdf"))
+            })
         {
             assets.push((AssetKind::Booklet, url.to_owned()));
         }
@@ -435,6 +440,29 @@ mod tests {
             plan_error(&json!({"tracks": {"items": []}})),
             PlanError::AlbumHasNoTracks
         );
+    }
+
+    #[test]
+    fn album_plan_matches_booklets_by_url_path() {
+        for (url, is_booklet) in [
+            ("https://images.example/booklet.pdf?x=y", true),
+            ("https://images.example/booklet.pdf#page=2", true),
+            ("https://images.example/booklet.PDF", true),
+            ("https://images.example/cover.jpg", false),
+            ("https://images.example/cover.jpg?file=booklet.pdf", false),
+            ("https://images.example/cover.jpg#booklet.pdf", false),
+        ] {
+            let album = json!({
+                "goodies": [{"url": url}],
+                "tracks": {"items": [{"id": 11}]},
+            });
+            let plan = plan(JobKind::Album, &album, None).unwrap();
+            let expected: Vec<_> = is_booklet
+                .then(|| (AssetKind::Booklet, url.to_owned()))
+                .into_iter()
+                .collect();
+            assert_eq!(plan.assets, expected, "{url}");
+        }
     }
 
     #[test]
