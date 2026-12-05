@@ -1,41 +1,36 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
-use std::time::Duration;
 
 use catalog_core::session::{login, retry_unauthorized, Login, Secret, Session, SessionError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use worker::{
-    console_error, wasm_bindgen::JsValue, Delay, Env, Headers, Method, Request, RequestInit,
-    RequestRedirect, Response,
+    console_error, wasm_bindgen::JsValue, Env, Headers, Method, Request, RequestInit,
+    RequestRedirect, Response, Storage,
 };
 
-use crate::{credentials, now_ms, send_upstream, ApiError, UpstreamError};
+use crate::credentials::{self, CatalogAppId};
+use crate::refresh::{self, Shared, FAILURE_BACKOFF_MS};
+use crate::{now_ms, send_upstream, ApiError, UpstreamError};
 
 const API: &str = "https://www.qobuz.com/api.json/0.2/";
 // Leave room for cron and upstream latency between hourly keep-alives.
 const FRESH_MS: u64 = 55 * 60 * 1_000;
 pub(crate) const EXPIRED_BACKOFF_SECONDS: u64 = 60;
 const EXPIRED_BACKOFF_MS: u64 = EXPIRED_BACKOFF_SECONDS * 1_000;
-const FAILURE_BACKOFF_MS: u64 = 5_000;
-const WAIT_MS: u64 = 35_000;
 const RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 thread_local! {
-    // KV can be stale across isolates. Each isolate runs one refresh and
-    // checks KV before starting a login to reuse newer results it can see.
-    static FLIGHT: RefCell<Flight> = RefCell::new(Flight::default());
-    static REJECTED_CONFIGURED_APP_ID: RefCell<Option<Secret>> = const { RefCell::new(None) };
+    static FLIGHTS: RefCell<HashMap<String, Flight>> = RefCell::new(HashMap::new());
 }
 
 #[derive(Default)]
 struct Flight {
     saved: Option<Rc<Record>>,
-    busy: bool,
     rejected_at: Option<u64>,
-    failure: Option<(SessionError, u64)>,
     catalog_rejection: Option<(u64, u64)>,
 }
 
@@ -46,9 +41,14 @@ impl Flight {
             .filter(|record| record.reusable(self.rejected_at, now))
     }
 
-    fn catalog_token(&self, configured: Secret, now: u64) -> Result<(Secret, u64), SessionError> {
+    fn catalog_token(
+        &self,
+        configured: Secret,
+        now: u64,
+    ) -> Result<(Secret, Option<u64>), SessionError> {
         let Some(record) = self.reusable(now) else {
-            return Ok((configured, now));
+            // Every isolate uses the same generation for the deployed token.
+            return Ok((configured, None));
         };
         let session = record.session.as_ref().ok_or(SessionError::Expired)?;
         if self
@@ -57,35 +57,17 @@ impl Flight {
         {
             return Err(SessionError::Unavailable);
         }
-        Ok((session.token.clone(), record.refreshed_at))
-    }
-
-    fn next(&mut self, now: u64) -> Result<Access, SessionError> {
-        if let Some(record) = self.reusable(now) {
-            return Ok(Access::Cached(record.clone()));
-        }
-        if let Some((error, _)) = self.failure.filter(|(_, until)| *until > now) {
-            return Err(error);
-        }
-        if self.busy {
-            return Ok(Access::Wait);
-        }
-        self.busy = true;
-        Ok(Access::Refresh)
+        Ok((session.token.clone(), Some(record.refreshed_at)))
     }
 }
 
-enum Access {
-    Cached(Rc<Record>),
-    Refresh,
-    Wait,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Record {
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Record {
     refreshed_at: u64,
     // None marks a token login rejected by the upstream.
     session: Option<Session>,
+    #[serde(default)]
+    recovered_configured: bool,
 }
 
 impl Record {
@@ -106,6 +88,43 @@ impl Record {
             Err(SessionError::Expired)
         }
     }
+
+    fn reuses_configured(&self, rejected_token: Option<&Secret>) -> bool {
+        self.recovered_configured
+            || self
+                .session
+                .as_ref()
+                .zip(rejected_token)
+                .is_none_or(|(session, rejected)| session.token.expose() != rejected.expose())
+    }
+}
+
+impl refresh::Record for Record {
+    fn generation(&self) -> u64 {
+        self.refreshed_at
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+enum Scope {
+    Owner,
+    Catalog,
+}
+
+#[derive(Clone, Copy)]
+enum Check {
+    Read,
+    Rejected(u64),
+    ConfiguredRejected,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Refresh {
+    scope: Scope,
+    key: String,
+    rejected_at: Option<u64>,
+    configured_rejected: bool,
+    request_id: Option<String>,
 }
 
 struct Source {
@@ -115,8 +134,11 @@ struct Source {
 }
 
 impl Source {
-    fn read(env: &Env, catalog_token: Option<&Secret>) -> Result<Self, SessionError> {
-        let token = secret(env, "QOBUZ_USER_AUTH_TOKEN").or_else(|| catalog_token.cloned());
+    fn read(env: &Env, scope: Scope) -> Result<Self, SessionError> {
+        let token = secret(env, "QOBUZ_USER_AUTH_TOKEN").or_else(|| match scope {
+            Scope::Owner => None,
+            Scope::Catalog => secret(env, "UPSTREAM_USER_AUTH_TOKEN"),
+        });
         if token.as_ref().is_some_and(|token| !token.is_header_token()) {
             return Err(SessionError::Unavailable);
         }
@@ -149,16 +171,8 @@ impl Source {
     }
 }
 
-struct RefreshGuard;
-
-impl Drop for RefreshGuard {
-    fn drop(&mut self) {
-        FLIGHT.with_borrow_mut(|flight| flight.busy = false);
-    }
-}
-
 pub async fn hourly(env: &Env) {
-    if let Err(error) = access(env, None, None).await {
+    if let Err(error) = access(env, Scope::Owner, Check::Read, None).await {
         if error != SessionError::Unconfigured {
             log_error("session_keep_alive", error, None);
         }
@@ -177,23 +191,30 @@ pub async fn status(env: &Env, request_id: &str) -> Result<Response, ApiError> {
 
 /// Keep the deployed catalog token as the bootstrap credential. Once this
 /// isolate has a maintained session, catalog reads can reuse it without KV I/O.
-pub(crate) fn catalog_token(env: &Env) -> Result<(Option<Secret>, u64), SessionError> {
-    let now = now_ms();
+pub(crate) fn catalog_token(env: &Env) -> Result<(Option<Secret>, Option<u64>), SessionError> {
     let Some(configured) = secret(env, "UPSTREAM_USER_AUTH_TOKEN") else {
-        return Ok((None, now));
+        return Ok((None, None));
     };
-    let (token, generation) = FLIGHT.with_borrow(|flight| flight.catalog_token(configured, now))?;
+    let source = Source::read(env, Scope::Catalog).ok();
+    let (token, generation) = FLIGHTS.with_borrow(|flights| {
+        let saved = source
+            .as_ref()
+            .and_then(|source| flights.get(&source.kv_key));
+        match saved {
+            Some(flight) => flight.catalog_token(configured, now_ms()),
+            None => Ok((configured, None)),
+        }
+    })?;
     Ok((Some(token), generation))
 }
 
 pub(crate) async fn refresh_catalog_token(
     env: &Env,
-    rejected_at: u64,
+    rejected_at: Option<u64>,
     request_id: &str,
 ) -> Result<(Secret, u64), SessionError> {
-    let configured = secret(env, "UPSTREAM_USER_AUTH_TOKEN");
-    let source = Source::read(env, configured.as_ref())?;
-    let record = access_source(env, &source, Some(rejected_at), Some(request_id)).await?;
+    let check = rejected_at.map_or(Check::ConfiguredRejected, Check::Rejected);
+    let record = access(env, Scope::Catalog, check, Some(request_id)).await?;
     let token = record
         .session
         .as_ref()
@@ -203,13 +224,12 @@ pub(crate) async fn refresh_catalog_token(
     Ok((token, record.refreshed_at))
 }
 
-pub(crate) fn reject_catalog_token(generation: u64) {
-    FLIGHT.with_borrow_mut(|flight| {
-        if flight
-            .saved
-            .as_ref()
-            .is_some_and(|record| record.refreshed_at == generation)
-        {
+pub(crate) fn reject_catalog_token(env: &Env, generation: u64) {
+    let Ok(source) = Source::read(env, Scope::Catalog) else {
+        return;
+    };
+    FLIGHTS.with_borrow_mut(|flights| {
+        if let Some(flight) = flights.get_mut(&source.kv_key) {
             // A rejected catalog replay does not establish that the owner
             // session failed to log in. Cool down only the catalog path.
             flight.catalog_rejection = Some((generation, now_ms() + FAILURE_BACKOFF_MS));
@@ -223,97 +243,115 @@ pub async fn with_session<T>(
     request_id: Option<&str>,
     attempt: impl AsyncFn(&Session, u64) -> Result<T, SessionError>,
 ) -> Result<T, SessionError> {
-    let record = access(env, None, request_id).await?;
+    let record = access(env, Scope::Owner, Check::Read, request_id).await?;
     retry_unauthorized(
         record,
         async |record| {
             let session = record.session.as_ref().ok_or(SessionError::Expired)?;
             attempt(session, record.refreshed_at).await
         },
-        async |rejected| access(env, Some(rejected.refreshed_at), request_id).await,
+        async |rejected| {
+            access(
+                env,
+                Scope::Owner,
+                Check::Rejected(rejected.refreshed_at),
+                request_id,
+            )
+            .await
+        },
     )
     .await
 }
 
 async fn access(
     env: &Env,
-    rejected_at: Option<u64>,
+    scope: Scope,
+    check: Check,
     request_id: Option<&str>,
 ) -> Result<Rc<Record>, SessionError> {
-    let source = Source::read(env, None)?;
-    access_source(env, &source, rejected_at, request_id).await
+    let source = Source::read(env, scope)?;
+    let configured_rejected = matches!(check, Check::ConfiguredRejected);
+    let rejected_token = rejected_configured_token(env, configured_rejected);
+    let (cached, rejected_at) = FLIGHTS.with_borrow_mut(|flights| {
+        let flight = flights.entry(source.kv_key.clone()).or_default();
+        if let Check::Rejected(at) = check {
+            flight.rejected_at = flight.rejected_at.max(Some(at));
+        }
+        let cached = flight
+            .reusable(now_ms())
+            .filter(|record| record.reuses_configured(rejected_token.as_ref()));
+        (cached.cloned(), flight.rejected_at)
+    });
+    if let Some(record) = cached {
+        return record.active();
+    }
+    let request = Refresh {
+        scope,
+        key: source.kv_key.clone(),
+        rejected_at,
+        configured_rejected,
+        request_id: request_id.map(str::to_owned),
+    };
+    let result: Result<Record, SessionError> =
+        refresh::call(env, &source.kv_key, &refresh::Command::Session(request))
+            .await
+            .map_err(|_| SessionError::Unavailable)?;
+    let record = Rc::new(result?);
+    FLIGHTS.with_borrow_mut(|flights| {
+        let flight = flights.entry(source.kv_key).or_default();
+        if let Some(saved) = &flight.saved {
+            if saved.refreshed_at > record.refreshed_at {
+                return saved.clone().active();
+            }
+        }
+        flight.saved = Some(record.clone());
+        record.active()
+    })
 }
 
-async fn access_source(
-    env: &Env,
-    source: &Source,
-    rejected_at: Option<u64>,
-    request_id: Option<&str>,
-) -> Result<Rc<Record>, SessionError> {
-    let started = now_ms();
-    FLIGHT.with_borrow_mut(|flight| flight.rejected_at = flight.rejected_at.max(rejected_at));
-    loop {
-        let now = now_ms();
-        let access = FLIGHT.with_borrow_mut(|flight| flight.next(now))?;
-        match access {
-            Access::Cached(record) => return record.active(),
-            Access::Refresh => {
-                let _guard = RefreshGuard;
-                let result = update(env, source, request_id).await.map(Rc::new);
-                return FLIGHT.with_borrow_mut(|flight| match result {
-                    Ok(record) => {
-                        flight.saved = Some(record.clone());
-                        flight.failure = None;
-                        record.active()
-                    }
-                    Err(error) => {
-                        flight.failure = Some((error, now_ms() + FAILURE_BACKOFF_MS));
-                        Err(error)
-                    }
-                });
-            }
-            Access::Wait => {}
-        }
-        if now.saturating_sub(started) >= WAIT_MS {
-            return Err(SessionError::Unavailable);
-        }
-        // Each Worker request owns its own I/O context.
-        Delay::from(Duration::from_millis(100)).await;
+fn rejected_configured_token(env: &Env, rejected: bool) -> Option<Secret> {
+    if rejected {
+        secret(env, "UPSTREAM_USER_AUTH_TOKEN")
+    } else {
+        None
     }
 }
 
-async fn update(
+pub(crate) async fn coordinate(
+    shared: &mut Shared<Record>,
+    storage: &Storage,
     env: &Env,
-    source: &Source,
-    request_id: Option<&str>,
+    request: Refresh,
 ) -> Result<Record, SessionError> {
+    let source = Source::read(env, request.scope)?;
+    // A caller from a previous deployment may be using the old secret.
+    if source.kv_key != request.key {
+        return Err(SessionError::Unavailable);
+    }
     let kv = env
         .kv("CREDENTIALS")
         .map_err(|_| SessionError::Unavailable)?;
-    let saved = kv
-        .get(&source.kv_key)
-        .json::<Record>()
+    let mut checkpoint = shared
+        .load::<SessionError>(storage, &kv, &source.kv_key)
         .await
         .map_err(|_| SessionError::Unavailable)?;
-    let (local, rejected_at) =
-        FLIGHT.with_borrow(|flight| (flight.saved.clone(), flight.rejected_at));
-    let saved = saved
-        .map(Rc::new)
-        .into_iter()
-        .chain(local)
-        .max_by_key(|record| record.refreshed_at);
-    if let Some(record) = saved
-        .as_ref()
-        .filter(|record| record.reusable(rejected_at, now_ms()))
-    {
-        return Ok(Record {
-            refreshed_at: record.refreshed_at,
-            session: record.session.clone(),
-        });
+    let saved = shared.saved.as_ref();
+    let configured = secret(env, "UPSTREAM_USER_AUTH_TOKEN");
+    let rejected_token = configured.as_ref().filter(|_| request.configured_rejected);
+    if let Some(saved) = saved.filter(|saved| {
+        saved.reusable(request.rejected_at, now_ms()) && saved.reuses_configured(rejected_token)
+    }) {
+        return Ok(saved.clone());
     }
+    if now_ms() < checkpoint.retry_at {
+        return Err(checkpoint.failure.unwrap_or(SessionError::Unavailable));
+    }
+    checkpoint
+        .begin(storage)
+        .await
+        .map_err(|_| SessionError::Unavailable)?;
 
     let token = saved
-        .as_ref()
         .and_then(|record| record.session.as_ref())
         .map(|session| &session.token)
         .or(source.token.as_ref());
@@ -328,30 +366,55 @@ async fn update(
     {
         Ok(session) => Some(session),
         Err(SessionError::Expired) => None,
-        Err(error) => return Err(error),
+        Err(error) => {
+            checkpoint.retry_at = now_ms() + FAILURE_BACKOFF_MS;
+            checkpoint.failure = Some(error);
+            checkpoint
+                .save(storage)
+                .await
+                .map_err(|_| SessionError::Unavailable)?;
+            return Err(error);
+        }
     };
-    let latest = saved
-        .as_ref()
-        .map(|record| record.refreshed_at)
-        .max(rejected_at);
-    let refreshed_at = latest.map_or(now_ms(), |at| now_ms().max(at.saturating_add(1)));
+    let recovered_configured =
+        session
+            .as_ref()
+            .zip(configured.as_ref())
+            .is_some_and(|(new, configured)| {
+                new.token.expose() == configured.expose()
+                    && (request.configured_rejected
+                        || saved.is_some_and(|old| {
+                            request.rejected_at == Some(old.refreshed_at)
+                                && old.session.as_ref().is_some_and(|session| {
+                                    session.token.expose() == configured.expose()
+                                })
+                        }))
+            });
     let record = Record {
-        refreshed_at,
+        refreshed_at: checkpoint
+            .next_generation(saved.map(|record| record.refreshed_at), request.rejected_at),
         session,
+        recovered_configured,
     };
-    let serialized = serde_json::to_string(&record).map_err(|_| SessionError::Unavailable)?;
-    let written = kv
-        .put(&source.kv_key, serialized)
-        .map_err(|_| SessionError::Unavailable)?
-        .expiration_ttl(RETENTION_SECONDS)
-        .execute()
-        .await;
-    if written.is_err() {
-        // KV permits only one write per second to a key. Keep the current
-        // isolate's result usable if another instance wrote at the same time.
-        log_error("session_cache_write", SessionError::Unavailable, request_id);
-    }
-    Ok(record)
+    checkpoint.retry_at = 0;
+    shared
+        .publish(
+            storage,
+            &kv,
+            &source.kv_key,
+            record,
+            Some(RETENTION_SECONDS),
+            &mut checkpoint,
+        )
+        .await
+        .map_err(|_| {
+            log_error(
+                "session_cache_write",
+                SessionError::Unavailable,
+                request.request_id.as_deref(),
+            );
+            SessionError::Unavailable
+        })
 }
 
 async fn request_login(env: &Env, login: Login<'_>) -> Result<Session, SessionError> {
@@ -372,9 +435,11 @@ async fn request(
     form: Option<&Secret>,
 ) -> Result<Response, SessionError> {
     retry_rejected_app(
-        app_id(env).await?,
+        credentials::catalog_app_id(env)
+            .await
+            .map_err(|_| SessionError::Unavailable)?,
         async |app_id| {
-            let mut response = send_request(path, app_id, token, form).await?;
+            let mut response = send_request(path, app_id.as_str(), token, form).await?;
             let status = response.status_code();
             let error = if matches!(status, 400 | 401) {
                 response.json::<UpstreamError>().await.ok()
@@ -384,7 +449,12 @@ async fn request(
             check_status(status, error.and_then(|error| error.message).as_deref())?;
             Ok(response)
         },
-        async |rejected| recover_app_id(env, rejected).await,
+        async |rejected| {
+            credentials::recover_catalog(env, rejected)
+                .await
+                .map(CatalogAppId::Bundle)
+                .map_err(|_| SessionError::Unavailable)
+        },
     )
     .await
 }
@@ -410,10 +480,10 @@ fn check_status(status: u16, message: Option<&str>) -> Result<(), RequestError> 
     }
 }
 
-async fn retry_rejected_app<T>(
-    app_id: Secret,
-    attempt: impl AsyncFn(&Secret) -> Result<T, RequestError>,
-    recover: impl AsyncFnOnce(&Secret) -> Result<Secret, SessionError>,
+async fn retry_rejected_app<T, App>(
+    app_id: App,
+    attempt: impl AsyncFn(&App) -> Result<T, RequestError>,
+    recover: impl AsyncFnOnce(&App) -> Result<App, SessionError>,
 ) -> Result<T, SessionError> {
     let result = match attempt(&app_id).await {
         Err(RequestError::RejectedApp) => attempt(&recover(&app_id).await?).await,
@@ -427,7 +497,7 @@ async fn retry_rejected_app<T>(
 
 async fn send_request(
     path: &str,
-    app_id: &Secret,
+    app_id: &str,
     token: Option<&Secret>,
     form: Option<&Secret>,
 ) -> Result<Response, SessionError> {
@@ -436,7 +506,7 @@ async fn send_request(
         .set("Accept", "application/json")
         .map_err(|_| SessionError::Upstream)?;
     headers
-        .set("X-App-Id", app_id.expose())
+        .set("X-App-Id", app_id)
         .map_err(|_| SessionError::Unavailable)?;
     if let Some(token) = token {
         headers
@@ -458,44 +528,6 @@ async fn send_request(
     send_upstream(request)
         .await
         .map_err(|_| SessionError::Upstream)
-}
-
-async fn app_id(env: &Env) -> Result<Secret, SessionError> {
-    if let Some(app_id) = secret(env, "QOBUZ_APP_ID") {
-        let rejected = REJECTED_CONFIGURED_APP_ID.with_borrow(|rejected| {
-            rejected
-                .as_ref()
-                .is_some_and(|id| id.expose() == app_id.expose())
-        });
-        if !rejected {
-            return Ok(app_id);
-        }
-    }
-    let app_id = credentials::read(env)
-        .await
-        .map_err(|_| SessionError::Unavailable)?;
-    Secret::new(app_id.app_id.clone()).ok_or(SessionError::Unavailable)
-}
-
-async fn recover_app_id(env: &Env, rejected: &Secret) -> Result<Secret, SessionError> {
-    let cached = credentials::read(env)
-        .await
-        .map_err(|_| SessionError::Unavailable)?;
-    // The catalog or cron may already have discovered the replacement.
-    let replacement = if cached.app_id == rejected.expose() {
-        credentials::recover(env, &cached)
-            .await
-            .map_err(|_| SessionError::Unavailable)?
-    } else {
-        cached
-    };
-    let replacement = Secret::new(replacement.app_id.clone()).ok_or(SessionError::Unavailable)?;
-    if replacement.expose() != rejected.expose()
-        && secret(env, "QOBUZ_APP_ID").is_some_and(|id| id.expose() == rejected.expose())
-    {
-        REJECTED_CONFIGURED_APP_ID.with_borrow_mut(|id| *id = Some(rejected.clone()));
-    }
-    Ok(replacement)
 }
 
 fn secret(env: &Env, name: &str) -> Option<Secret> {
@@ -535,36 +567,13 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_token_rejections_share_the_replacement() {
-        let record = |refreshed_at| {
-            Rc::new(Record {
-                refreshed_at,
-                session: Some(
-                    Session::from_login_body(r#"{"user_auth_token":"fake-token"}"#).unwrap(),
-                ),
-            })
-        };
-        let mut flight = Flight {
-            saved: Some(record(1)),
-            rejected_at: Some(1),
-            ..Flight::default()
-        };
-        assert!(matches!(flight.next(2), Ok(Access::Refresh)));
-        assert!(matches!(flight.next(2), Ok(Access::Wait)));
-        assert!(flight.reusable(2).is_none());
-        flight.saved = Some(record(3));
-        flight.busy = false;
-        assert!(matches!(flight.next(3), Ok(Access::Cached(record)) if record.refreshed_at == 3));
-        assert!(matches!(flight.next(3), Ok(Access::Cached(record)) if record.refreshed_at == 3));
-    }
-
-    #[test]
     fn expired_login_suppresses_catalog_reads_and_later_refreshes_until_cooldown_ends() {
         let configured = Secret::new("fake-configured-token".into()).unwrap();
-        let mut flight = Flight {
+        let flight = Flight {
             saved: Some(Rc::new(Record {
                 refreshed_at: 10,
                 session: None,
+                recovered_configured: false,
             })),
             rejected_at: Some(11),
             ..Flight::default()
@@ -575,24 +584,26 @@ mod tests {
                 flight.catalog_token(configured.clone(), now),
                 Err(SessionError::Expired)
             ));
-            let Ok(Access::Cached(record)) = flight.next(now) else {
-                panic!("a later rejection must not start another login");
-            };
-            assert!(matches!(record.active(), Err(SessionError::Expired)));
+            let record = flight.reusable(now).unwrap();
+            assert!(matches!(
+                record.clone().active(),
+                Err(SessionError::Expired)
+            ));
         }
         assert!(flight.catalog_token(configured, cool).is_ok());
-        assert!(matches!(flight.next(cool), Ok(Access::Refresh)));
+        assert!(flight.reusable(cool).is_none());
     }
 
     #[test]
     fn rejected_catalog_replay_does_not_pause_owner_session_access() {
         let configured = Secret::new("fake-configured-token".into()).unwrap();
-        let mut flight = Flight {
+        let flight = Flight {
             saved: Some(Rc::new(Record {
                 refreshed_at: 10,
                 session: Some(
                     Session::from_login_body(r#"{"user_auth_token":"fake-token"}"#).unwrap(),
                 ),
+                recovered_configured: false,
             })),
             catalog_rejection: Some((10, 11 + FAILURE_BACKOFF_MS)),
             ..Flight::default()
@@ -601,7 +612,7 @@ mod tests {
             flight.catalog_token(configured.clone(), 11),
             Err(SessionError::Unavailable)
         ));
-        assert!(matches!(flight.next(11), Ok(Access::Cached(record)) if record.session.is_some()));
+        assert!(flight.reusable(11).unwrap().session.is_some());
         assert!(flight
             .catalog_token(configured, 11 + FAILURE_BACKOFF_MS)
             .is_ok());

@@ -19,7 +19,7 @@ use worker::{
 };
 
 use super::{consumer::Task, cover, dedupe, list};
-use crate::{cost::Traffic, keys::registry, now_ms, ApiError};
+use crate::{cost::Traffic, keys::registry, now_ms, refresh, ApiError};
 
 const META: &str = "meta";
 pub(super) const JOB_PREFIX: &str = "job:";
@@ -288,15 +288,24 @@ pub(crate) async fn call<T: DeserializeOwned>(
     env: &Env,
     command: &Command,
 ) -> std::result::Result<T, ApiError> {
+    call_at(env, OBJECT, "/command", command).await
+}
+
+pub(crate) async fn call_at<T: DeserializeOwned>(
+    env: &Env,
+    object: &str,
+    path: &str,
+    command: &impl Serialize,
+) -> std::result::Result<T, ApiError> {
     let unavailable = || ApiError::JOB_LEDGER_UNAVAILABLE;
     let stub = env
         .durable_object("JOB_LEDGER")
-        .and_then(|namespace| namespace.id_from_name(OBJECT)?.get_stub())
+        .and_then(|namespace| namespace.id_from_name(object)?.get_stub())
         .map_err(|_| unavailable())?;
     let body = serde_json::to_string(command).map_err(|_| ApiError::INTERNAL)?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_body(Some(body.into()));
-    let request = Request::new_with_init("https://ledger.internal/command", &init)
+    let request = Request::new_with_init(&format!("https://ledger.internal{path}"), &init)
         .map_err(|_| ApiError::INTERNAL)?;
     let mut response = stub
         .fetch_with_request(request)
@@ -315,6 +324,7 @@ pub struct JobLedger {
     cover_fill: Mutex<()>,
     credentials: Mutex<()>,
     creating: Mutex<()>,
+    refresh: refresh::Coordinator,
 }
 
 impl DurableObject for JobLedger {
@@ -325,10 +335,17 @@ impl DurableObject for JobLedger {
             cover_fill: Mutex::new(()),
             credentials: Mutex::new(()),
             creating: Mutex::new(()),
+            refresh: refresh::Coordinator::default(),
         }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
+        if req.path() == refresh::PATH {
+            return self
+                .refresh
+                .serve(&self.state.storage(), &self.env, req)
+                .await;
+        }
         if req.path() == cover::FILL_PATH {
             return cover::serve_fill(&self.env, &self.cover_fill, req).await;
         }

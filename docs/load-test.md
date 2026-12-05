@@ -1,5 +1,24 @@
 # Fixture load test
 
+## Credential refresh contract
+
+From the repository root, build the normal Worker and run the contract with
+Node.js 22 or later. Miniflare uses the pinned workerd binary to run separate
+Worker isolates against one ledger and KV namespace. The test substitutes
+synthetic upstream responses and counts bundle fetches and session logins
+after concurrent HTTP 401s.
+
+```sh
+(cd workers/api && RUSTUP_TOOLCHAIN=stable worker-build --release . -- --locked)
+fixture_deps=$(mktemp -d)
+npm install --prefix "$fixture_deps" --no-audit --no-fund miniflare@4.20260730.0 workerd@1.20261201.1
+MINIFLARE_WORKERD_PATH="$fixture_deps/node_modules/.bin/workerd" \
+MINIFLARE_MODULE="$fixture_deps/node_modules/miniflare/dist/src/index.js" \
+  node --test workers/api/refresh-contract.mjs
+```
+
+## Cloudflare load test
+
 Dispatch the [Fixture load test](../.github/workflows/load-test.yml) workflow on
 `main`. It builds the exact dispatch commit, creates a fresh workers.dev site,
 runs the load, and uploads a JSON report and inventory readback. The cleanup step
