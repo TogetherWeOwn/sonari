@@ -138,6 +138,16 @@ CANARY_CHECKS = {"health", "bad_key", "canary_key", "catalog_search", "job_statu
 
 def smoke_canary(base_url, owner, sha):
     status, report = request(base_url, "/v1/ops/smoke-canary", owner, method="POST")
+    if status != 200:
+        code = error_code(report)
+        if code not in (
+            "canary_key_unavailable", "canary_response_mismatch", "canary_storage_unavailable",
+            "forbidden", "internal_error", "job_ledger_unavailable",
+            "rate_limit_exceeded", "rate_limit_unavailable",
+        ):
+            code = "unknown"
+        rid = request_id(report) or "missing"
+        raise SystemExit(f"Smoke canary failed (HTTP {status}, error={code}, request_id={rid})")
     checks = report.get("checks")
     passed = set()
     if isinstance(checks, list):
@@ -147,8 +157,7 @@ def smoke_canary(base_url, owner, sha):
                 if isinstance(name, str):
                     passed.add(name)
     if (
-        status != 200
-        or report.get("ok") is not True
+        report.get("ok") is not True
         or report.get("version") != sha
         or passed != CANARY_CHECKS
     ):

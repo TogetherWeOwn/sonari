@@ -42,6 +42,15 @@ class TestSiteDeploy(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "checks missing or failed"):
             deploy.smoke_canary("https://example.test", "owner", sha)
 
+    @patch.object(deploy, "request")
+    def test_canary_http_failure_reports_code_and_request_id(self, request):
+        request.return_value = (503, {"error": {
+            "code": "canary_response_mismatch",
+            "request_id": "canary-ray",
+        }})
+        with self.assertRaisesRegex(SystemExit, "error=canary_response_mismatch, request_id=canary-ray"):
+            deploy.smoke_canary("https://example.test", "owner", "a" * 40)
+
     def test_lifecycle_readback_checks_every_rule_regardless_of_order(self):
         actual = deepcopy(deploy.LIFECYCLE)
         actual["rules"].reverse()
