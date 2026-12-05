@@ -6,14 +6,15 @@ use serde_json::Value;
 use worker::{AbortSignal, Delay, Env, Fetch, Request};
 
 use crate::routes::Call;
-use crate::{cost, now_ms, session, ApiError, CatalogResponse};
+use crate::{cost, now_ms, session, upstream, ApiError, CatalogResponse};
 
 const ATTEMPTS: u32 = 3;
 const ATTEMPT_TIMEOUT_MS: u32 = 2_000;
-const MAX_INLINE_WAIT_MS: u64 = 1_000;
+// Match the shared pacer's default outage cooldown. Longer upstream hints
+// require a later client request.
+const MAX_INLINE_COOLDOWN_MS: u64 = 5_000;
 const FAILURES_TO_OPEN: u8 = 3;
 const OPEN_MS: u64 = 15_000;
-const MAX_RETRY_AFTER_SECONDS: u64 = 60;
 
 thread_local! {
     static BREAKER: RefCell<Breaker> = RefCell::new(Breaker::default());
@@ -90,7 +91,7 @@ impl<'a> Client<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
-    RateLimited(Option<u64>),
+    RateLimited(u64),
     Unavailable(Option<u64>),
     Timeout,
 }
@@ -98,9 +99,7 @@ enum Failure {
 impl Failure {
     fn response(self) -> ApiError {
         match self {
-            Self::RateLimited(seconds) => {
-                ApiError::UPSTREAM_RATE_LIMITED.with_retry_after(seconds.unwrap_or(5).max(1))
-            }
+            Self::RateLimited(seconds) => ApiError::UPSTREAM_RATE_LIMITED.with_retry_after(seconds),
             Self::Unavailable(seconds) => {
                 ApiError::UPSTREAM_UNAVAILABLE.with_retry_after(seconds.unwrap_or(5).max(1))
             }
@@ -110,21 +109,23 @@ impl Failure {
 
     fn retry_delay(self, attempt: u32, jitter: f64) -> Option<u64> {
         let base = 100 << attempt;
-        let jittered = base + (base as f64 * jitter) as u64;
         let requested = self.cooldown_ms();
-        (attempt + 1 < ATTEMPTS && requested <= MAX_INLINE_WAIT_MS)
-            .then_some(jittered.max(requested))
+        (attempt + 1 < ATTEMPTS && requested <= MAX_INLINE_COOLDOWN_MS)
+            .then_some(base.max(requested) + (base as f64 * jitter) as u64)
     }
 
     fn cooldown_ms(self) -> u64 {
         match self {
-            Self::RateLimited(Some(seconds)) | Self::Unavailable(Some(seconds)) => seconds * 1_000,
+            Self::RateLimited(seconds) | Self::Unavailable(Some(seconds)) => seconds * 1_000,
             _ => 0,
         }
     }
 }
 
-async fn attempt(request: Request) -> Result<CatalogResponse, Failure> {
+async fn attempt(
+    env: &Env,
+    request: Request,
+) -> Result<Result<CatalogResponse, Failure>, ApiError> {
     let signal = AbortSignal::from(worker::web_sys::AbortSignal::timeout_with_u32(
         ATTEMPT_TIMEOUT_MS,
     ));
@@ -136,48 +137,35 @@ async fn attempt(request: Request) -> Result<CatalogResponse, Failure> {
         }
     };
     cost::upstream();
-    let response = Fetch::Request(request)
-        .send_with_signal(&signal)
-        .await
-        .map_err(io_failure)?;
-    let retry_after = || {
-        response
-            .headers()
-            .get("Retry-After")
-            .ok()
-            .flatten()
-            .as_deref()
-            .and_then(retry_after_seconds)
+    let response = match Fetch::Request(request).send_with_signal(&signal).await {
+        Ok(response) => response,
+        Err(error) => return Ok(Err(io_failure(error))),
     };
-    match response.status_code() {
-        429 => Err(Failure::RateLimited(retry_after())),
-        500..=599 => Err(Failure::Unavailable(retry_after())),
+    let outcome = match response.status_code() {
+        429 => Err(Failure::RateLimited(
+            upstream::record_cooldown(env, response.headers()).await?,
+        )),
+        500..=599 => Err(Failure::Unavailable(Some(
+            upstream::record_cooldown(env, response.headers()).await?,
+        ))),
         _ => crate::classify_catalog(response).await.map_err(io_failure),
-    }
-}
-
-fn retry_after_seconds(header: &str) -> Option<u64> {
-    let header = header.trim();
-    if let Ok(seconds) = header.parse::<u64>() {
-        return Some(seconds.min(MAX_RETRY_AFTER_SECONDS));
-    }
-    let date = worker::js_sys::Date::parse(header);
-    date.is_finite().then(|| {
-        let millis = (date as u64).saturating_sub(now_ms());
-        millis.div_ceil(1_000).min(MAX_RETRY_AFTER_SECONDS)
-    })
+    };
+    Ok(outcome)
 }
 
 pub(crate) async fn send(
+    env: &Env,
     request: impl Fn() -> Result<Request, ApiError>,
 ) -> Result<CatalogResponse, ApiError> {
     let permit = BREAKER.with_borrow_mut(|state| state.enter(now_ms()))?;
     let permit = ReleaseProbe(permit);
     for index in 0..ATTEMPTS {
+        let request = request()?;
+        upstream::permit(env).await?;
         if let Some(error) = BREAKER.with_borrow(|state| state.interrupted(permit.0, now_ms())) {
             return Err(error);
         }
-        let outcome = attempt(request()?).await;
+        let outcome = attempt(env, request).await?;
         match outcome {
             Err(failure) if !permit.0.probe => {
                 if let Some(wait) = failure.retry_delay(index, worker::js_sys::Math::random()) {
@@ -281,7 +269,7 @@ impl Breaker {
                 let cooldown = failure.cooldown_ms();
                 if permit.probe
                     || self.failures >= FAILURES_TO_OPEN
-                    || cooldown > MAX_INLINE_WAIT_MS
+                    || cooldown > MAX_INLINE_COOLDOWN_MS
                 {
                     self.open_until = Some(now + OPEN_MS.max(cooldown));
                     self.probing = false;
@@ -298,23 +286,15 @@ mod tests {
 
     #[test]
     fn retries_are_bounded_and_backoff_is_jittered() {
-        for failure in [
-            Failure::RateLimited(None),
-            Failure::Unavailable(None),
-            Failure::Timeout,
-        ] {
+        for failure in [Failure::Unavailable(None), Failure::Timeout] {
             assert_eq!(failure.retry_delay(0, 0.0), Some(100));
             assert_eq!(failure.retry_delay(0, 0.5), Some(150));
             assert_eq!(failure.retry_delay(1, 0.75), Some(350));
             assert_eq!(failure.retry_delay(2, 0.0), None);
         }
-        assert_eq!(
-            Failure::RateLimited(Some(1)).retry_delay(0, 0.0),
-            Some(1_000)
-        );
-        assert_eq!(Failure::RateLimited(Some(2)).retry_delay(0, 0.0), None);
-        assert_eq!(Failure::Unavailable(Some(2)).retry_delay(0, 0.0), None);
-        assert_eq!(retry_after_seconds("120"), Some(MAX_RETRY_AFTER_SECONDS));
+        assert_eq!(Failure::RateLimited(5).retry_delay(0, 0.5), Some(5_050));
+        assert_eq!(Failure::RateLimited(6).retry_delay(0, 0.0), None);
+        assert_eq!(Failure::Unavailable(Some(6)).retry_delay(0, 0.0), None);
     }
 
     #[test]
@@ -346,7 +326,7 @@ mod tests {
     fn long_retry_after_opens_early_and_a_failed_probe_reopens() {
         let mut breaker = Breaker::default();
         let permit = breaker.enter(0).ok().unwrap();
-        breaker.finish(permit, Some(Failure::RateLimited(Some(30))), 0);
+        breaker.finish(permit, Some(Failure::RateLimited(30)), 0);
         assert_eq!(breaker.enter(1).err().unwrap().retry_after, Some(30));
         let probe = breaker.enter(30_000).ok().unwrap();
         breaker.finish(probe, Some(Failure::Timeout), 30_000);

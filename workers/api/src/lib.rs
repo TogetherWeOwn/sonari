@@ -10,6 +10,7 @@ mod meta;
 mod routes;
 mod session;
 mod track_file;
+mod upstream;
 
 use std::fmt::Write as _;
 
@@ -78,13 +79,13 @@ impl ApiError {
         }
     }
 
+    const fn bad(code: &'static str) -> Self {
+        Self::new(400, code)
+    }
+
     fn with_retry_after(mut self, seconds: u64) -> Self {
         self.retry_after = Some(seconds);
         self
-    }
-
-    const fn bad(code: &'static str) -> Self {
-        Self::new(400, code)
     }
 
     fn body(&self, request_id: &str) -> Value {
@@ -100,10 +101,9 @@ impl ApiError {
         match self.status {
             401 => response.headers_mut().set("WWW-Authenticate", "Bearer")?,
             405 => response.headers_mut().set("Allow", "GET")?,
-            429 => response.headers_mut().set("Retry-After", "60")?,
             _ => {}
         }
-        if let Some(seconds) = self.retry_after {
+        if let Some(seconds) = self.retry_after.or((self.status == 429).then_some(60)) {
             response
                 .headers_mut()
                 .set("Retry-After", &seconds.to_string())?;
@@ -130,7 +130,12 @@ impl RequestLog {
     fn record_caller(&mut self, caller: &Caller, route: Route<'_>) {
         self.key = Some(caller.label.clone());
         match route {
-            Route::Job(id) | Route::JobFiles(id) | Route::JobFile(id, _) if valid_job_id(id) => {
+            Route::Job(id)
+            | Route::JobRedeliver(id)
+            | Route::JobFiles(id)
+            | Route::JobFile(id, _)
+                if valid_job_id(id) =>
+            {
                 self.job = Some(id.to_owned());
             }
             _ => {}
@@ -250,7 +255,8 @@ async fn handle(
         match route {
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) => return jobs::status(env, id, caller).await,
-            Route::JobFiles(id) => return jobs::files(req, env, id, caller).await,
+            Route::JobRedeliver(id) => return jobs::redeliver(env, id, caller).await,
+            Route::JobFiles(id) => return jobs::files(req, env, ctx, id, caller).await,
             Route::JobFile(id, name) => return jobs::file(req, env, ctx, id, name, caller).await,
             _ => {}
         }
@@ -481,10 +487,10 @@ async fn catalog_with_app(
     live: bool,
 ) -> std::result::Result<CatalogResponse, ApiError> {
     let app_id = credentials::catalog_app_id(env).await?;
-    match request_catalog(call, app_id.as_str(), token, live).await? {
+    match request_catalog(env, call, app_id.as_str(), token, live).await? {
         CatalogResponse::RejectedCredentials => {
             let replacement = credentials::recover_catalog(env, &app_id).await?;
-            request_catalog(call, &replacement.app_id, token, live).await
+            request_catalog(env, call, &replacement.app_id, token, live).await
         }
         outcome => Ok(outcome),
     }
@@ -501,10 +507,10 @@ async fn owner_catalog(
         let token = Some(session.token.expose());
         let attempt = async {
             let credentials = credentials::read(env).await?;
-            match request_catalog(call, &credentials.app_id, token, false).await? {
+            match request_catalog(env, call, &credentials.app_id, token, false).await? {
                 CatalogResponse::RejectedCredentials => {
                     let replacement = credentials::recover(env, &credentials).await?;
-                    request_catalog(call, &replacement.app_id, token, false).await
+                    request_catalog(env, call, &replacement.app_id, token, false).await
                 }
                 outcome => Ok(outcome),
             }
@@ -529,6 +535,7 @@ async fn owner_catalog(
 }
 
 async fn request_catalog(
+    env: &Env,
     call: &Call,
     app_id: &str,
     token: Option<&str>,
@@ -548,9 +555,9 @@ async fn request_catalog(
             .map_err(|_| ApiError::INTERNAL)?;
     }
     if live {
-        return live_catalog::send(|| upstream_request(&url, headers.clone())).await;
+        return live_catalog::send(env, || upstream_request(&url, headers.clone())).await;
     }
-    classify_catalog(fetch_upstream(&url, headers).await?)
+    classify_catalog(upstream::get(env, &url, headers).await?)
         .await
         .map_err(|_| ApiError::UPSTREAM)
 }
@@ -580,7 +587,6 @@ async fn classify_catalog(mut response: Response) -> Result<CatalogResponse> {
             Ok(CatalogResponse::Failure(error))
         }
         404 => Ok(CatalogResponse::Failure(ApiError::NOT_FOUND)),
-        429 => Ok(CatalogResponse::Failure(ApiError::UPSTREAM_RATE_LIMITED)),
         _ => Ok(CatalogResponse::Failure(ApiError::UPSTREAM)),
     }
 }
@@ -681,6 +687,11 @@ mod tests {
         let cases = [
             (Route::Search, "/v1/search", None),
             (Route::Job(id), "/v1/jobs/:id", Some(id)),
+            (
+                Route::JobRedeliver(id),
+                "/v1/jobs/:id/callback/redeliver",
+                Some(id),
+            ),
             (Route::JobFiles(id), "/v1/jobs/:id/files", Some(id)),
             (
                 Route::JobFile(id, file_name),

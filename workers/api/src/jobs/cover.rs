@@ -47,7 +47,7 @@ impl<'a> CoverCache<'a> {
             self.bucket,
             &key,
             || request_fill(self.env, &key, url),
-            || fetch_cover(url),
+            || fetch_cover(self.env, url),
         )
         .await;
         self.usage.add(access.usage);
@@ -243,7 +243,7 @@ pub(super) async fn serve_fill(
         return Response::error("invalid cover URL", 400);
     }
     let bucket = env.bucket("DOWNLOADS")?;
-    let (picture, access) = fill(&bucket, lock, &cache_key(&url), || fetch_cover(&url)).await;
+    let (picture, access) = fill(&bucket, lock, &cache_key(&url), || fetch_cover(env, &url)).await;
     let mut response = match picture {
         Some(Picture { mime, data }) => {
             let mut response = Response::from_bytes(data)?;
