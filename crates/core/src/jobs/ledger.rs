@@ -73,17 +73,26 @@ pub struct StoredFile {
     pub format_id: Option<u8>,
 }
 
+/// Custom metadata on a job track copy naming the ETag of the retained object it copies.
+pub const SOURCE_ETAG_METADATA: &str = "source-etag";
+
 /// Expected identity persisted before making a complete track object visible in R2.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct UploadCheckpoint {
     pub file: StoredFile,
-    /// R2's content checksum (the multipart ETag for a multipart upload).
+    /// The ETag of the retained object a job copy streams from. Checkpoints written
+    /// before job copies became single writes hold the copy's own R2 ETag.
     pub etag: String,
 }
 
 impl UploadCheckpoint {
     pub fn matches(&self, size: u64, etag: &str) -> bool {
         self.file.bytes == size && self.etag == etag
+    }
+
+    /// Match a stored job object by its own ETag or by its [`SOURCE_ETAG_METADATA`].
+    pub fn matches_object(&self, size: u64, etag: &str, source_etag: Option<&str>) -> bool {
+        self.matches(size, etag) || source_etag.is_some_and(|source| self.matches(size, source))
     }
 }
 
@@ -1916,6 +1925,12 @@ mod tests {
         assert!(!checkpoint.matches(9, "checksum"));
         assert!(!checkpoint.matches(10, "different"));
         assert!(checkpoint.matches(10, "checksum"));
+        // A single-write copy has its own ETag and records the source ETag in metadata.
+        assert!(checkpoint.matches_object(10, "copy", Some("checksum")));
+        assert!(checkpoint.matches_object(10, "checksum", None));
+        assert!(!checkpoint.matches_object(10, "copy", None));
+        assert!(!checkpoint.matches_object(10, "copy", Some("other")));
+        assert!(!checkpoint.matches_object(9, "copy", Some("checksum")));
         let mut missing = album.clone();
         let mut missing_meta = meta.clone();
         assert!(

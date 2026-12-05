@@ -8,7 +8,7 @@ pub fn multipart_etag(parts: impl Iterator<Item = String>) -> Option<String> {
     let mut count = 0;
     for etag in parts {
         let hex = etag.as_bytes();
-        if hex.len() != 32 {
+        if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
             return None;
         }
         let mut part = [0; 16];
@@ -25,6 +25,20 @@ pub fn multipart_etag(parts: impl Iterator<Item = String>) -> Option<String> {
 
 pub fn object_checksum(body: &[u8]) -> [u8; 16] {
     md5::compute(body).0
+}
+
+/// The content MD5 behind a single-part R2 ETag. Multipart ETags (`<hex>-<parts>`) have none.
+pub fn single_part_md5(etag: &str) -> Option<[u8; 16]> {
+    let hex = etag.trim_matches('"').as_bytes();
+    if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut md5 = [0u8; 16];
+    let (pairs, _) = hex.as_chunks::<2>();
+    for (byte, pair) in md5.iter_mut().zip(pairs) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(md5)
 }
 
 /// Regroups a byte stream of any chunk sizes into equal multipart parts.
@@ -66,6 +80,22 @@ impl PartBuffer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_part_etags_yield_their_md5() {
+        let md5 = super::object_checksum(b"audio");
+        let etag: String = md5.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(super::single_part_md5(&etag), Some(md5));
+        assert_eq!(super::single_part_md5(&format!("\"{etag}\"")), Some(md5));
+        assert_eq!(super::single_part_md5(&format!("{etag}-5")), None);
+        assert_eq!(
+            super::single_part_md5("7044951843e40173e1c8dd61b91bb7f2-5"),
+            None
+        );
+        assert_eq!(super::single_part_md5(&"z".repeat(32)), None);
+        assert_eq!(super::single_part_md5(""), None);
+        assert_eq!(super::single_part_md5(&"+a".repeat(16)), None);
+    }
+
     use super::*;
 
     #[test]
