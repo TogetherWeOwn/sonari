@@ -654,9 +654,13 @@ mod tests {
                 );
             }
         }
-        assert_ne!(
-            cache_key("/v1/resolve?url=https://play.qobuz.com/label/1&offset=25"),
+        assert_eq!(
+            cache_key("/v1/resolve?url=https://play.qobuz.com/label/1"),
             cache_key("/v1/labels/1")
+        );
+        assert_eq!(
+            cache_key("/v1/resolve?url=https://play.qobuz.com/label/1&offset=25"),
+            cache_key("/v1/labels/1?offset=25")
         );
     }
 
