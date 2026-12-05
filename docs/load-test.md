@@ -6,7 +6,9 @@ From the repository root, build the normal Worker and run the contract with
 Node.js 22 or later. Miniflare uses the pinned workerd binary to run separate
 Worker isolates against one ledger and KV namespace. The test substitutes
 synthetic upstream responses and counts bundle fetches and session logins
-after concurrent HTTP 401s.
+after concurrent HTTP 401s. It also restarts the coordinator with an older KV
+bundle and verifies that it defers a duplicate refresh and reuses the expired
+session result.
 
 ```sh
 (cd workers/api && RUSTUP_TOOLCHAIN=stable worker-build --release . -- --locked)

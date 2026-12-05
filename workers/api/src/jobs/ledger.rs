@@ -19,7 +19,7 @@ use worker::{
 };
 
 use super::{consumer::Task, cover, dedupe, list};
-use crate::{cost::Traffic, keys::registry, now_ms, refresh, ApiError};
+use crate::{cost, cost::Traffic, keys::registry, now_ms, refresh, ApiError};
 
 const META: &str = "meta";
 pub(super) const JOB_PREFIX: &str = "job:";
@@ -341,10 +341,13 @@ impl DurableObject for JobLedger {
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         if req.path() == refresh::PATH {
-            return self
-                .refresh
-                .serve(&self.state.storage(), &self.env, req)
-                .await;
+            let storage = self.state.storage();
+            let (response, activity) =
+                cost::measure(self.refresh.serve(&storage, &self.env, req)).await;
+            if activity.traffic.upstream_calls > 0 {
+                activity.log(cost::CREDENTIAL_REFRESH);
+            }
+            return response;
         }
         if req.path() == cover::FILL_PATH {
             return cover::serve_fill(&self.env, &self.cover_fill, req).await;

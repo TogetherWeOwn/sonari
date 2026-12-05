@@ -2,6 +2,8 @@
 // cache and they all call the same ledger and KV bindings.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
 
@@ -80,7 +82,10 @@ test("concurrent upstream 401s share each refresh across isolates", { timeout: 4
   };
 
   const coordinator = "ledger";
-  const runtime = new Miniflare({
+  const storageDir = await mkdtemp(resolve(tmpdir(), "refresh-contract-"));
+  const options = {
+    kvPersist: resolve(storageDir, "kv"),
+    durableObjectsPersist: resolve(storageDir, "do"),
     workers: [coordinator, ...edges, "cold-edge"].map((name) => ({
       name,
       modules: true,
@@ -101,7 +106,8 @@ test("concurrent upstream 401s share each refresh across isolates", { timeout: 4
       kvNamespaces: { CREDENTIALS: "refresh-fixtures" },
       ratelimits: { REQUEST_LIMIT: { namespace_id: "1", simple: { limit: 60, period: 60 } } },
     })),
-  });
+  };
+  let runtime;
 
   async function get(name, path, status = 200) {
     const edge = await runtime.getWorker(name);
@@ -112,6 +118,7 @@ test("concurrent upstream 401s share each refresh across isolates", { timeout: 4
   }
 
   try {
+    runtime = new Miniflare(options);
     const kv = await runtime.getKVNamespace("CREDENTIALS", coordinator);
     const refreshed_at = Date.now() - 1_000;
     const sessionKey = "owner-session-v1-" + createHash("sha256")
@@ -148,7 +155,28 @@ test("concurrent upstream 401s share each refresh across isolates", { timeout: 4
     assert.ok([...expired, cold].every((body) => body.error.code === "session_expired"));
 
     await get("cold-edge", "/refresh", 404);
-  } finally {
+
+    // Simulate a KV replica lagging behind the coordinator's last publication.
+    await kv.put("upstream-credentials-v1", JSON.stringify({
+      ...bundle,
+      app_id: oldApp,
+      fetched_at: bundle.fetched_at - 1,
+    }));
     await runtime.dispose();
+    runtime = new Miniflare(options);
+
+    const stale = await get("cold-edge", "/v1/search?q=after-reset&type=track", 503);
+    assert.equal(stale.error.code, "upstream_credentials_unavailable");
+    const stillExpired = await get("cold-edge", "/v1/session/status", 503);
+    assert.equal(stillExpired.error.code, "session_expired");
+    assert.equal(counts.version, 1);
+    assert.equal(counts.bundle, 1);
+    assert.equal(counts.login, 2);
+  } finally {
+    try {
+      await runtime?.dispose();
+    } finally {
+      await rm(storageDir, { recursive: true, force: true });
+    }
   }
 });

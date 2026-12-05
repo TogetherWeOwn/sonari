@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use worker::*;
 
+use super::CREDENTIAL_REFRESH;
 use crate::{catalog_cache::REVALIDATE_EVENT, jobs, routes::Route};
 
 const HOUR: u64 = 3_600_000;
@@ -259,7 +260,7 @@ impl Observability {
             "scheduled" | "queue" => {
                 filters.push(filter("cloudflare.handler_type", "string", "eq", route));
             }
-            "unmatched" => return None,
+            "unmatched" | CREDENTIAL_REFRESH => return None,
             route => {
                 let path = route.replace(":id", "[^/]+").replace(":name", "[^/]+");
                 filters.push(filter(
@@ -334,6 +335,7 @@ fn canonical_route(route: &str) -> Option<&'static str> {
     match route {
         "scheduled" => Some("scheduled"),
         "queue" => Some("queue"),
+        CREDENTIAL_REFRESH => Some(CREDENTIAL_REFRESH),
         _ => {
             let name = Route::from_path(route).name();
             (name == route).then_some(name)
@@ -399,10 +401,12 @@ mod tests {
         let rows = serde_json::from_value(json!([
             {"calculation": "count", "aggregates": [
                 {"groupKey": "/v1/tracks/:id", "value": 8, "count": 8},
-                {"groupKey": "queue", "value": 1, "count": 1}
+                {"groupKey": "queue", "value": 1, "count": 1},
+                {"groupKey": CREDENTIAL_REFRESH, "value": 1, "count": 1}
             ]},
             {"calculation": "sum(cost.upstream_calls)", "aggregates": [
-                {"groupKey": "/v1/tracks/:id", "value": 3, "count": 8}
+                {"groupKey": "/v1/tracks/:id", "value": 3, "count": 8},
+                {"groupKey": CREDENTIAL_REFRESH, "value": 2, "count": 1}
             ]},
             {"calculation": "sum(cost.cache_lookups)", "aggregates": [
                 {"groupKey": "/v1/tracks/:id", "value": 4, "count": 8}
@@ -435,6 +439,8 @@ mod tests {
         assert_eq!(albums.invocations, 0.0);
         assert_eq!(albums.cache_hit_ratio, None);
         assert_eq!(activity["queue"].background_upstream_calls, 0.0);
+        assert_eq!(activity["queue"].cache_hit_ratio, None);
+        assert_eq!(activity[CREDENTIAL_REFRESH].upstream_calls, 2.0);
     }
 
     #[test]
