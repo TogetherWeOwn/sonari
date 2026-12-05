@@ -61,7 +61,11 @@
         "operationId": "getArtist",
         "summary": "Get a catalog artist",
         "x-access": "catalog",
-        "parameters": [{"$ref": "#/components/parameters/CatalogId"}],
+        "parameters": [
+          {"$ref": "#/components/parameters/CatalogId"},
+          {"$ref": "#/components/parameters/Limit"},
+          {"$ref": "#/components/parameters/Offset"}
+        ],
         "responses": {
           "200": {
             "description": "Get a catalog artist.",
@@ -1370,7 +1374,7 @@
       "get": {
         "operationId": "resolveCatalogUrl",
         "summary": "Resolve a store or player link",
-        "description": "Playlist and label results use the optional pagination parameters for embedded tracks and albums.",
+        "description": "Playlist, label and artist results use the optional pagination parameters for embedded tracks and albums.",
         "x-access": "catalog",
         "parameters": [
           {
