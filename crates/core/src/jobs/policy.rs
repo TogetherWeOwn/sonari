@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Label of the key held in `OWNER_API_KEY`.
@@ -23,7 +23,7 @@ struct RawPolicy {
     callback_signing_key: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     Catalog,
@@ -33,6 +33,8 @@ pub enum Scope {
 /// Who may call a route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
+    /// Any active credential, regardless of its scopes; failures answer 401.
+    AnyKey,
     /// Keys with the `catalog` scope; failures answer 401.
     Catalog,
     /// Only `OWNER_API_KEY`; failures answer 403.
@@ -80,6 +82,10 @@ impl fmt::Debug for KeyPolicy {
 }
 
 impl KeyPolicy {
+    pub fn scopes(&self) -> &[Scope] {
+        &self.scopes
+    }
+
     pub fn allows(&self, scope: Scope) -> bool {
         self.scopes.contains(&scope)
     }
@@ -171,13 +177,17 @@ impl Policies {
     /// Decide whether an identified key may use a route; returns its audit label or the
     /// HTTP status to answer with.
     pub fn authorize(&self, identity: Identity, access: Access) -> Result<String, u16> {
-        let denied = if access == Access::Catalog { 401 } else { 403 };
+        let denied = match access {
+            Access::AnyKey | Access::Catalog => 401,
+            Access::Owner | Access::Download => 403,
+        };
         let label = match identity {
             Identity::Owner => return Ok(OWNER.to_owned()),
             Identity::Service(label) | Identity::Reader(label) => label,
             Identity::Revoked(_) | Identity::Unknown => return Err(denied),
         };
         let allowed = match access {
+            Access::AnyKey => true,
             Access::Owner => false,
             Access::Catalog => self.policy(&label).allows(Scope::Catalog),
             Access::Download => self.policy(&label).allows(Scope::Download),
@@ -187,6 +197,13 @@ impl Policies {
         } else {
             Err(denied)
         }
+    }
+
+    pub fn service_keys(&self) -> impl Iterator<Item = (&str, [u8; 32], bool)> + '_ {
+        self.0.iter().filter_map(|(label, raw)| {
+            let hash = unhex32(raw.key_sha256.as_deref()?)?;
+            Some((label.as_str(), hash, raw.revoked))
+        })
     }
 
     /// Defaults: the owner key holds `catalog` + `download`, other keys only `catalog`;

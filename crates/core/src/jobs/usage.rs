@@ -68,29 +68,34 @@ impl R2Inventory {
         totals.stored_bytes += bytes;
     }
 
-    fn total(&self) -> ObjectTotals {
-        let mut total = ObjectTotals::default();
+    /// Return the object count and stored bytes across all prefixes.
+    pub fn totals(&self) -> (u64, u64) {
+        let (mut objects, mut stored_bytes) = (0, 0);
         for prefix in [&self.tmp, &self.cache, &self.jobs, &self.other] {
-            total.objects += prefix.objects;
-            total.stored_bytes += prefix.stored_bytes;
+            objects += prefix.objects;
+            stored_bytes += prefix.stored_bytes;
         }
-        total
+        (objects, stored_bytes)
     }
 }
 
 /// The daily log line Finance reads.
-pub fn daily_usage_entry(day: &str, inventory: Option<R2Inventory>, usage: R2Usage) -> Value {
-    let total = inventory.as_ref().map(R2Inventory::total);
+pub fn daily_usage_entry(
+    day: &str,
+    inventory: Option<R2Inventory>,
+    usage: Option<R2Usage>,
+) -> Value {
+    let totals = inventory.as_ref().map(R2Inventory::totals);
     json!({
         "event": "r2_daily_usage",
         "day": day,
         "inventory_complete": inventory.is_some(),
-        "objects": total.as_ref().map(|totals| totals.objects),
-        "stored_bytes": total.map(|totals| totals.stored_bytes),
+        "objects": totals.map(|(objects, _)| objects),
+        "stored_bytes": totals.map(|(_, stored_bytes)| stored_bytes),
         "prefixes": inventory,
-        "class_a_ops": usage.class_a,
-        "class_b_ops": usage.class_b,
-        "bytes_written": usage.bytes_written,
+        "class_a_ops": usage.map(|usage| usage.class_a),
+        "class_b_ops": usage.map(|usage| usage.class_b),
+        "bytes_written": usage.map(|usage| usage.bytes_written),
     })
 }
 
@@ -124,7 +129,7 @@ mod tests {
         for (key, bytes) in [("jobs/track", 70), ("cache/covers/art", 20), ("cache", 9)] {
             inventory.record(key, bytes);
         }
-        let entry = daily_usage_entry("2026-12-02", Some(inventory), usage);
+        let entry = daily_usage_entry("2026-12-02", Some(inventory), Some(usage));
         assert_eq!(entry["inventory_complete"], true);
         assert_eq!(entry["objects"], 3);
         assert_eq!(entry["stored_bytes"], 99);

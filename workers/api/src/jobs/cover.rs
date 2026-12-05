@@ -211,7 +211,7 @@ async fn request_fill(env: &Env, key: &str, url: &Url) -> Result<Lookup> {
         .headers()
         .get(ACCESS_HEADER)?
         .ok_or_else(invalid_entry)?;
-    let access = serde_json::from_str(&access)?;
+    let access: Access = serde_json::from_str(&access)?;
     let picture = match response.status_code() {
         204 => None,
         200 => {
@@ -224,6 +224,9 @@ async fn request_fill(env: &Env, key: &str, url: &Url) -> Result<Lookup> {
         }
         _ => return Err(invalid_entry()),
     };
+    // The coordinator fetches in a separate invocation, so attribute its one
+    // CDN call to the waiting queue delivery. Direct fallback is counted at send.
+    crate::cost::upstream_calls(access.cdn_fetches);
     Ok((picture, access))
 }
 

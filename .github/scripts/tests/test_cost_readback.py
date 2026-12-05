@@ -1,0 +1,37 @@
+import datetime as dt
+import runpy
+import unittest
+from pathlib import Path
+
+READBACK = runpy.run_path(
+    str(Path(__file__).resolve().parents[3] / "scripts/cost-readback.py")
+)
+
+
+def point(route, kind, report, *values):
+    return {
+        "blob1": "2026-12-03",
+        "blob2": route,
+        "blob3": kind,
+        "blob4": report,
+        **{f"double{i}": value for i, value in enumerate(values, 1)},
+    }
+
+
+class CostReadbackTest(unittest.TestCase):
+    def test_selects_one_report_and_preserves_missing_data(self):
+        rows = [
+            point("summary", "summary", "second", 1, -1, -1, 3, 5, 720),
+            point("/v1/search", "route", "second", 2, 1, 2, 1, 0, 0, 0, 0.5, 0, -1, -1),
+            point("summary", "summary", "first", 1, 3, 22, 3, 5, 720),
+            point("/health", "route", "first", 1, 0, 0, 0, 0, 0, 0, -1, 0, -1, -1),
+        ]
+        missing, report = READBACK["reports"](rows, dt.date(2026, 12, 2), dt.date(2026, 12, 4))
+        self.assertEqual(missing, {"day": "2026-12-02", "status": "missing"})
+        self.assertIsNone(report["r2"]["stored_bytes"])
+        self.assertEqual(report["r2"]["class_b_ops"], 5)
+        self.assertEqual(list(report["routes"]), ["/v1/search"])
+        search = report["routes"]["/v1/search"]
+        self.assertEqual(search["cache_hit_ratio"], 0.5)
+        self.assertEqual(search["cpu_samples"], 0)
+        self.assertIsNone(search["cpu_ms_p95"])

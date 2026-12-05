@@ -160,6 +160,7 @@ async fn run_track(
         })
     }
     .await;
+    crate::cost::r2(usage);
     let (outcome, bytes, error) = match result {
         Ok(file) => {
             let bytes = file.bytes;
@@ -301,6 +302,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
                 .map_err(|error| error.code),
         );
     }
+    crate::cost::r2(usage);
     if retry && attempts < ASSET_ATTEMPTS {
         // Stored objects are overwritten on the next attempt; nothing is recorded yet.
         let _ = ledger::call::<serde_json::Value>(env, &Command::Usage { usage }).await;
@@ -387,6 +389,7 @@ async fn fetch_public(url: &str) -> Result<super::source::Chunks, SourceError> {
     let request =
         Request::new_with_init(url, &init).map_err(|_| SourceError::fatal("asset_url_invalid"))?;
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(120_000));
+    crate::cost::upstream();
     let response = Fetch::Request(request)
         .send_with_signal(&signal)
         .await
