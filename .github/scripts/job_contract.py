@@ -1,6 +1,7 @@
 """Exercise the generic job API against a disposable, credentialed test site."""
 
 from contextlib import closing
+from datetime import datetime
 import hmac
 from http.client import HTTPException, HTTPSConnection
 import json
@@ -188,6 +189,9 @@ def verify_errors(api, owner):
                 error="unknown_field")
     api.request("oversized job", "/v1/jobs", owner, (413,), payload={"id": "0" * 4096},
                 error="body_too_large")
+    for query, code in (("status=partial", "invalid_job_status"), ("since=yesterday", "invalid_since"),
+                        ("limit=101", "invalid_pagination"), ("cursor=invalid", "invalid_cursor")):
+        api.request("invalid job listing filter", f"/v1/jobs?{query}", owner, (400,), error=code)
 
 
 def wait_for_status(client, label, path, key, status, *, error=None):
@@ -364,7 +368,54 @@ def verify_cancellation(api, key, receiver, receipt_key, job_id):
     raise ContractError("cancelled job callback or R2 cleanup did not finish")
 
 
+def verify_job_list(api, owner, key, album, cancelled_id, track):
+    expected_fields = {"id", "type", "catalog_id", "quality", "status", "tracks_done",
+                       "tracks_failed", "tracks_total", "created_at", "updated_at"}
+    items = []
+    cursor = None
+    for expected in (track["id"], cancelled_id, album["id"]):
+        query = urlencode({"limit": 1, **({"cursor": cursor} if cursor else {})})
+        page, _ = api.request("page through service jobs", f"/v1/jobs?{query}", key, (200,),
+                              expect_headers={"Cache-Control": "private, no-store"})
+        require(page.keys() == {"items", "next_cursor"} and isinstance(page["items"], list)
+                and len(page["items"]) == 1, "job listing returned the wrong page shape")
+        item = obj(page["items"][0])
+        require(item.keys() == expected_fields and item["id"] == expected,
+                "job listing returned unexpected fields or the wrong job order")
+        try:
+            created = datetime.fromisoformat(item["created_at"])
+            updated = datetime.fromisoformat(item["updated_at"])
+        except (TypeError, ValueError):
+            raise ContractError("job listing returned an invalid timestamp") from None
+        require(created.tzinfo is not None and updated.tzinfo is not None
+                and updated >= created and item["quality"] == 6,
+                "job listing returned invalid timestamps or quality")
+        items.append(item)
+        cursor = page["next_cursor"]
+        if expected != album["id"]:
+            require(isinstance(cursor, str) and cursor, "job listing omitted the next cursor")
+        else:
+            require(cursor is None, "final job page has a cursor")
+
+    done_track, cancelled, done_album = items
+    for item, detail in ((done_track, track), (done_album, album)):
+        require(item["type"] == detail["type"] and item["catalog_id"] == detail["catalog_id"]
+                and item["status"] == "done" and item["tracks_failed"] == 0
+                and item["tracks_done"] == item["tracks_total"] == len(detail["tracks"]),
+                "job listing differs from the completed job")
+    query = urlencode({"status": "done", "since": done_track["created_at"]})
+    done, _ = api.request("filter jobs by status and since", f"/v1/jobs?{query}", key, (200,))
+    require(done == {"items": [done_track], "next_cursor": None}, "job listing ignored status or since")
+    page, _ = api.request("list cancelled jobs", "/v1/jobs?status=cancelled", key, (200,))
+    require(cancelled["status"] == "cancelled" and page == {"items": [cancelled], "next_cursor": None},
+            "job listing omitted the cancelled job")
+    owner_page, _ = api.request("owner cannot list service jobs", "/v1/jobs", owner, (200,))
+    require(owner_page == {"items": [], "next_cursor": None}, "another key's jobs appeared in the list")
+
+
 def run(api, owner, key, receiver, receipt_key, revoke):
+    page, _ = api.request("new service key has no jobs", "/v1/jobs", key, (200,))
+    require(page == {"items": [], "next_cursor": None}, "new service key has a nonempty job list")
     track = fixture(api, key, "isrc", ISRC)
     album = fixture(api, key, "upc", UPC)
     track_request = {"type": "track", "id": track["track_id"], "quality": 6,
@@ -387,6 +438,7 @@ def run(api, owner, key, receiver, receipt_key, revoke):
     track_job = poll(api, key, track_id, callback=True)
     require(len(track_job["tracks"]) == 1 and obj(track_job["tracks"][0]).get("isrc") == ISRC,
             "track job did not contain the matched recording")
+    verify_job_list(api, owner, key, album_job, cancelled_id, track_job)
     signed_file(api, key, owner, track_job)
     sent_at = []
     for attempt, status in ((1, 503), (2, 204)):

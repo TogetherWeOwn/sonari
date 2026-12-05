@@ -588,6 +588,13 @@ def smoke(base_url, owner, sha):
         status, denied = request(base_url, "/v1/jobs", key, "POST", job)
         if status != 403 or error_code(denied) != "forbidden":
             raise SystemExit(f"Job authorization smoke failed (HTTP {status})")
+        status, denied = request(base_url, "/v1/jobs", key)
+        if status != 403 or error_code(denied) != "forbidden":
+            raise SystemExit(f"Job list authorization smoke failed (HTTP {status})")
+    status, page = request(base_url, "/v1/jobs?since=9999-12-31T23:59:59Z&limit=1", owner)
+    if status != 200 or page != {"items": [], "next_cursor": None}:
+        raise SystemExit(f"Job list smoke failed (HTTP {status})")
+    print(f"{base_url} {sha} job_list=200 anonymous_job_list=403")
     missing = "/v1/jobs/00000000-0000-4000-8000-000000000000"
     status, reply = request(base_url, missing, owner)
     if status != 404 or error_code(reply) != "not_found":

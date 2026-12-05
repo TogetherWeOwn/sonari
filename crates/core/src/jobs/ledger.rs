@@ -305,7 +305,7 @@ impl Job {
         }
     }
 
-    fn count(&self, state: TaskState) -> usize {
+    pub fn count(&self, state: TaskState) -> usize {
         self.tracks
             .iter()
             .filter(|track| track.state == state)

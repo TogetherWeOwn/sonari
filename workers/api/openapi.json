@@ -313,6 +313,49 @@
       }
     },
     "/v1/jobs": {
+      "get": {
+        "operationId": "listDownloadJobs",
+        "summary": "List jobs created by the calling credential",
+        "description": "Lists retained jobs newest first by creation time, with job ID descending for ties. Each page reflects the current job states. A partially successful job appears as failed here and retains its completed track count.",
+        "x-access": "download",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {"$ref": "#/components/schemas/JobListStatus"}
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Include jobs created at or after this RFC3339 timestamp.",
+            "schema": {"type": "string", "format": "date-time"}
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Opaque next_cursor from a previous page. Keep the same status and since filters.",
+            "schema": {"type": "string", "minLength": 1}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of matching job summaries. An empty result has an empty items array and a null next_cursor.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/JobList"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
       "post": {
         "operationId": "createDownloadJob",
         "summary": "Create a track, album or playlist download job",
@@ -1836,12 +1879,14 @@
                   "internal_error",
                   "invalid_callback_url",
                   "invalid_catalog_url",
+                  "invalid_cursor",
                   "invalid_duration",
                   "invalid_explicit",
                   "invalid_featured_type",
                   "invalid_idempotency_key",
                   "invalid_identifier",
                   "invalid_isrc",
+                  "invalid_job_status",
                   "invalid_job_type",
                   "invalid_json",
                   "invalid_key_id",
@@ -1855,6 +1900,7 @@
                   "invalid_request_url",
                   "invalid_search_query",
                   "invalid_search_type",
+                  "invalid_since",
                   "invalid_upc",
                   "invalid_usage_range",
                   "invalid_usage_selector",
@@ -2203,6 +2249,36 @@
           "limit": {"type": ["integer", "null"]}
         },
         "required": ["items", "total", "offset", "limit"]
+      },
+      "JobListStatus": {"type": "string", "enum": ["queued", "running", "done", "failed", "cancelled"]},
+      "JobList": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {"type": "string", "format": "uuid"},
+                "type": {"type": "string", "enum": ["track", "album", "playlist"]},
+                "catalog_id": {"type": "string", "description": "Catalog ID of the track, album or playlist requested."},
+                "quality": {"type": "integer", "enum": [5, 6, 7, 27]},
+                "status": {"$ref": "#/components/schemas/JobListStatus"},
+                "tracks_done": {"type": "integer", "minimum": 0},
+                "tracks_failed": {"type": "integer", "minimum": 0},
+                "tracks_total": {"type": "integer", "minimum": 0},
+                "created_at": {"type": "string", "format": "date-time"},
+                "updated_at": {"type": "string", "format": "date-time", "description": "Last processing activity or terminal transition, whichever came later."}
+              },
+              "required": ["id", "type", "catalog_id", "quality", "status", "tracks_done", "tracks_failed", "tracks_total", "created_at", "updated_at"]
+            }
+          },
+          "next_cursor": {"type": ["string", "null"], "description": "Pass this as cursor to get the next page. Null means the list is exhausted."}
+        },
+        "required": ["items", "next_cursor"]
       },
       "Job": {
         "allOf": [
@@ -2944,6 +3020,7 @@
       "meaning": "The URL does not identify a supported item on an accepted catalog host.",
       "retryable": false
     },
+    "invalid_cursor": {"statuses": [400], "meaning": "Use a cursor returned by the job list.", "retryable": false},
     "invalid_duration": {"statuses": [400], "meaning": "Match duration must be a positive integer in seconds.", "retryable": false},
     "invalid_explicit": {"statuses": [400], "meaning": "The match explicit preference must be true or false.", "retryable": false},
     "invalid_featured_type": {"statuses": [400], "meaning": "The featured collection type is unsupported for this route.", "retryable": false},
@@ -2954,6 +3031,7 @@
       "retryable": false
     },
     "invalid_isrc": {"statuses": [400], "meaning": "The value is not a valid ISRC.", "retryable": false},
+    "invalid_job_status": {"statuses": [400], "meaning": "Job status must be queued, running, done, failed or cancelled.", "retryable": false},
     "invalid_job_type": {"statuses": [400], "meaning": "Job type must be track, album or playlist.", "retryable": false},
     "invalid_json": {"statuses": [400], "meaning": "The request could not be read as the expected JSON object.", "retryable": false},
     "invalid_key_id": {"statuses": [400], "meaning": "The credential ID must be the 64 lowercase hex characters returned by inventory.", "retryable": false},
@@ -2979,6 +3057,7 @@
       "retryable": false
     },
     "invalid_search_type": {"statuses": [400], "meaning": "The requested search result type is not supported.", "retryable": false},
+    "invalid_since": {"statuses": [400], "meaning": "Use an RFC3339 timestamp for since.", "retryable": false},
     "invalid_upc": {"statuses": [400], "meaning": "The value is not a supported UPC, EAN or GTIN.", "retryable": false},
     "invalid_usage_range": {"statuses": [400], "meaning": "Usage dates must be ordered YYYY-MM-DD values in the retained UTC window.", "retryable": false},
     "invalid_usage_selector": {"statuses": [400], "meaning": "Use true or false for all, and omit key when all is true.", "retryable": false},

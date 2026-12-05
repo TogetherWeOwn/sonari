@@ -19,10 +19,11 @@ use worker::{
     Method, Request, RequestInit, Response, Result, State, Storage,
 };
 
-use super::{consumer::Task, cover};
+use super::{consumer::Task, cover, list};
 use crate::{cost::Traffic, keys::registry, now_ms, ApiError};
 
 const META: &str = "meta";
+pub(super) const JOB_PREFIX: &str = "job:";
 const UPSTREAM_NEXT: &str = "upstream-next";
 const OBJECT: &str = "ledger";
 /// Job records stay readable as long as their R2 objects live.
@@ -98,6 +99,11 @@ pub(crate) enum Command {
         id: String,
         /// SHA-256 (hex) of the reading credential; `None` for internal reads.
         key_sha256: Option<String>,
+    },
+    List {
+        key_sha256: String,
+        label: String,
+        options: list::Options,
     },
     Cancel {
         id: String,
@@ -331,6 +337,14 @@ impl DurableObject for JobLedger {
                     .await?
                     .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
                 Response::from_json(&job)
+            }
+            Command::List {
+                key_sha256,
+                label,
+                options,
+            } => {
+                let page = list::read(&storage, &key_sha256, &label, options).await?;
+                Response::from_json(&page)
             }
             Command::Cancel {
                 id,
@@ -800,7 +814,7 @@ async fn add_usage(
 /// Drop job records and day counters past retention.
 async fn prune(storage: &Storage, now: u64) -> Result<()> {
     let cutoff = now.saturating_sub(RETENTION_MS);
-    for key in keys(storage, "job:").await? {
+    for key in keys(storage, JOB_PREFIX).await? {
         let job: Option<Job> = storage.get(&key).await?;
         if job.is_none_or(|job| job.created_at < cutoff) {
             storage.delete(&key).await?;
@@ -833,7 +847,7 @@ fn job_key(id: &str) -> String {
     if id == crate::canary::JOB_ID {
         return "smoke_canary_job".to_owned();
     }
-    format!("job:{id}")
+    format!("{JOB_PREFIX}{id}")
 }
 
 fn usage_key(day: &str) -> String {
