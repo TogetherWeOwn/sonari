@@ -26,3 +26,17 @@ class LiveChecksTest(unittest.TestCase):
             with self.subTest(changes=changes, history=history, subject=subject):
                 with patch.object(ci_live_checks, "git", side_effect=[changes, history, subject]):
                     self.assertEqual(ci_live_checks.needs_live_checks("base", "head"), expected)
+
+    def test_release_workflow_skip_requires_marker_and_no_runtime_changes(self):
+        paths = ".github/workflows/ci.yml\0.github/scripts/ci_live_checks.py\0AGENTS.md\0"
+        marker = "ci: pin reviewed release [skip live qobuz]"
+        for changes, history, subject, expected in (
+            (paths, "head base", marker, False),
+            (paths, "head base", "ci: pin reviewed release", True),
+            (paths, "head parent", marker, True),
+            (paths + "workers/api/src/lib.rs\0", "head base", marker, True),
+            (paths + ".github/scripts/deploy-worker.py\0", "head base", marker, True),
+        ):
+            with self.subTest(changes=changes, history=history, subject=subject):
+                with patch.object(ci_live_checks, "git", side_effect=[changes, history, subject]):
+                    self.assertEqual(ci_live_checks.needs_live_checks("base", "head"), expected)

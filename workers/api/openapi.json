@@ -434,43 +434,26 @@
       "get": {
         "operationId": "downloadJobFile",
         "summary": "Download or resume a stored job file",
-        "description": "Follow the URL returned by the files listing and send the same bearer key. An unsupported Range is ignored. If-Range takes an ETag and a mismatch returns the full file.",
+        "description": "Send the same bearer key with the signed URL from the files listing. Repeat single-range GET requests to resume successive chunks of the file. Unsupported units, malformed headers, or multiple ranges in one request are ignored. If-None-Match is evaluated first. A nonmatching If-Range returns the entire file. When a link expires, obtain a fresh link from the files listing and resume using the same validator.",
         "x-access": "download",
         "parameters": [
           {"$ref": "#/components/parameters/JobId"},
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "description": "Stored filename.",
-            "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$"}
-          },
-          {
-            "name": "expires",
-            "in": "query",
-            "required": true,
-            "description": "Expiry in Unix seconds from the signed link.",
-            "schema": {"type": "integer", "minimum": 0}
-          },
-          {
-            "name": "signature",
-            "in": "query",
-            "required": true,
-            "description": "Signature from the signed link.",
-            "schema": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}
-          },
+          {"$ref": "#/components/parameters/JobFileName"},
+          {"$ref": "#/components/parameters/JobFileExpiry"},
+          {"$ref": "#/components/parameters/JobFileSignature"},
+          {"$ref": "#/components/parameters/JobFileIfNoneMatch"},
           {
             "name": "Range",
             "in": "header",
             "required": false,
-            "description": "Optional single byte range, such as bytes=0-1023 or bytes=-512.",
+            "description": "One byte range, such as bytes=0-1023, bytes=1024-, or bytes=-512.",
             "schema": {"type": "string"}
           },
           {
             "name": "If-Range",
             "in": "header",
             "required": false,
-            "description": "Optional ETag validator for Range.",
+            "description": "Send the strong ETag or the exact HTTP-date from Last-Modified. Weak ETags are treated as a mismatch.",
             "schema": {"type": "string"}
           }
         ],
@@ -479,13 +462,11 @@
             "description": "Entire stored file.",
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-              "Content-Disposition": {"description": "Suggested attachment filename.", "schema": {"type": "string"}},
-              "Content-Length": {
-                "description": "Number of bytes in this response body.",
-                "schema": {"type": "integer", "minimum": 0}
-              },
-              "ETag": {"description": "Validator for resuming the same file.", "schema": {"type": "string"}},
-              "Accept-Ranges": {"description": "Unit supported for byte ranges.", "schema": {"const": "bytes"}}
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "Content-Length": {"$ref": "#/components/headers/JobFileLength"},
+              "Content-Disposition": {"$ref": "#/components/headers/JobFileDisposition"}
             },
             "content": {
               "audio/flac": {"schema": {"type": "string", "format": "binary"}},
@@ -499,17 +480,12 @@
             "description": "Requested byte range.",
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-              "Content-Disposition": {"description": "Suggested attachment filename.", "schema": {"type": "string"}},
-              "Content-Length": {
-                "description": "Number of bytes in this response body.",
-                "schema": {"type": "integer", "minimum": 0}
-              },
-              "ETag": {"description": "Validator for resuming the same file.", "schema": {"type": "string"}},
-              "Accept-Ranges": {"description": "Unit supported for byte ranges.", "schema": {"const": "bytes"}},
-              "Content-Range": {
-                "description": "Returned byte interval and total file length, or bytes */length for an unsatisfiable request.",
-                "schema": {"type": "string"}
-              }
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "Content-Length": {"$ref": "#/components/headers/JobFileLength"},
+              "Content-Disposition": {"$ref": "#/components/headers/JobFileDisposition"},
+              "Content-Range": {"$ref": "#/components/headers/JobFileRange"}
             },
             "content": {
               "audio/flac": {"schema": {"type": "string", "format": "binary"}},
@@ -519,15 +495,13 @@
               "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
             }
           },
-          "416": {
-            "description": "Unsatisfiable single byte range. The body is empty.",
+          "304": {
+            "description": "A current entity tag matched If-None-Match. The body is empty.",
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-              "Accept-Ranges": {"description": "Unit supported for byte ranges.", "schema": {"const": "bytes"}},
-              "Content-Range": {
-                "description": "Returned byte interval and total file length, or bytes */length for an unsatisfiable request.",
-                "schema": {"type": "string"}
-              }
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"}
             }
           },
           "400": {"$ref": "#/components/responses/Error400"},
@@ -535,9 +509,104 @@
           "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
           "410": {"$ref": "#/components/responses/Error410"},
+          "416": {
+            "description": "Unsatisfiable single byte range. The body is empty.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "Content-Range": {"$ref": "#/components/headers/JobFileRange"}
+            }
+          },
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "head": {
+        "operationId": "inspectJobFile",
+        "summary": "Read headers for a stored job file",
+        "description": "Send the original bearer key with the signed URL. Range and If-Range are ignored. Every response has an empty body.",
+        "x-access": "download",
+        "parameters": [
+          {"$ref": "#/components/parameters/JobId"},
+          {"$ref": "#/components/parameters/JobFileName"},
+          {"$ref": "#/components/parameters/JobFileExpiry"},
+          {"$ref": "#/components/parameters/JobFileSignature"},
+          {"$ref": "#/components/parameters/JobFileIfNoneMatch"}
+        ],
+        "responses": {
+          "200": {
+            "description": "The stored file metadata, including the same Content-Type and Content-Length as a full GET. The body is empty.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "Content-Length": {"$ref": "#/components/headers/JobFileLength"},
+              "Content-Disposition": {"$ref": "#/components/headers/JobFileDisposition"}
+            }
+          },
+          "304": {
+            "description": "A current entity tag matched If-None-Match. The body is empty.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag"},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"}
+            }
+          },
+          "400": {
+            "description": "Invalid request.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "403": {
+            "description": "Bearer authorization failed or the signature is missing, invalid, or expired.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "404": {
+            "description": "The requested resource is absent or not visible.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "410": {
+            "description": "The file recorded for the job is no longer available in storage.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "429": {
+            "description": "The request budget was exceeded.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"},
+              "Retry-After": {"description": "Seconds before retrying.", "schema": {"const": 60}}
+            }
+          },
+          "500": {
+            "description": "Internal error.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          },
+          "503": {
+            "description": "Job ledger or storage unavailable.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+            }
+          }
         }
       }
     },
@@ -1259,6 +1328,40 @@
         "description": "Identifier returned when the job was created.",
         "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
       },
+      "JobFileName": {
+        "name": "name",
+        "in": "path",
+        "required": true,
+        "description": "Stored filename.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$"
+        }
+      },
+      "JobFileExpiry": {
+        "name": "expires",
+        "in": "query",
+        "required": true,
+        "description": "Expiry in Unix seconds from the signed link.",
+        "schema": {"type": "integer", "minimum": 0}
+      },
+      "JobFileSignature": {
+        "name": "signature",
+        "in": "query",
+        "required": true,
+        "description": "Signature from the signed link.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{64}$"
+        }
+      },
+      "JobFileIfNoneMatch": {
+        "name": "If-None-Match",
+        "in": "header",
+        "required": false,
+        "description": "Use * or a comma-separated list of entity tags. Weak and strong tags match by their opaque value.",
+        "schema": {"type": "string"}
+      },
       "SearchQuery": {
         "name": "q",
         "in": "query",
@@ -1293,6 +1396,34 @@
       "UpstreamRetryAfter": {
         "description": "When present, the number of seconds to wait before retrying an upstream failure or cooldown.",
         "schema": {"type": "integer", "minimum": 1}
+      },
+      "JobFileAcceptRanges": {
+        "description": "Supported range unit.",
+        "schema": {"const": "bytes"}
+      },
+      "JobFileETag": {
+        "description": "Strong entity tag for this stored file.",
+        "schema": {"type": "string"}
+      },
+      "JobFileLastModified": {
+        "description": "R2 upload timestamp as an HTTP-date, with second precision.",
+        "schema": {"type": "string"}
+      },
+      "JobFileLength": {
+        "description": "Byte count for the selected response, or the full file size on HEAD.",
+        "schema": {"type": "integer", "minimum": 0}
+      },
+      "JobFileDisposition": {
+        "description": "Attachment with an ASCII filename and a UTF-8 percent-encoded filename*.",
+        "schema": {"type": "string"}
+      },
+      "JobFileRange": {
+        "description": "Returned byte interval and total size, or bytes */size for an unsatisfiable request.",
+        "schema": {"type": "string"}
+      },
+      "JobFileErrorCode": {
+        "description": "Stable code from the error catalog for a bodyless HEAD error.",
+        "schema": {"type": "string"}
       }
     },
     "responses": {
@@ -1324,8 +1455,8 @@
         "headers": {
           "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
           "Allow": {
-            "description": "HTTP method supported by this path.",
-            "schema": {"type": "string", "enum": ["GET", "POST"]}
+            "description": "HTTP methods supported by this path.",
+            "schema": {"type": "string", "enum": ["GET", "GET, HEAD", "POST"]}
           }
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
@@ -2583,7 +2714,7 @@
     "length_required": {"statuses": [411], "meaning": "A valid Content-Length header is required for job creation."},
     "link_invalid_or_expired": {
       "statuses": [403],
-      "meaning": "The signed file link is missing its proof, expired, or invalid for the current key and file."
+      "meaning": "The proof for a stored-file GET or HEAD is missing, expired, or invalid for the current key and file. GET provides this code in its error body. HEAD returns status 403 and provides this code in X-Error-Code."
     },
     "method_not_allowed": {"statuses": [405], "meaning": "The method is unsupported for the route. Read the Allow header."},
     "not_found": {

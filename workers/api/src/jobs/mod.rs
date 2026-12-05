@@ -19,16 +19,17 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use worker::{
-    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch, Range,
-    Request, Response, Url,
+    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch, Object,
+    Range, Request, Response, ResponseBody, Url,
 };
 
 pub(crate) use consumer::Task;
 pub(crate) use cover::CoverCache;
 
+use crate::download::{attachment_disposition, safe_file_stem};
 use crate::routes::{Query, Route};
 use crate::{now_ms, ApiError, Caller};
-use file_range::FileRange;
+use file_range::{modified_time, FileRange, FileResponse};
 use ledger::{Command, Created, Notify};
 
 const MAX_BODY_BYTES: usize = 4 * 1024;
@@ -327,60 +328,83 @@ pub(crate) async fn file(
     verify_file_query(&url, id, name, caller)?;
     // The caller's key must own the job, and the file must be one the job recorded.
     let job = read(env, id, caller).await?;
-    if !job.files().any(|file| file.name == name) {
-        return Err(ApiError::NOT_FOUND);
-    }
+    let file = job
+        .files()
+        .find(|file| file.name == name)
+        .ok_or(ApiError::NOT_FOUND)?;
+    let title = job.tracks.iter().find_map(|track| {
+        track.file.as_ref().filter(|file| file.name == name)?;
+        track.title.as_deref()
+    });
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
     let key = object_key(id, name);
-    let range = req.headers().get("Range").map_err(|_| ApiError::INTERNAL)?;
-    let mut get = bucket.get(&key);
-    let mut partial = None;
+    let head = req.inner().method() == "HEAD";
+    let header = |name| req.headers().get(name).map_err(|_| ApiError::INTERNAL);
+    let if_none_match = header("If-None-Match")?;
+    let range = if head {
+        None
+    } else {
+        header("Range")?.as_deref().and_then(FileRange::parse)
+    };
     let mut usage = R2Usage::default();
     let result = async {
-        if let Some(range) = range.as_deref().and_then(FileRange::parse) {
+        let mut get = bucket.get(&key);
+        let mut selection = FileResponse::Full;
+        if head || range.is_some() || if_none_match.is_some() {
             let metadata = bucket
                 .head(&key)
                 .await
                 .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
             usage.class_b += 1;
             let metadata = metadata.ok_or(ApiError::FILES_EXPIRED)?;
-            let if_range = req
-                .headers()
-                .get("If-Range")
-                .map_err(|_| ApiError::INTERNAL)?;
-            // ETag is the only validator this route sends. A mismatch calls for a full GET.
-            if if_range.is_none_or(|value| value == metadata.http_etag()) {
-                let Ok(bytes) = range.resolve(metadata.size()) else {
-                    let mut response = Response::builder().with_status(416).empty();
-                    let headers = response.headers_mut();
-                    headers
-                        .set("Accept-Ranges", "bytes")
-                        .and_then(|_| {
-                            headers.set("Content-Range", &format!("bytes */{}", metadata.size()))
-                        })
-                        .map_err(|_| ApiError::INTERNAL)?;
-                    return Ok(response);
-                };
-                get = get
-                    .range(Range::OffsetWithLength {
+            let if_range = header("If-Range")?;
+            selection = file_range::select(
+                head,
+                range,
+                if_none_match.as_deref(),
+                if_range.as_deref(),
+                &metadata.http_etag(),
+                modified_time(metadata.uploaded().as_millis()),
+                metadata.size(),
+            );
+            match &selection {
+                FileResponse::Head | FileResponse::NotModified | FileResponse::Unsatisfiable => {
+                    return stored_file_response(
+                        metadata,
+                        selection,
+                        name,
+                        title,
+                        &file.content_type,
+                    );
+                }
+                FileResponse::Partial(bytes) => {
+                    get = get.range(Range::OffsetWithLength {
                         offset: bytes.start,
                         length: bytes.end - bytes.start,
-                    })
-                    .only_if(Conditional {
-                        etag_matches: Some(metadata.etag()),
-                        ..Conditional::default()
                     });
-                partial = Some(bytes);
+                }
+                FileResponse::Full => {}
             }
+            // Fetch only the object for which the range and validators were evaluated.
+            get = get.only_if(Conditional {
+                etag_matches: Some(metadata.etag()),
+                ..Conditional::default()
+            });
         }
         let object = get
             .execute()
             .await
             .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
         usage.class_b += 1;
-        stored_file_response(object.ok_or(ApiError::FILES_EXPIRED)?, name, partial)
+        stored_file_response(
+            object.ok_or(ApiError::FILES_EXPIRED)?,
+            selection,
+            name,
+            title,
+            &file.content_type,
+        )
     }
     .await;
     crate::cost::r2(usage);
@@ -409,52 +433,94 @@ pub(super) fn verify_file_query(
 }
 
 fn stored_file_response(
-    object: worker::Object,
+    object: Object,
+    selection: FileResponse,
     name: &str,
-    partial: Option<std::ops::Range<u64>>,
+    title: Option<&str>,
+    recorded_type: &str,
 ) -> Result<Response, ApiError> {
-    let size = object.size();
-    let content_type = object
-        .http_metadata()
-        .content_type
-        .unwrap_or_else(|| "application/octet-stream".into());
-    // R2 returns metadata alone if the object changed between the HEAD and ranged GET.
-    let body = object
-        .body()
-        .ok_or(ApiError::STORAGE_UNAVAILABLE)?
-        .response_body()
-        .map_err(|_| ApiError::INTERNAL)?;
-    let mut response = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
-    let length = if let Some(bytes) = partial {
-        response = response.with_status(206);
-        response
-            .headers_mut()
-            .set(
-                "Content-Range",
-                &format!("bytes {}-{}/{size}", bytes.start, bytes.end - 1),
-            )
-            .map_err(|_| ApiError::INTERNAL)?;
-        bytes.end - bytes.start
-    } else {
-        size
+    let (status, body) = match selection {
+        FileResponse::NotModified => (304, ResponseBody::Empty),
+        FileResponse::Unsatisfiable => (416, ResponseBody::Empty),
+        FileResponse::Head => (200, ResponseBody::Empty),
+        FileResponse::Full | FileResponse::Partial(_) => {
+            // A failed R2 precondition returns only metadata. Let the client retry.
+            let body = object
+                .body()
+                .ok_or(ApiError::STORAGE_UNAVAILABLE)?
+                .response_body()
+                .map_err(|_| ApiError::INTERNAL)?;
+            let status = if matches!(selection, FileResponse::Partial(_)) {
+                206
+            } else {
+                200
+            };
+            (status, body)
+        }
     };
+    let mut response = Response::builder().with_status(status).body(body);
     let headers = response.headers_mut();
+    let set = |header, value: &str| headers.set(header, value).map_err(|_| ApiError::INTERNAL);
     for (header, value) in [
         ("Accept-Ranges", "bytes".into()),
         ("ETag", object.http_etag()),
-        ("Content-Type", content_type),
-        ("Content-Length", length.to_string()),
         (
-            "Content-Disposition",
-            format!("attachment; filename=\"{name}\""),
+            "Last-Modified",
+            httpdate::fmt_http_date(modified_time(object.uploaded().as_millis())),
         ),
     ] {
-        headers
-            .set(header, &value)
-            .map_err(|_| ApiError::INTERNAL)?;
+        set(header, &value)?;
     }
-    crate::cost::file_bytes(length);
+    let size = object.size();
+    let length = match &selection {
+        FileResponse::NotModified => return Ok(response),
+        FileResponse::Unsatisfiable => {
+            set("Content-Range", &format!("bytes */{size}"))?;
+            return Ok(response);
+        }
+        FileResponse::Partial(bytes) => {
+            set(
+                "Content-Range",
+                &format!("bytes {}-{}/{size}", bytes.start, bytes.end - 1),
+            )?;
+            bytes.end - bytes.start
+        }
+        FileResponse::Head | FileResponse::Full => size,
+    };
+    let metadata = object.http_metadata();
+    set(
+        "Content-Type",
+        metadata.content_type.as_deref().unwrap_or(recorded_type),
+    )?;
+    set("Content-Length", &length.to_string())?;
+    set("Content-Disposition", &stored_disposition(name, title))?;
+    if matches!(selection, FileResponse::Full | FileResponse::Partial(_)) {
+        crate::cost::file_bytes(length);
+    }
     Ok(response)
+}
+
+fn stored_disposition(name: &str, title: Option<&str>) -> String {
+    if let Some(((stem, extension), title)) = name.rsplit_once('.').zip(title) {
+        let title = safe_file_stem(title.trim());
+        if !title.trim().is_empty() {
+            return attachment_disposition(name, &format!("{stem} - {}.{extension}", title.trim()));
+        }
+    }
+    attachment_disposition(name, name)
+}
+
+#[cfg(test)]
+#[test]
+fn stored_download_uses_a_safe_ascii_fallback_and_utf8_title() {
+    assert_eq!(
+        stored_disposition("01-02.flac", Some(" Séñal / \"Live\"\r\n ")),
+        "attachment; filename=\"01-02.flac\"; filename*=UTF-8''01-02%20-%20S%C3%A9%C3%B1al%20_%20_Live_.flac"
+    );
+    assert_eq!(
+        stored_disposition("cover.jpg", None),
+        "attachment; filename=\"cover.jpg\"; filename*=UTF-8''cover.jpg"
+    );
 }
 
 fn record_usage(env: &Env, ctx: &Context, usage: R2Usage) {

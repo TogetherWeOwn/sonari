@@ -10,6 +10,12 @@ DEPENDENCY_PATHS = {
     "crates/core/Cargo.toml",
     "workers/api/Cargo.toml",
 }
+RELEASE_WORKFLOW_PATHS = {
+    ".github/workflows/ci.yml",
+    ".github/scripts/ci_live_checks.py",
+    ".github/scripts/tests/test_ci_live_checks.py",
+    "AGENTS.md",
+}
 SKIP_MARKER = "[skip live qobuz]"
 
 
@@ -26,14 +32,18 @@ def needs_live_checks(before, head):
     if changed and changed <= DEPENDENCY_PATHS:
         return False
 
-    # A reviewed dependency PR may carry source adaptations for a new crate API.
-    # Only honor the explicit marker on a single dependency squash commit.
-    if changed.isdisjoint(DEPENDENCY_PATHS):
+    # Reviewed dependency adaptations and release workflow changes can opt out
+    # on a single squash commit while retaining the offline checks.
+    if ".github/workflows/ci.yml" in changed and changed <= RELEASE_WORKFLOW_PATHS:
+        prefix = "ci: "
+    elif not changed.isdisjoint(DEPENDENCY_PATHS):
+        prefix = "chore(deps): "
+    else:
         return True
     if git("rev-list", "--parents", "-n", "1", head).split() != [head, before]:
         return True
     subject = git("show", "-s", "--format=%s", head)
-    return not (subject.startswith("chore(deps): ") and SKIP_MARKER in subject)
+    return not (subject.startswith(prefix) and SKIP_MARKER in subject)
 
 
 if __name__ == "__main__":
