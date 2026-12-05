@@ -1,0 +1,9 @@
+[Unit]
+Description=Catalog production launch alert check
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/catalog-launch-alerts.env
+ExecStart=/usr/bin/python3 -I %h/.local/share/catalog-launch-alerts/current/ops/launch-alerts/check.py --worker-config %h/.local/share/catalog-launch-alerts/current/workers/api/wrangler.toml --account-id ${CATALOG_ALERT_ACCOUNT_ID} --zone-id ${CATALOG_ALERT_ZONE_ID} --analytics-credentials ${CATALOG_ALERT_ANALYTICS_FILE} --logs-credentials ${CATALOG_ALERT_LOGS_FILE} --revision ${CATALOG_ALERT_REVISION} --output %h/t3-handoff/progress/evidence/son-launch-alerts/status.json --blockers %h/t3-handoff/progress/sonari.blockers.md
+TimeoutStartSec=45
+NoNewPrivileges=yes

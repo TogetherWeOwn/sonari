@@ -11,9 +11,16 @@ DEPENDENCY_PATHS = {
     "workers/api/Cargo.toml",
 }
 AUDIT_POLICY_PATHS = {".cargo/audit.toml", "deny.toml"}
-AUDIT_POLICY_SUPPORT_PATHS = {
+LIVE_CHECK_SUPPORT_PATHS = {
     ".github/scripts/ci_live_checks.py",
     ".github/scripts/tests/test_ci_live_checks.py",
+}
+LAUNCH_ALERT_PATHS = {
+    "ops/launch-alerts/check.py",
+    "ops/launch-alerts/catalog-launch-alerts.service",
+    "ops/launch-alerts/catalog-launch-alerts.timer",
+    "docs/launch-alerts.md",
+    ".github/scripts/tests/test_launch_alerts.py",
 }
 RELEASE_WORKFLOW_PATHS = {
     ".github/workflows/ci.yml",
@@ -45,6 +52,9 @@ def needs_live_checks(before, head):
     changed = set(paths.split("\0")[:-1])
     if changed and changed <= DEPENDENCY_PATHS:
         return False
+    # This host monitor reads Cloudflare telemetry. It never ships in the Worker.
+    if changed and changed <= LAUNCH_ALERT_PATHS:
+        return False
 
     # Reviewed fixture, dependency, audit and release workflow changes can opt
     # out on a single squash commit while retaining the offline checks.
@@ -52,11 +62,16 @@ def needs_live_checks(before, head):
         prefix = "ci: "
     elif ".github/scripts/load_test.py" in changed and changed <= FIXTURE_LOAD_PATHS:
         prefix = "test: "
+    elif (
+        changed & LAUNCH_ALERT_PATHS
+        and changed <= LAUNCH_ALERT_PATHS | LIVE_CHECK_SUPPORT_PATHS | {"AGENTS.md"}
+    ):
+        prefix = "feat(ops): "
     elif not changed.isdisjoint(DEPENDENCY_PATHS):
         prefix = "chore(deps): "
     elif (
         changed & AUDIT_POLICY_PATHS
-        and changed <= AUDIT_POLICY_PATHS | AUDIT_POLICY_SUPPORT_PATHS
+        and changed <= AUDIT_POLICY_PATHS | LIVE_CHECK_SUPPORT_PATHS
     ):
         prefix = "chore(deps): "
     else:
