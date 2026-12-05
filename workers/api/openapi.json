@@ -389,16 +389,15 @@
       "post": {
         "operationId": "redeliverJobCallback",
         "summary": "Retry a failed job callback",
-        "description": "Use the key that created the job. The original callback URL must still be allowed for that key. Acceptance starts a fresh delivery attempt budget and leaves the job itself in its terminal state.",
+        "description": "Use the key that created the job. The original callback URL must still be allowed for that key. HTTP 200 confirms that a fresh delivery attempt budget was scheduled. Poll job status for the delivery outcome. HTTP 403 covers IDs with no job visible to the caller.",
         "x-access": "download",
         "parameters": [{"$ref": "#/components/parameters/JobId"}],
         "responses": {
-          "202": {
-            "description": "Callback redelivery accepted. The response has no body.",
+          "200": {
+            "description": "Callback redelivery scheduled. The response has no body.",
             "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
           },
           "403": {"$ref": "#/components/responses/Error403"},
-          "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
           "409": {"$ref": "#/components/responses/Error409"},
           "429": {"$ref": "#/components/responses/Error429"},
@@ -2674,7 +2673,7 @@
     },
     "forbidden": {
       "statuses": [403],
-      "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation."
+      "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation. Callback redelivery also returns this code when the caller cannot see the job."
     },
     "internal_error": {"statuses": [500], "meaning": "The Worker could not complete the request due to an internal failure."},
     "invalid_callback_url": {"statuses": [400], "meaning": "The callback URL is neither a string nor null."},

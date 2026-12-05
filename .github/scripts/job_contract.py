@@ -274,6 +274,12 @@ def run(api, owner, key, receiver, receipt_key, revoke):
         print(f"callback attempt={attempt} verified_hmac=true receiver_status={status}", flush=True)
     require(sent_at[1] > sent_at[0], "callback was not retried after the first delivery")
 
+    redeliver_path = f"/v1/jobs/{track_id}/callback/redeliver"
+    api.request("another download key cannot redeliver", redeliver_path, owner, (403,),
+                payload={}, error="forbidden")
+    api.request("delivered callback cannot be redelivered", redeliver_path, key, (409,),
+                payload={}, error="callback_not_redeliverable")
+
     revoke()
     path = f"/v1/match?isrc={ISRC}"
     wait_for_status(api, "revoked service key", path, key, 401, error="unauthorized")
