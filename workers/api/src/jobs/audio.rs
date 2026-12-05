@@ -114,8 +114,8 @@ fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
     }
 }
 
-/// Retained audio that can serve a track as it is: it is complete, its tags are current and
-/// serving it needs no upstream request.
+/// Retained audio that can serve a track as it is: its tags are not due a refresh (an object
+/// with incomplete tags passes only while that is recent) and serving it needs no upstream request.
 pub(super) struct Retained(CachedTrack);
 
 /// Look for retained audio that a job track can copy without a transfer. A missing, unreadable
