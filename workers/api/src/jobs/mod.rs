@@ -161,9 +161,9 @@ pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
     Ok(())
 }
 
-async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
+async fn find_owned(env: &Env, id: &str, caller: &Caller) -> Result<Option<Job>, ApiError> {
     if !valid_job_id(id) {
-        return Err(ApiError::NOT_FOUND);
+        return Ok(None);
     }
     let job: Option<Job> = ledger::call(
         env,
@@ -173,7 +173,12 @@ async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
         },
     )
     .await?;
-    job.filter(|job| can_access_kind(caller, job.kind()))
+    Ok(job.filter(|job| can_access_kind(caller, job.kind())))
+}
+
+async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
+    find_owned(env, id, caller)
+        .await?
         .ok_or(ApiError::NOT_FOUND)
 }
 
@@ -183,7 +188,9 @@ pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Respo
 }
 
 pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
-    let job = read(env, id, caller).await?;
+    let job = find_owned(env, id, caller)
+        .await?
+        .ok_or(ApiError::FORBIDDEN)?;
     let url = job
         .callback_url
         .as_deref()
@@ -203,14 +210,12 @@ pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Re
         },
     )
     .await?;
-    if !accepted.ok_or(ApiError::NOT_FOUND)? {
+    if !accepted.ok_or(ApiError::FORBIDDEN)? {
         return Err(ApiError::CALLBACK_NOT_REDELIVERABLE);
     }
     // The ledger has already armed reconciliation if the immediate queue send fails.
     consumer::enqueue_callback(env, id).await;
-    Response::empty()
-        .map(|response| response.with_status(202))
-        .map_err(|_| ApiError::INTERNAL)
+    Response::empty().map_err(|_| ApiError::INTERNAL)
 }
 
 pub(crate) async fn files(
