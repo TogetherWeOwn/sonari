@@ -17,7 +17,7 @@ when the cron is retried.
 | Cache hit ratio | Usable catalog Cache API responses divided by catalog lookups. A route without lookups has a null ratio. |
 | CPU ms p50 and p95 | Cloudflare Workers trace CPU, grouped by the route's path pattern or invocation type. Production traces sample 5%. See `cpu_samples` before using a percentile and expect nulls on quiet routes. Unmatched URLs have no route percentile. |
 | R2 Class A/B and bytes written | The existing R2 ledger supplies bucket totals. Route counters attribute job-file reads to the file route and upload and cover-cache activity to the queue. Inventory scans contribute to bucket totals on the day they run. |
-| Stored bytes and objects | Complete bucket inventory at report time. Both are null after an interrupted scan. |
+| Stored bytes and objects | Complete bucket inventory at report time. The `daily_cost` log also groups these totals under `r2.prefixes` for `tmp/`, `cache/`, `jobs/`, and `other`. An interrupted scan leaves the totals and prefixes null. |
 
 `routes_complete` indicates whether the activity aggregation succeeded.
 Unavailable telemetry is represented as null or a missing report. A successful

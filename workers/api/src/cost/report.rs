@@ -137,6 +137,7 @@ fn write_points(
             .write_to(dataset);
         route_result = route_result.and(result);
     }
+    let totals = inventory.map(R2Inventory::totals);
     let summary_result = AnalyticsEngineDataPointBuilder::new()
         .indexes(["summary"])
         .blobs([day, "summary", "summary", &report])
@@ -146,8 +147,8 @@ fn write_points(
             } else {
                 0.0
             },
-            inventory.map_or(-1.0, |inventory| inventory.objects as f64),
-            inventory.map_or(-1.0, |inventory| inventory.stored_bytes as f64),
+            totals.map_or(-1.0, |(objects, _)| objects as f64),
+            totals.map_or(-1.0, |(_, stored_bytes)| stored_bytes as f64),
             usage.map_or(-1.0, |usage| usage.class_a as f64),
             usage.map_or(-1.0, |usage| usage.class_b as f64),
             usage.map_or(-1.0, |usage| usage.bytes_written as f64),

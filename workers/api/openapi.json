@@ -401,6 +401,7 @@
           "403": {"$ref": "#/components/responses/Error403"},
           "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
+          "410": {"$ref": "#/components/responses/Error410"},
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
@@ -511,6 +512,7 @@
           "403": {"$ref": "#/components/responses/Error403"},
           "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
+          "410": {"$ref": "#/components/responses/Error410"},
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
@@ -1245,6 +1247,11 @@
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
+      "Error410": {
+        "description": "A file recorded for the job is no longer available in storage.",
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
+      },
       "Error411": {
         "description": "A valid Content-Length header is required.",
         "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
@@ -1368,6 +1375,7 @@
               "callback_url_not_allowed",
               "duplicate_query_parameter",
               "file_unavailable",
+              "files_expired",
               "forbidden",
               "internal_error",
               "invalid_callback_url",
@@ -2336,6 +2344,10 @@
     "callback_url_not_allowed": {"status": 400, "meaning": "The callback URL is outside this key's configured allowlist."},
     "duplicate_query_parameter": {"status": 400, "meaning": "A query parameter name appears more than once."},
     "file_unavailable": {"status": 502, "meaning": "The upstream file host did not provide the requested audio."},
+    "files_expired": {
+      "status": 410,
+      "meaning": "At least one file recorded for this job is no longer in storage. Create a new job to download it again."
+    },
     "forbidden": {
       "status": 403,
       "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation."

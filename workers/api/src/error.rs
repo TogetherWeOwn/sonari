@@ -32,6 +32,7 @@ errors! {
     CALLBACK_URL_NOT_ALLOWED => (400, "callback_url_not_allowed"),
     DUPLICATE_QUERY_PARAMETER => (400, "duplicate_query_parameter"),
     FILE_UNAVAILABLE => (502, "file_unavailable"),
+    FILES_EXPIRED => (410, "files_expired"),
     FORBIDDEN => (403, "forbidden"),
     INTERNAL => (500, "internal_error"),
     INVALID_CALLBACK_URL => (400, "invalid_callback_url"),
