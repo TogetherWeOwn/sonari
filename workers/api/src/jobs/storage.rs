@@ -14,6 +14,16 @@ pub(crate) async fn upload(
     bucket: &Bucket,
     key: &str,
     content_type: &str,
+    body: Chunks,
+    usage: &mut R2Usage,
+) -> Result<u64, SourceError> {
+    upload_with_checkpoint(bucket, key, content_type, body, usage, async |_, _| Ok(())).await
+}
+
+pub(crate) async fn upload_with_checkpoint(
+    bucket: &Bucket,
+    key: &str,
+    content_type: &str,
     mut body: Chunks,
     usage: &mut R2Usage,
     checkpoint: impl AsyncFnOnce(u64, String) -> Result<(), SourceError>,

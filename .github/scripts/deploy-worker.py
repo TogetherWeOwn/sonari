@@ -221,6 +221,18 @@ SITE_LIFECYCLE = {
 }
 
 
+def verify_lifecycle(name, expected, actual):
+    rules = actual.get("rules") if isinstance(actual, dict) else None
+    if (
+        not isinstance(rules, list)
+        or not all(isinstance(rule, dict) and isinstance(rule.get("id"), str) for rule in rules)
+        or sorted(rules, key=lambda rule: rule["id"])
+        != sorted(expected["rules"], key=lambda rule: rule["id"])
+    ):
+        raise SystemExit(f"Bucket {name} lifecycle readback differs from the deployment policy")
+    print(f"Bucket {name} lifecycle verified: {json.dumps(rules, sort_keys=True)}")
+
+
 def provision(config, lifecycle=LIFECYCLE):
     """Create job buckets and queues when missing, apply lifecycle rules and prove the
     bucket has no public r2.dev or custom-domain access (guardrail G2)."""
@@ -230,7 +242,9 @@ def provision(config, lifecycle=LIFECYCLE):
         # Look the bucket up by name: account bucket listings are paginated.
         if cloudflare(f"{account}/r2/buckets/{name}", missing_ok=True) is None:
             cloudflare_write("POST", f"{account}/r2/buckets", {"name": name})
-        cloudflare_write("PUT", f"{account}/r2/buckets/{name}/lifecycle", lifecycle)
+        lifecycle_path = f"{account}/r2/buckets/{name}/lifecycle"
+        cloudflare_write("PUT", lifecycle_path, lifecycle)
+        verify_lifecycle(name, lifecycle, cloudflare(lifecycle_path))
         managed = cloudflare(f"{account}/r2/buckets/{name}/domains/managed")
         if not isinstance(managed, dict) or managed.get("enabled") is not False:
             raise SystemExit(f"Bucket {name} has public r2.dev access")

@@ -1,22 +1,25 @@
 //! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
 
 use catalog_core::jobs::{
-    callback_signature, object_key, Outcome, Policies, R2Usage, StoredFile, UploadCheckpoint,
+    callback_signature, object_key, AssetKind, Outcome, Policies, R2Usage, StoredFile,
+    UploadCheckpoint,
 };
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use worker::{
-    console_log, AbortSignal, Env, Fetch, Headers, Message, MessageBatch, MessageExt, Method,
-    QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
+    console_log, AbortSignal, Bucket, Env, Fetch, Headers, Message, MessageBatch, MessageExt,
+    Method, QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
 use super::ledger::{self, Acquired, CallbackReply, Checkpointed, Claimed, Command, Notify};
-use super::source::{SourceError, TaggedSource, TrackRequest, TrackSource};
+use super::source::{Chunks, SourceError, TaggedSource, TrackRequest, TrackSource};
 use super::{storage, CoverCache};
 use crate::now_ms;
 
 const ASSET_ATTEMPTS: u32 = 3;
+const PDF: &str = "application/pdf";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -150,7 +153,7 @@ async fn run_track(
             format_id: Some(track.format_id),
         };
         let key = object_key(&job.id, &file.name);
-        file.bytes = storage::upload(
+        file.bytes = storage::upload_with_checkpoint(
             &bucket,
             &key,
             content_type,
@@ -287,40 +290,40 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
             results.push(Err("already_recorded".to_owned()));
             continue;
         }
-        let content_type = match asset.kind {
-            catalog_core::jobs::AssetKind::Cover => "image/jpeg",
-            catalog_core::jobs::AssetKind::Booklet => "application/pdf",
-        };
-        let body = if matches!(asset.kind, catalog_core::jobs::AssetKind::Cover) {
-            fetch_job_cover(
-                &asset.source,
-                &mut CoverCache::new(env, &bucket, id, None, &mut usage),
-                id,
-            )
-            .await
-        } else {
-            fetch_public(&asset.source).await
-        };
-        let result = match body {
-            Ok(body) => storage::upload(
-                &bucket,
-                &object_key(&job.id, &asset.name),
-                content_type,
-                body,
-                &mut usage,
-                async |_, _| Ok(()),
-            )
-            .await
-            .map(|bytes| StoredFile {
-                name: asset.name.clone(),
-                bytes,
-                content_type: content_type.to_owned(),
-                format_id: None,
-            }),
-            Err(error) => Err(error),
+        let key = object_key(&job.id, &asset.name);
+        let (result, content_type) = match asset.kind {
+            AssetKind::Cover => {
+                let content_type = "image/jpeg";
+                let body = fetch_job_cover(
+                    &asset.source,
+                    &mut CoverCache::new(env, &bucket, id, None, &mut usage),
+                    id,
+                )
+                .await;
+                let result = match body {
+                    Ok(body) => {
+                        storage::upload(&bucket, &key, content_type, body, &mut usage).await
+                    }
+                    Err(error) => Err(error),
+                };
+                (result, content_type)
+            }
+            AssetKind::Booklet => (
+                store_booklet(&bucket, &key, &asset.source, &mut usage).await,
+                PDF,
+            ),
         };
         retry |= matches!(&result, Err(error) if error.retryable);
-        results.push(result.map_err(|error| error.code.to_owned()));
+        results.push(
+            result
+                .map(|bytes| StoredFile {
+                    name: asset.name.clone(),
+                    bytes,
+                    content_type: content_type.to_owned(),
+                    format_id: None,
+                })
+                .map_err(|error| error.code.to_owned()),
+        );
     }
     crate::cost::r2(usage);
     if retry && attempts < ASSET_ATTEMPTS {
@@ -346,6 +349,35 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
         }
         Err(_) => Next::Retry(30),
     }
+}
+
+async fn store_booklet(
+    bucket: &Bucket,
+    job_key: &str,
+    url: &str,
+    usage: &mut R2Usage,
+) -> Result<u64, SourceError> {
+    let cache_key = format!("cache/booklets/v1/{:x}", Sha256::digest(url.as_bytes()));
+    if let Some(body) = read_booklet(bucket, &cache_key, usage).await {
+        return storage::upload(bucket, job_key, PDF, body, usage).await;
+    }
+
+    let bytes = storage::upload(bucket, job_key, PDF, fetch_public(url).await?, usage).await?;
+    // Keep the downloadable job output at its original key. A cache copy is best effort.
+    if let Some(body) = read_booklet(bucket, job_key, usage).await {
+        let _ = storage::upload(bucket, &cache_key, PDF, body, usage).await;
+    }
+    Ok(bytes)
+}
+
+async fn read_booklet(bucket: &Bucket, key: &str, usage: &mut R2Usage) -> Option<Chunks> {
+    usage.class_b += 1;
+    let object = bucket.get(key).execute().await.ok()??;
+    let body = object.body()?.stream().ok()?;
+    Some(
+        body.map(|chunk| chunk.map_err(|_| SourceError::retryable("storage_error")))
+            .boxed_local(),
+    )
 }
 
 async fn fetch_job_cover(
