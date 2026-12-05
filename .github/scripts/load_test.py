@@ -78,6 +78,13 @@ class Client:
         self.keys = keys
 
     def request(self, key, path, method="GET", payload=None):
+        with self.connect() as connection:
+            return self.request_on(connection, key, path, method, payload)
+
+    def connect(self):
+        return closing(HTTPSConnection(self.host, timeout=30))
+
+    def request_on(self, connection, key, path, method="GET", payload=None):
         headers = {"User-Agent": "catalog-fixture-load/1"}
         if key is not None:
             headers["Authorization"] = f"Bearer {self.keys[key]}"
@@ -85,17 +92,18 @@ class Client:
             headers["Content-Type"] = "application/json"
         started = time.monotonic()
         try:
-            with closing(HTTPSConnection(self.host, timeout=30)) as connection:
-                connection.request(method, path, json.dumps(payload) if payload else None, headers)
-                response = connection.getresponse()
-                rid = response.getheader("X-Request-Id") or response.getheader("CF-Ray") or ""
-                require(RID.fullmatch(rid), "Missing request ID")
-                return Reply(
-                    response.status, {} if method == "HEAD" else read_json(response),
-                    {"rid": rid, "bytes": response.getheader("Content-Length"),
-                     "type": response.getheader("Content-Type"), "retry": response.getheader("Retry-After")},
-                    (time.monotonic() - started) * 1_000,
-                )
+            connection.request(method, path, json.dumps(payload) if payload else None, headers)
+            response = connection.getresponse()
+            ray = response.getheader("CF-Ray") or ""
+            rid = response.getheader("X-Request-Id") or ray
+            require(RID.fullmatch(rid), "Missing request ID")
+            return Reply(
+                response.status, {} if method == "HEAD" else read_json(response),
+                {"rid": rid, "bytes": response.getheader("Content-Length"),
+                 "type": response.getheader("Content-Type"), "retry": response.getheader("Retry-After"),
+                 "colo": ray.rpartition("-")[2]},
+                (time.monotonic() - started) * 1_000,
+            )
         except (OSError, HTTPException, ValueError):
             # Socket errors can include the path, which may contain a file signature.
             raise ContractError(f"{method} transport failed") from None
@@ -239,37 +247,39 @@ def files_burst(client, terminal):
     return {"lists": summarize(lists), "heads": summarize(replies), "cross_key_head": 403}
 
 
-def rate_burst(client):
-    # Cloudflare updates shared counts in the background. Give the counters
-    # time to converge between batches while staying within one rate window.
+def rate_probe(client):
+    # Reuse a connection to one edge during the rate window. The separate
+    # catalog burst still tests concurrency across independent connections.
     nonce = secrets.token_hex(4)
     path = f"/v1/search?type=track&q=rate-{nonce}"
-    hot, control = [], []
+    hot = []
     started = time.monotonic()
-    for batch in range(6):
-        if batch:
-            time.sleep(2)
-        if time.monotonic() - started >= 45:
-            break
-        *replies, other_key = simultaneous([(0, path)] * 24 + [(1, path)], client.request)
-        other_key.check(200)
-        control.append(other_key)
-        hot.extend(replies)
-        for reply in replies:
+    with client.connect() as connection:
+        for _ in range(120):
+            if hot and time.monotonic() - started >= 45:
+                break
+            reply = client.request_on(connection, 0, path)
+            hot.append(reply)
             if reply.status == 429:
                 reply.check(429, "rate_limit_exceeded")
                 require(reply.headers["retry"] == "60", "Wrong request-rate Retry-After")
-            else:
-                reply.check(200)
-        if any(reply.status == 429 for reply in replies):
-            break
-    return {"hot_key": summarize(hot), "control_key": summarize(control),
-            "batches": len(control), "wall_seconds": round(time.monotonic() - started, 2)}
+                break
+            reply.check(200)
+            time.sleep(0.15)
+        control = client.request_on(connection, 1, path)
+        control.check(200)
+    return {"hot_key": summarize(hot), "control_key": summarize([control]),
+            "by_colo": Counter(reply.headers["colo"] for reply in [*hot, control]),
+            "wall_seconds": round(time.monotonic() - started, 2)}
 
 
 def run(client, sha, report):
     client.verify_fixture(sha)
     started = time.monotonic()
+    report["minute_rate_burst"] = rate_probe(client)
+    require(report["minute_rate_burst"]["hot_key"]["http"].get(429, 0) > 0,
+            "Hot key never saw a request-rate 429")
+    time.sleep(FRESH_RATE_WINDOW_SECONDS)
     # Seed the empty KV session once. The job waves test the maintained session,
     # while telemetry still checks for any write errors throughout the run.
     session = client.request(0, "/v1/session/status")
@@ -304,10 +314,6 @@ def run(client, sha, report):
     # Give the file burst a fresh rate-limit window, independent of status polls.
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["files"] = files_burst(client, terminal)
-    time.sleep(FRESH_RATE_WINDOW_SECONDS)
-    report["minute_rate_burst"] = rate_burst(client)
-    require(report["minute_rate_burst"]["hot_key"]["http"].get(429, 0) > 0,
-            "Hot key never saw a request-rate 429")
     report["wall_seconds"] = round(time.monotonic() - started, 2)
 
 

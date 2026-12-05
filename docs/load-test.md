@@ -18,17 +18,18 @@ job admission, queue transfer pacing, request-rate binding, KV session cache and
 private R2 paths with real Cloudflare bindings. The results describe synthetic
 three-track albums and exclude the upstream provider's latency and capacity.
 
-The runner seeds the synthetic session in the fresh KV namespace, sends 54
-simultaneous search and match requests, and waits for the request-rate window
-to clear before submitting 20 concurrent albums in its first job wave.
+The runner first sends a bounded series of hot-key requests over one HTTPS
+connection. It checks for a request-rate 429 with `Retry-After: 60`, then checks
+that a second key gets a 200 on the same connection. It records the Cloudflare
+location counts so the rate result can be interpreted in the context of that
+edge's approximate limit.
+
+After the rate window clears, the runner seeds the synthetic session in the
+fresh KV namespace, sends 54 simultaneous search and match requests, and waits
+for that rate window to clear before submitting 20 concurrent album requests.
 Across five waves it requires 20 successful albums and 60 stored tracks,
 checking per-key quota responses and job lifetimes. It fires concurrent status
-polls, lists the files, and issues 60 signed file HEADs. After a fresh rate
-window, the runner sends up to six batches of 24 hot-key requests two seconds
-apart, with one control request on a second key per batch. It requires a
-request-rate 429 with `Retry-After: 60` for the hot key and a 200 for each
-control request. Cloudflare updates its per-location counters asynchronously,
-so the probe checks for throttling across batches. The job quota checks still
+polls, lists the files, and issues 60 signed file HEADs. The job quota checks
 require exact admission caps and a distinct `jobs_in_flight_limit` 429.
 
 The telemetry report gives Cloudflare CPU for public HTTP requests and queue
