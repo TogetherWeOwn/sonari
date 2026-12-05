@@ -365,6 +365,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
         env,
         &Command::Assets {
             id: id.to_owned(),
+            retry_started_at: job.retry_started_at,
             results,
             usage,
             key_traffic,

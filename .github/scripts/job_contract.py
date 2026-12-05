@@ -328,12 +328,14 @@ def cancel_album(api, owner, key, album_request):
     while time.monotonic() < deadline:
         state, _ = api.request("wait for a partial album", f"{path}/files", key, (200,), quiet=True)
         require(state.get("status") in ("queued", "running"), "album finished before cancellation")
-        if state.get("files"):
+        file = next((item for item in state.get("files", [])
+                     if item.get("content_type") == "audio/flac"), None)
+        if file:
             break
         time.sleep(2)
     else:
-        raise ContractError("album had no file to remove before cancellation")
-    file = urlsplit(state["files"][0]["url"])
+        raise ContractError("album had no FLAC to remove before cancellation")
+    file = urlsplit(file["url"])
     require(file.scheme == "https" and file.netloc == api.host
             and file.path.startswith(f"{path}/files/"), "invalid partial file link")
 
@@ -382,21 +384,26 @@ def verify_partial_album_and_retry(api, owner, key, album_request, full, cancell
     api.request("another download key cannot retry", f"{path}/retry", owner, (404,),
                 method="POST", error="not_found")
     accepted, _ = api.request("retry cancelled tracks", f"{path}/retry", key, (202,), method="POST")
-    require(accepted["id"] == cancelled_id and accepted["finished_at_ms"] is None,
-            "retry did not reopen the same job")
+    require(accepted["id"] == cancelled_id and accepted["finished_at_ms"] is None
+            and all(item["status"] == "queued" for item in accepted["tracks"] + accepted["assets"]),
+            "retry did not reopen all work on the same job")
     retried = poll(api, key, cancelled_id, callback=True)
     verify_rehearsal_receipt(rehearsal, receipt_key, retried)
     files, _ = api.request("list retried files", f"{path}/files", key, (200,))
-    new_files = []
+    by_name = {file["name"]: file for file in files["files"]}
     for before, after in zip(closed["tracks"], retried["tracks"], strict=True):
         require(before["track_id"] == after["track_id"], "retry changed track order")
-        if before["status"] == "done":
-            require(after == before, "retry changed a completed track")
-        else:
-            require(after["status"] == "done" and after["file"], "retry did not recover a track")
-            new_files.append(after["file"])
-    require(new_files and sorted(new_files) == sorted(file["name"] for file in files["files"]),
-            "file listing differs from the recovered tracks")
+        listed = by_name.get(after["file"], {})
+        require(listed.get("content_type") == "audio/flac" and listed.get("bytes") == after["bytes"],
+                "retry did not restore a signed FLAC for each track")
+    for asset in full["assets"]:
+        if asset["status"] == "done":
+            require(asset["file"] in by_name, "retry did not restore an album asset")
+    require(set(by_name) == {item["file"] for item in retried["tracks"] + retried["assets"]
+                             if item["status"] == "done"}
+            and len(files["files"]) == retried["progress"]["files"]
+            and sum(file["bytes"] for file in files["files"]) == retried["progress"]["bytes"],
+            "file listing differs from completed retry progress")
 
 
 def verify_cancellation(api, key, receiver, receipt_key, job_id):
@@ -472,7 +479,8 @@ def verify_rehearsal_receipt(receiver, receipt_key, job):
             summary = obj(callback.get("job"))
             if (item.get("signature_verified") is True and callback.get("event") == "job.finished"
                     and type(callback.get("sent_at")) is int
-                    and all(summary.get(field) == job[field] for field in ("id", "type", "status", "catalog_id"))):
+                    and all(summary.get(field) == job[field]
+                            for field in ("id", "type", "status", "catalog_id", "progress"))):
                 print(f"Rehearsal receipt {receiver.base}{path} signature_verified=true "
                       f"job_status={job['status']} rid={rid}", flush=True)
                 return

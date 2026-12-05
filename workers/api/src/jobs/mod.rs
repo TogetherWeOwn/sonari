@@ -314,13 +314,16 @@ pub(crate) async fn retry(env: &Env, id: &str, caller: &Caller) -> Result<Respon
     let Retried { job, result } = response.ok_or(ApiError::NOT_FOUND)?;
     match result {
         Retry::Started(tracks) => {
-            let tasks: Vec<_> = tracks
+            let mut tasks: Vec<_> = tracks
                 .into_iter()
                 .map(|track| Task::Track {
                     job: id.to_owned(),
                     track,
                 })
                 .collect();
+            if job.assets.iter().any(|asset| !asset.state.terminal()) {
+                tasks.push(Task::Assets { job: id.to_owned() });
+            }
             // The ledger has armed reconciliation if any message fails to enqueue.
             if send(env, &tasks).await.is_err() {
                 console_log!(
