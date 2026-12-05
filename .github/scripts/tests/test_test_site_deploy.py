@@ -253,6 +253,39 @@ class TestSiteDeploy(unittest.TestCase):
         })
         write.assert_called_once_with("POST", "/accounts/account/queues", {"queue_name": dead_letter})
 
+    @patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "account"})
+    @patch.object(deploy.time, "sleep")
+    @patch.object(deploy, "cloudflare_write")
+    @patch.object(deploy, "cloudflare")
+    def test_queue_create_retries_server_errors(self, cloudflare, write, sleep):
+        config = {"queues": {"producers": [{"queue": "site-jobs"}]}}
+        error = deploy.CloudflareServerError("HTTP 500")
+        cloudflare.return_value = []
+        write.side_effect = [error, None]
+        deploy.provision(config)
+        self.assertEqual(write.call_count, 2)
+        sleep.assert_called_once_with(deploy.PROPAGATION_DELAYS[0])
+
+        # A 5xx that still created the queue is not created twice.
+        write.reset_mock(side_effect=True)
+        sleep.reset_mock()
+        write.side_effect = [error]
+        cloudflare.side_effect = [[], [{"queue_name": "site-jobs"}]]
+        deploy.provision(config)
+        write.assert_called_once()
+
+        # Client errors fail at once and persistent 5xx fails after the backoff.
+        for side_effect, calls in ((SystemExit("HTTP 400"), 1),
+                                   (error, len(deploy.PROPAGATION_DELAYS) + 1)):
+            with self.subTest(calls=calls):
+                write.reset_mock(side_effect=True)
+                cloudflare.side_effect = None
+                cloudflare.return_value = []
+                write.side_effect = side_effect
+                with self.assertRaises(SystemExit):
+                    deploy.provision(config)
+                self.assertEqual(write.call_count, calls)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -240,7 +240,7 @@ jobs:
         run: python3 .github/scripts/deploy-worker.py test-site-contract "$TEST_SITE_KEY"
       - name: Delete keyed site and verify inventory
         if: always()
-        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases --delete-key "$TEST_SITE_KEY"
+        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases --allow-storage-leftovers --delete-key "$TEST_SITE_KEY"
 
   deploy:
     name: Deploy reviewed Worker to production

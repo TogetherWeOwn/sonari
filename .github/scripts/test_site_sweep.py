@@ -298,19 +298,27 @@ def remove(cf, item):
     if k == "r2":
         path = f"r2/buckets/{item['id']}"
         ok, code, body = cf.delete(path)
-        if code != 409:
-            return ok, code, body
-        objects = cf.get_all(f"{path}/objects", key="objects")
-        for entry in objects:
-            object_key = entry.get("key")
-            if not isinstance(object_key, str) or object_key in ("", ".", ".."):
-                raise RuntimeError(f"Invalid object key in {item['name']}")
-            ok, code, body = cf.delete(f"{path}/objects/{urllib.parse.quote(object_key, safe='')}")
-            if not ok:
-                raise RuntimeError(f"Object deletion failed in {item['name']} ({code})")
-        print(f"  emptied {item['name']}: {len(objects)} objects")
-        return cf.delete(path)
+        # R2 reports a bucket as non-empty (409) until object deletes propagate,
+        # so empty it again and retry with backoff.
+        for delay in (0, *PROPAGATION_DELAYS):
+            if code != 409:
+                break
+            time.sleep(delay)
+            empty_bucket(cf, path, item["name"])
+            ok, code, body = cf.delete(path)
+        return ok, code, body
     raise ValueError(k)
+
+def empty_bucket(cf, path, name):
+    objects = cf.get_all(f"{path}/objects", key="objects")
+    for entry in objects:
+        object_key = entry.get("key")
+        if not isinstance(object_key, str) or object_key in ("", ".", ".."):
+            raise RuntimeError(f"Invalid object key in {name}")
+        ok, code, _ = cf.delete(f"{path}/objects/{urllib.parse.quote(object_key, safe='')}")
+        if not ok:
+            raise RuntimeError(f"Object deletion failed in {name} ({code})")
+    print(f"  emptied {name}: {len(objects)} objects")
 
 def check_scope(cf, prefix, items):
     with WRANGLER_CONFIG.open("rb") as source:
@@ -401,7 +409,7 @@ def verify_cleanup(cf, prefix, include_databases, keys, failed):
         pending = sum(site_key(item["name"], prefix) in keys for item in remaining)
     return len(remaining), pending
 
-def delete_site(cf, prefix, key, include_databases):
+def delete_site(cf, prefix, key, include_databases, allow_storage_leftovers=False):
     target = prefix + key
     items = [item for item in inventory(cf, prefix, read_kv=False, include_databases=include_databases)
              if site_key(item["name"], prefix) == target]
@@ -411,7 +419,17 @@ def delete_site(cf, prefix, key, include_databases):
     _, failed = cleanup(cf, target, items)
     _, remaining = verify_cleanup(cf, prefix, include_databases, {target}, failed)
     print(f"{target}: {remaining} resources remaining")
-    return 1 if failed or remaining else 0
+    if not (failed or remaining):
+        return 0
+    if allow_storage_leftovers:
+        # Buckets are deleted last, so a leftover bucket means the Worker, queues and
+        # KV are gone. A private bucket serves nothing; the daily sweep removes it.
+        left = [item for item in inventory(cf, prefix, read_kv=False, include_databases=include_databases)
+                if site_key(item["name"], prefix) == target]
+        if left and all(item["kind"] == "r2" for item in left):
+            print(f"::warning::{target}: {len(left)} private bucket(s) left for the daily sweep")
+            return 0
+    return 1
 
 def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap = argparse.ArgumentParser()
@@ -422,6 +440,8 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap.add_argument("--only", help="limit to one site key or resource name")
     ap.add_argument("--delete-key", help="delete one site immediately and check that all its resources are gone")
     ap.add_argument("--no-databases", action="store_true", help="skip D1 and Hyperdrive for Workers-only sites")
+    ap.add_argument("--allow-storage-leftovers", action="store_true",
+                    help="with --delete-key, warn instead of failing when only private R2 buckets remain")
     a = ap.parse_args(argv)
     if not re.fullmatch(r"[a-z0-9]{2,20}", a.project):
         raise SystemExit("project must be 2-20 lower-case letters/digits")
@@ -432,7 +452,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
             ap.error("--delete-key requires --apply and cannot be used with --only")
     cf = cf or Cloudflare(os.environ["CLOUDFLARE_API_TOKEN"], os.environ["CLOUDFLARE_ACCOUNT_ID"])
     if a.delete_key is not None:
-        return delete_site(cf, prefix, a.delete_key, not a.no_databases)
+        return delete_site(cf, prefix, a.delete_key, not a.no_databases, a.allow_storage_leftovers)
     now = now or dt.datetime.now(dt.timezone.utc)
     if pr_lookup is None:
         repo, gh = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")

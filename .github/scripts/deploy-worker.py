@@ -207,6 +207,10 @@ def cloudflare(path, missing_ok=False, missing_code=None):
     return value.get("result")
 
 
+class CloudflareServerError(SystemExit):
+    """A Cloudflare write that failed with HTTP 5xx and may succeed on retry."""
+
+
 def cloudflare_write(method, path, body):
     """Send a JSON write to a Cloudflare API path; anything but success is fatal."""
     label = path.split("?")[0]
@@ -226,8 +230,24 @@ def cloudflare_write(method, path, body):
         codes = [
             error.get("code") for error in (value or {}).get("errors", []) if isinstance(error, dict)
         ]
-        raise SystemExit(f"Cloudflare update failed for {label} (HTTP {status}, codes {codes})")
+        message = f"Cloudflare update failed for {label} (HTTP {status}, codes {codes})"
+        raise (CloudflareServerError if status >= 500 else SystemExit)(message)
     return value.get("result")
+
+
+def create_with_retry(path, body, exists):
+    """POST a create, retrying Cloudflare 5xx with backoff. A 5xx can still have
+    created the resource, so check `exists()` before each retry."""
+    for delay in (*PROPAGATION_DELAYS, None):
+        try:
+            return cloudflare_write("POST", path, body)
+        except CloudflareServerError as error:
+            if delay is None:
+                raise
+            print(f"{error}; retrying in {delay}s")
+        time.sleep(delay)
+        if exists():
+            return None
 
 
 DAY = 86400
@@ -285,8 +305,11 @@ def provision(config, lifecycle=LIFECYCLE):
     for bucket in config.get("r2_buckets", []):
         name = bucket["bucket_name"]
         # Look the bucket up by name: account bucket listings are paginated.
-        if cloudflare(f"{account}/r2/buckets/{name}", missing_ok=True) is None:
-            cloudflare_write("POST", f"{account}/r2/buckets", {"name": name})
+        def bucket_exists(name=name):
+            return cloudflare(f"{account}/r2/buckets/{name}", missing_ok=True) is not None
+
+        if not bucket_exists():
+            create_with_retry(f"{account}/r2/buckets", {"name": name}, bucket_exists)
         lifecycle_path = f"{account}/r2/buckets/{name}/lifecycle"
         cloudflare_write("PUT", lifecycle_path, lifecycle)
         verify_lifecycle(name, lifecycle, cloudflare(lifecycle_path))
@@ -305,19 +328,27 @@ def provision(config, lifecycle=LIFECYCLE):
         if "dead_letter_queue" in entry
     )
     if wanted:
-        names = set()
-        for page in range(1, 101):
-            existing = cloudflare(f"{account}/queues?page={page}&per_page=100") or []
-            if not isinstance(existing, list):
-                raise SystemExit("Cloudflare queue listing is malformed")
-            names |= {queue.get("queue_name") for queue in existing if isinstance(queue, dict)}
-            if len(existing) < 100 or wanted <= names:
-                break
-        else:
-            raise SystemExit("Cloudflare queue listing did not end")
+        names = queue_names(account, wanted)
         for name in sorted(wanted - names):
-            cloudflare_write("POST", f"{account}/queues", {"queue_name": name})
+            create_with_retry(
+                f"{account}/queues",
+                {"queue_name": name},
+                lambda name=name: name in queue_names(account, {name}),
+            )
     print(f"provisioned buckets={len(config.get('r2_buckets', []))} queues={len(wanted)}")
+
+
+def queue_names(account, wanted):
+    """Queue names in the account, stopping early once every wanted name is seen."""
+    names = set()
+    for page in range(1, 101):
+        existing = cloudflare(f"{account}/queues?page={page}&per_page=100") or []
+        if not isinstance(existing, list):
+            raise SystemExit("Cloudflare queue listing is malformed")
+        names |= {queue.get("queue_name") for queue in existing if isinstance(queue, dict)}
+        if len(existing) < 100 or wanted <= names:
+            return names
+    raise SystemExit("Cloudflare queue listing did not end")
 
 
 def zone_id(hostname):

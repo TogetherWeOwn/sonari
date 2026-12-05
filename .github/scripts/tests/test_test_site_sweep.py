@@ -147,6 +147,21 @@ class T(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, [bucket_path, f"{bucket_path}/objects/jobs%2Ffile", bucket_path])
         self.assertIn("0 test resources remaining, 0 due", out)
+    @patch.object(S.time, "sleep")
+    def test_bucket_delete_retries_until_emptying_propagates(self, sleep):
+        cf = FakeCF(r2=[{"name": "ts-sonari-pr5-files", "creation_date": iso(1)}], r2_full={"ts-sonari-pr5-files"})
+        bucket_path = "r2/buckets/ts-sonari-pr5-files"
+        cf.data[f"{bucket_path}/objects"] = []  # listing already empty, delete still 409
+        delete = cf.delete
+        def settle(path):
+            if path == bucket_path and len([p for p in cf.deleted if p == bucket_path]) == 2:
+                cf.r2_full.discard("ts-sonari-pr5-files")
+            return delete(path)
+        cf.delete = settle
+        rc, out = run(cf, "--apply", "--delete-key", "pr5")
+        self.assertEqual(rc, 0)
+        self.assertEqual(cf.deleted, [bucket_path] * 3)
+        self.assertEqual(sleep.call_args_list, [call(0), call(2)])
     def test_only_limits_scope(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)},
                              {"id": "ts-sonari-pr2-api", "created_on": iso(1), "modified_on": iso(1)}])
@@ -355,6 +370,36 @@ class P(unittest.TestCase):
                     domains=[{"id": "d9", "service": "ts-sonari-pr8-api", "hostname": "x.example.com"}])
         rc, out = run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed"})
         self.assertEqual(rc, 0); self.assertNotIn("workers/domains/d9", cf.deleted)
+
+class StorageLeftovers(unittest.TestCase):
+    def site(self, **extra):
+        cf = FakeCF(r2=[{"name": "ts-sonari-pr5-files", "creation_date": iso(1)}],
+                    r2_full={"ts-sonari-pr5-files"}, **extra)
+        cf.data["r2/buckets/ts-sonari-pr5-files/objects"] = []
+        return cf
+
+    @patch.object(S.time, "sleep")
+    def test_stuck_bucket_fails_by_default(self, sleep):
+        rc, out = run(self.site(), "--apply", "--delete-key", "pr5")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("::warning::", out)
+
+    @patch.object(S.time, "sleep")
+    def test_only_private_buckets_left_is_a_warning(self, sleep):
+        cf = self.site(scripts=[{"id": "ts-sonari-pr5-api", "created_on": iso(1)}])
+        rc, out = run(cf, "--apply", "--allow-storage-leftovers", "--delete-key", "pr5")
+        self.assertEqual(rc, 0)
+        self.assertIn("deleted worker ts-sonari-pr5-api", out)
+        self.assertIn("::warning::ts-sonari-pr5: 1 private bucket(s) left for the daily sweep", out)
+
+    @patch.object(S.time, "sleep")
+    def test_leftover_worker_still_fails(self, sleep):
+        cf = self.site(scripts=[{"id": "ts-sonari-pr5-api", "created_on": iso(1)}])
+        cf.failures.add("workers/scripts/ts-sonari-pr5-api?force=true")
+        rc, out = run(cf, "--apply", "--allow-storage-leftovers", "--delete-key", "pr5")
+        self.assertEqual(rc, 1)
+        self.assertNotIn("::warning::", out)
+
 
 if __name__ == "__main__":
     unittest.main()
