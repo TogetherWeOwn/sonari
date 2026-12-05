@@ -532,11 +532,17 @@ impl Resource {
             serde_json::from_str(body).map(normalize)
         }
         match self {
-            Self::Search(kind) => from(body, |search: upstream::Search| match kind {
-                Kind::Album => search.albums.as_ref().map(|results| page(results, album)),
-                Kind::Track => search.tracks.as_ref().map(|results| page(results, track)),
-                Kind::Artist => search.artists.as_ref().map(|results| page(results, artist)),
-                Kind::Playlist => search.playlists.as_ref().map(|results| {
+            Self::Search(Kind::Album) => from(body, |search: upstream::AlbumSearch| {
+                search.albums.as_ref().map(|results| page(results, album))
+            }),
+            Self::Search(Kind::Track) => from(body, |search: upstream::TrackSearch| {
+                search.tracks.as_ref().map(|results| page(results, track))
+            }),
+            Self::Search(Kind::Artist) => from(body, |search: upstream::ArtistSearch| {
+                search.artists.as_ref().map(|results| page(results, artist))
+            }),
+            Self::Search(Kind::Playlist) => from(body, |search: upstream::PlaylistSearch| {
+                search.playlists.as_ref().map(|results| {
                     let mut page = filter_page(results, |entry| {
                         (public(entry) == Some(true)).then(|| playlist(entry))
                     });
@@ -544,9 +550,9 @@ impl Resource {
                     // total could reveal that a hidden match exists.
                     page["total"] = Value::Null;
                     page
-                }),
-                _ => None,
+                })
             }),
+            Self::Search(Kind::Label | Kind::Genre) => Ok(None),
             Self::Entity(Kind::Album) => from(body, |value| Some(album(&value))),
             Self::Entity(Kind::Track) => from(body, |value| Some(track(&value))),
             Self::Entity(Kind::Artist) => from(body, |value| Some(artist(&value))),

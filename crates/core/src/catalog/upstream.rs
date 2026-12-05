@@ -56,14 +56,37 @@ pub struct Page<T> {
     pub limit: Option<u64>,
 }
 
+// One search response carries every section. Each view reads one section and
+// lets serde skip the others without building them.
+
 #[derive(Deserialize)]
-pub struct Search {
+pub struct AlbumSearch {
     pub albums: Option<Page<Album>>,
+}
+
+#[derive(Deserialize)]
+pub struct TrackSearch {
     pub tracks: Option<Page<Track>>,
+}
+
+#[derive(Deserialize)]
+pub struct ArtistSearch {
     pub artists: Option<Page<Artist>>,
+}
+
+#[derive(Deserialize)]
+pub struct PlaylistSearch {
     pub playlists: Option<Page<Playlist>>,
+}
+
+#[derive(Deserialize)]
+pub struct StorySearch {
     #[serde(default, deserialize_with = "lenient")]
     pub stories: Option<Page<Story>>,
+}
+
+#[derive(Deserialize)]
+pub struct PopularSearch {
     #[serde(default, deserialize_with = "lenient")]
     pub most_popular: Option<Page<Popular>>,
 }
