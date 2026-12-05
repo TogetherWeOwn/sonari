@@ -35,8 +35,8 @@ pub(crate) struct TrackFile {
 
 enum Reply {
     File(TrackFile),
-    FormatRestricted(String),
-    Restricted(String),
+    FormatRestricted,
+    Restricted,
     RejectedApp,
 }
 
@@ -102,20 +102,15 @@ async fn resolve_quality(
         .iter()
         .position(|&format| format == quality)
         .ok_or(ApiError::INVALID_QUALITY)?;
-    let mut error = ApiError::UPSTREAM;
     for &format in &FORMATS[start..] {
         match send(format).await? {
             Reply::File(file) => return Ok(file),
-            Reply::FormatRestricted(reason) => error = restricted(reason),
-            Reply::Restricted(reason) => return Err(restricted(reason)),
+            Reply::FormatRestricted => {}
+            Reply::Restricted => return Err(ApiError::TRACK_RESTRICTED),
             Reply::RejectedApp => return Err(ApiError::CREDENTIALS),
         }
     }
-    Err(error)
-}
-
-fn restricted(reason: String) -> ApiError {
-    ApiError::TRACK_RESTRICTED.with_restriction(reason)
+    Err(ApiError::TRACK_RESTRICTED)
 }
 
 fn secret(env: &Env, name: &str) -> Option<Redacted> {
@@ -275,14 +270,10 @@ fn interpret(
     }
 
     let restrictions = restriction_codes(body, sensitive);
-    if let Some(reason) = restrictions
-        .iter()
-        .find(|code| !is_format_restriction(code))
+    if restrictions.iter().any(|code| !is_format_restriction(code))
+        || (status == 200 && body["sample"] == true)
     {
-        return Ok(Reply::Restricted(reason.clone()));
-    }
-    if status == 200 && body["sample"] == true {
-        return Ok(Reply::Restricted("TrackNotStreamable".into()));
+        return Ok(Reply::Restricted);
     }
     if status == 200 {
         let format = body["format_id"]
@@ -302,8 +293,8 @@ fn interpret(
             }));
         }
     }
-    if let Some(reason) = restrictions.into_iter().next() {
-        return Ok(Reply::FormatRestricted(reason));
+    if !restrictions.is_empty() {
+        return Ok(Reply::FormatRestricted);
     }
     if status == 404 {
         return Err(ApiError::NOT_FOUND);
@@ -511,7 +502,7 @@ mod tests {
         let Err(error) = result else {
             panic!("expected a format restriction")
         };
-        assert_eq!(error.restriction(), Some("TrackRestrictedByFormat"));
+        assert_eq!(error.code(), "track_restricted");
     }
 
     #[test]
@@ -533,7 +524,7 @@ mod tests {
             panic!("expected a territory restriction")
         };
         assert_eq!(error.status(), 403);
-        assert_eq!(error.restriction(), Some("TrackRestrictedByTerritory"));
+        assert_eq!(error.code(), "track_restricted");
     }
 
     #[test]

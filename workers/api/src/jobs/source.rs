@@ -38,7 +38,7 @@ impl SourceError {
 
     pub fn from_upstream(error: ApiError) -> Self {
         // The API's static code is the only value that crosses into the job ledger.
-        // Restrictions, missing tracks and an expired sign-in cannot recover by retry.
+        // Job retries have their own policy. Keep only the explicit upstream hint.
         Self {
             code: error.code(),
             retryable: matches!(error.status(), 408 | 429 | 500..=599)
@@ -128,17 +128,11 @@ mod tests {
             (ApiError::NOT_FOUND, false),
             (ApiError::SESSION_EXPIRED, false),
         ] {
-            let secret = "https://file.example/audio?signature=secret";
             let code = api_error.code();
-            let error = SourceError::from_upstream(
-                api_error
-                    .with_restriction(secret.to_owned())
-                    .with_retry_after(999),
-            );
+            let error = SourceError::from_upstream(api_error.with_retry_after(999));
             assert_eq!(error.code, code);
             assert_eq!(error.retryable, retryable);
             assert_eq!(error.retry_after, 300);
-            assert!(!format!("{error:?}").contains(secret));
         }
     }
 }

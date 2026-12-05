@@ -111,7 +111,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let path = req.path();
     let route = Route::from_path(&path);
     let mut log = RequestLog {
-        request_id: request_id(&req)?,
+        request_id: request_id(&req),
         version: env.var("DEPLOY_COMMIT").ok().map(|value| value.to_string()),
         ..RequestLog::default()
     };
@@ -124,30 +124,33 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         };
         keys::record_request(&env, &ctx, hash, started, traffic, &log);
     }
-    let (mut response, error) = match result {
-        Ok(response) => (response, None),
-        Err(error) => {
-            let mut response = error.response(&log.request_id)?;
-            if matches!(route, Route::JobFile(..)) && req.inner().method() == "HEAD" {
-                response.headers_mut().set("X-Error-Code", error.code())?;
-            }
-            (response, Some(error.code()))
-        }
-    };
-    if response.status_code() == 405 {
-        response
-            .headers_mut()
-            .set("Allow", &route.methods().join(", "))?;
-    }
     let cache_control = if matches!(route, Route::JobFile(..)) {
         "private, no-store, no-transform"
     } else {
         "private, no-store"
     };
-    response.headers_mut().set("Cache-Control", cache_control)?;
-    response
-        .headers_mut()
-        .set("X-Request-Id", &log.request_id)?;
+    let head = req.inner().method() == "HEAD";
+    let decorate = |mut response: Response| -> Result<Response> {
+        response.headers_mut().set("Cache-Control", cache_control)?;
+        response
+            .headers_mut()
+            .set("X-Request-Id", &log.request_id)?;
+        Ok(response)
+    };
+    let render_error = |error: ApiError| {
+        let response = error.response(&log.request_id, head, route.methods())?;
+        decorate(response).map(|response| (response, Some(error.code())))
+    };
+    let (response, error) = match result {
+        Ok(response) if (400..600).contains(&response.status_code()) => {
+            // Only ApiError carries public failure codes. Do not pass through a
+            // raw error response from a handler, cache, or binding.
+            render_error(ApiError::INTERNAL)
+        }
+        Ok(response) => decorate(response).map(|response| (response, None)),
+        Err(error) => render_error(error),
+    }
+    .or_else(|_| render_error(ApiError::INTERNAL))?;
     log.duration_ms = now_ms().saturating_sub(started);
     let mut entry = log.entry(route, response.status_code(), error);
     entry["cost"] = activity.fields();
@@ -700,7 +703,7 @@ pub(crate) fn random_id() -> Result<String> {
     Ok(global.crypto()?.random_uuid())
 }
 
-fn request_id(req: &Request) -> Result<String> {
+fn request_id(req: &Request) -> String {
     if let Some(ray) = req.headers().get("cf-ray").ok().flatten().filter(|ray| {
         !ray.is_empty()
             && ray.len() <= 128
@@ -708,9 +711,12 @@ fn request_id(req: &Request) -> Result<String> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     }) {
-        return Ok(ray);
+        return ray;
     }
-    random_id()
+    random_id().unwrap_or_else(|_| {
+        // Correlation only. The cryptographic ID generator can fail separately.
+        format!("{:x}-{:x}", now_ms(), js_sys::Math::random().to_bits())
+    })
 }
 
 #[cfg(test)]
@@ -727,7 +733,7 @@ mod tests {
         };
         let error = ApiError::UNAUTHORIZED;
         let entry = log.entry(Route::Unknown, error.status(), Some(error.code()));
-        assert_eq!(error.body(&log.request_id)["request_id"], "abc123");
+        assert_eq!(error.body(&log.request_id)["error"]["request_id"], "abc123");
         assert_eq!(entry["request_id"], "abc123");
         assert_eq!(entry["version"], "example-commit");
         assert_eq!(entry["duration_ms"], 12);

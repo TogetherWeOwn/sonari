@@ -55,10 +55,10 @@ pub(super) async fn scheduled(env: &Env, scheduled_at_ms: u64) {
 pub(super) async fn prepare(env: &Env) -> Result<Response, ApiError> {
     let key = prepare_key(env).await?;
     let report = run(env, None, async { Ok(key) }).await;
-    let status = if report["ok"] == true { 200 } else { 503 };
-    Response::from_json(&report)
-        .map(|response| response.with_status(status))
-        .map_err(|_| ApiError::INTERNAL)
+    if report["ok"] != true {
+        return Err(ApiError::CANARY_RESPONSE_MISMATCH);
+    }
+    Response::from_json(&report).map_err(|_| ApiError::INTERNAL)
 }
 
 async fn prepare_key(env: &Env) -> Result<String, ApiError> {

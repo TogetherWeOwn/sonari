@@ -3,11 +3,36 @@
   "info": {
     "title": "Catalog API",
     "version": "1.0.0",
-    "description": "Private catalog and download API. Send a bearer key in Authorization. Operations marked any-key accept any active key. Catalog operations require catalog scope, download operations require download scope, and owner operations require the owner key. Each response carries X-Request-Id for troubleshooting. For JSON failures, branch on the stable error code and use request_id for support. The x-error-codes catalog lists the HTTP statuses and meaning for each code. The rate limit is 60 requests per key per minute at each Cloudflare location. Catalog reads that serve an expired cache entry while refreshing it include X-Catalog-Cache with the value stale."
+    "description": "Private catalog and download API. Send a bearer key in Authorization. Operations marked any-key accept any active key. Catalog operations require catalog scope, download operations require download scope, and owner operations require the owner key. Branch on error.code and use error.request_id or X-Request-Id for support. The x-error-codes catalog lists the HTTP statuses, meaning and retryable flag for each code. Retryable means the same request may succeed later. Worker responses with HTTP 429 or 503 include Retry-After in seconds. HEAD errors have no body and use X-Error-Code and X-Request-Id. An unknown path returns 401 without a catalog key or 404 with one. An unsupported method returns 405 and Allow after the applicable authorization check. Cloudflare errors generated outside the Worker and errors after streaming starts are outside this HTTP contract. The rate limit is 60 requests per key per minute at each Cloudflare location. Catalog reads that serve an expired cache entry while refreshing it include X-Catalog-Cache with the value stale."
   },
   "servers": [{"url": "/"}],
   "security": [{"bearerAuth": []}],
   "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Check the Worker and deployed commit",
+        "x-access": "public",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The Worker is available.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {
+              "type": "object",
+              "properties": {
+                "ok": {"const": true},
+                "name": {"type": "string"},
+                "commit": {"type": ["string", "null"]}
+              },
+              "required": ["ok", "name", "commit"]
+            }}}
+          },
+          "405": {"$ref": "#/components/responses/Error405"},
+          "500": {"$ref": "#/components/responses/Error500"}
+        }
+      }
+    },
     "/v1/albums/{id}": {
       "get": {
         "operationId": "getAlbum",
@@ -516,14 +541,15 @@
           "405": {"$ref": "#/components/responses/Error405"},
           "410": {"$ref": "#/components/responses/Error410"},
           "416": {
-            "description": "Unsatisfiable single byte range. The body is empty.",
+            "description": "The requested byte range does not overlap the file.",
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
               "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
               "ETag": {"$ref": "#/components/headers/JobFileETag"},
               "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
               "Content-Range": {"$ref": "#/components/headers/JobFileRange"}
-            }
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
           },
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
@@ -596,7 +622,7 @@
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
               "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"},
-              "Retry-After": {"description": "Seconds before retrying.", "schema": {"const": 60}}
+              "Retry-After": {"$ref": "#/components/headers/RateLimitRetryAfter"}
             }
           },
           "500": {
@@ -610,7 +636,8 @@
             "description": "Job ledger or storage unavailable.",
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"}
+              "X-Error-Code": {"$ref": "#/components/headers/JobFileErrorCode"},
+              "Retry-After": {"$ref": "#/components/headers/UnavailableRetryAfter"}
             }
           }
         }
@@ -1091,6 +1118,7 @@
       "post": {
         "operationId": "runSmokeCanary",
         "summary": "Provision and run the fixture-based smoke checks",
+        "description": "Failed checks return a 503 error. Individual check outcomes are recorded in the Worker logs.",
         "x-access": "owner",
         "responses": {
           "200": {
@@ -1102,14 +1130,7 @@
           "405": {"$ref": "#/components/responses/Error405"},
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
-          "503": {
-            "description": "A fixture could not be provisioned or a smoke check failed.",
-            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
-            "content": {"application/json": {"schema": {"anyOf": [
-              {"$ref": "#/components/schemas/ApiError"},
-              {"$ref": "#/components/schemas/SmokeCanaryReport"}
-            ]}}}
-          }
+          "503": {"$ref": "#/components/responses/Error503"}
         }
       }
     },
@@ -1533,6 +1554,16 @@
         "description": "When present, the number of seconds to wait before retrying an upstream failure or cooldown.",
         "schema": {"type": "integer", "minimum": 1}
       },
+      "RateLimitRetryAfter": {
+        "description": "Seconds before retrying the rate-limited request.",
+        "required": true,
+        "schema": {"const": 60}
+      },
+      "UnavailableRetryAfter": {
+        "description": "Seconds to wait before any further attempt.",
+        "required": true,
+        "schema": {"type": "integer", "minimum": 1}
+      },
       "JobFileAcceptRanges": {
         "description": "Supported range unit.",
         "schema": {"const": "bytes"}
@@ -1626,7 +1657,7 @@
         "description": "The request budget or per-key job cap has been reached.",
         "headers": {
           "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-          "Retry-After": {"description": "Seconds before retrying.", "schema": {"const": 60}}
+          "Retry-After": {"$ref": "#/components/headers/RateLimitRetryAfter"}
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
@@ -1647,7 +1678,7 @@
         "description": "A supporting service or transfer slot is temporarily unavailable.",
         "headers": {
           "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
-          "Retry-After": {"$ref": "#/components/headers/UpstreamRetryAfter"}
+          "Retry-After": {"$ref": "#/components/headers/UnavailableRetryAfter"}
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       }
@@ -1757,94 +1788,109 @@
       },
       "ApiError": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "error": {
-            "type": "string",
-            "enum": [
-              "album_has_no_tracks",
-              "album_too_large",
-              "body_too_large",
-              "callback_not_redeliverable",
-              "callback_secret_not_configured",
-              "callback_url_not_allowed",
-              "canary_key_unavailable",
-              "canary_response_mismatch",
-              "canary_storage_unavailable",
-              "cannot_revoke_current_owner",
-              "duplicate_query_parameter",
-              "file_unavailable",
-              "files_expired",
-              "forbidden",
-              "idempotency_conflict",
-              "internal_error",
-              "invalid_callback_url",
-              "invalid_catalog_url",
-              "invalid_duration",
-              "invalid_explicit",
-              "invalid_featured_type",
-              "invalid_idempotency_key",
-              "invalid_identifier",
-              "invalid_isrc",
-              "invalid_job_type",
-              "invalid_json",
-              "invalid_key_id",
-              "invalid_key_label",
-              "invalid_library_type",
-              "invalid_match_query",
-              "invalid_max_retries",
-              "invalid_overlap",
-              "invalid_pagination",
-              "invalid_quality",
-              "invalid_request_url",
-              "invalid_search_query",
-              "invalid_search_type",
-              "invalid_upc",
-              "invalid_usage_range",
-              "invalid_usage_selector",
-              "job_ledger_unavailable",
-              "jobs_in_flight_limit",
-              "key_not_found",
-              "key_registry_unavailable",
-              "key_rotation_in_progress",
-              "length_required",
-              "link_invalid_or_expired",
-              "method_not_allowed",
-              "not_found",
-              "playlist_has_no_tracks",
-              "playlist_pagination_invalid",
-              "playlist_too_large",
-              "playlist_track_unavailable",
-              "query_too_long",
-              "queue_unavailable",
-              "rate_limit_exceeded",
-              "rate_limit_unavailable",
-              "session_expired",
-              "session_unavailable",
-              "session_unconfigured",
-              "session_upstream_error",
-              "session_upstream_rate_limited",
-              "storage_unavailable",
-              "track_restricted",
-              "track_unavailable",
-              "transfers_busy",
-              "unauthorized",
-              "unknown_field",
-              "unsupported_file",
-              "upstream_authentication_required",
-              "upstream_catalog_timeout",
-              "upstream_circuit_open",
-              "upstream_credentials_unavailable",
-              "upstream_error",
-              "upstream_rate_limited",
-              "upstream_rejected_query",
-              "upstream_timeout",
-              "upstream_unavailable"
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "album_has_no_tracks",
+                  "album_too_large",
+                  "body_too_large",
+                  "callback_not_redeliverable",
+                  "callback_url_not_allowed",
+                  "canary_key_unavailable",
+                  "canary_response_mismatch",
+                  "canary_storage_unavailable",
+                  "duplicate_query_parameter",
+                  "file_unavailable",
+                  "files_expired",
+                  "forbidden",
+                  "internal_error",
+                  "invalid_callback_url",
+                  "invalid_catalog_url",
+                  "invalid_duration",
+                  "invalid_explicit",
+                  "invalid_featured_type",
+                  "invalid_identifier",
+                  "invalid_isrc",
+                  "invalid_job_type",
+                  "invalid_json",
+                  "invalid_library_type",
+                  "invalid_match_query",
+                  "invalid_max_retries",
+                  "invalid_pagination",
+                  "invalid_quality",
+                  "invalid_request_url",
+                  "invalid_search_query",
+                  "invalid_search_type",
+                  "invalid_upc",
+                  "invalid_usage_range",
+                  "invalid_usage_selector",
+                  "job_ledger_unavailable",
+                  "jobs_in_flight_limit",
+                  "length_required",
+                  "link_invalid_or_expired",
+                  "method_not_allowed",
+                  "not_found",
+                  "playlist_has_no_tracks",
+                  "playlist_pagination_invalid",
+                  "playlist_too_large",
+                  "playlist_track_unavailable",
+                  "query_too_long",
+                  "queue_unavailable",
+                  "range_not_satisfiable",
+                  "rate_limit_exceeded",
+                  "rate_limit_unavailable",
+                  "session_expired",
+                  "session_unavailable",
+                  "session_unconfigured",
+                  "session_upstream_error",
+                  "session_upstream_rate_limited",
+                  "storage_unavailable",
+                  "track_restricted",
+                  "track_unavailable",
+                  "transfers_busy",
+                  "unauthorized",
+                  "unknown_field",
+                  "unsupported_file",
+                  "upstream_authentication_required",
+                  "upstream_catalog_timeout",
+                  "upstream_circuit_open",
+                  "upstream_credentials_unavailable",
+                  "upstream_error",
+                  "upstream_rate_limited",
+                  "upstream_rejected_query",
+                  "upstream_timeout",
+                  "upstream_unavailable"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1
+              },
+              "retryable": {
+                "type": "boolean"
+              },
+              "request_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "retryable",
+              "request_id"
             ]
-          },
-          "request_id": {"type": "string"},
-          "restriction": {"type": "string"}
+          }
         },
-        "required": ["error", "request_id"]
+        "required": [
+          "error"
+        ]
       },
       "Artist": {
         "type": "object",
@@ -2832,143 +2878,164 @@
     }
   },
   "x-error-codes": {
-    "album_has_no_tracks": {"statuses": [422], "meaning": "The catalog album contains no usable tracks for a job."},
-    "album_too_large": {"statuses": [422], "meaning": "The album is over the 200-track limit or its track list is incomplete."},
-    "body_too_large": {"statuses": [413], "meaning": "The request exceeds the maximum body size for the route."},
-    "callback_not_redeliverable": {"statuses": [409], "meaning": "The job has no callback URL or its callback is not in a failed state."},
-    "callback_secret_not_configured": {"statuses": [404], "meaning": "This policy has no configured callback signing secret and allowlisted URL."},
+    "album_has_no_tracks": {"statuses": [422], "meaning": "The catalog album contains no usable tracks for a job.", "retryable": false},
+    "album_too_large": {"statuses": [422], "meaning": "The album is over the 200-track limit or its track list is incomplete.", "retryable": false},
+    "body_too_large": {"statuses": [413], "meaning": "The request exceeds the maximum body size for the route.", "retryable": false},
+    "callback_not_redeliverable": {"statuses": [409], "meaning": "The job has no callback URL or its callback is not in a failed state.", "retryable": false},
+    "callback_secret_not_configured": {"statuses": [404], "meaning": "This policy has no configured callback signing secret and allowlisted URL.", "retryable": false},
     "callback_url_not_allowed": {
       "statuses": [400, 403],
-      "meaning": "The callback URL is outside the key's configured allowlist. Job creation returns 400 and redelivery returns 403."
+      "meaning": "The callback URL is outside the key's configured allowlist. Job creation returns 400 and redelivery returns 403.",
+      "retryable": false
     },
-    "canary_key_unavailable": {"statuses": [503], "meaning": "The dedicated canary credential is unavailable, revoked or invalid."},
-    "canary_response_mismatch": {"statuses": [503], "meaning": "A smoke check did not match its fixture or expected result."},
-    "canary_storage_unavailable": {"statuses": [503], "meaning": "A canary fixture could not be stored or read."},
-    "cannot_revoke_current_owner": {"statuses": [409], "meaning": "Rotate the current owner credential before revoking it."},
-    "duplicate_query_parameter": {"statuses": [400], "meaning": "A query parameter name appears more than once."},
-    "file_unavailable": {"statuses": [502], "meaning": "The upstream file host did not provide the requested audio."},
+    "canary_key_unavailable": {"statuses": [503], "meaning": "The dedicated canary credential is unavailable, revoked or invalid.", "retryable": false},
+    "canary_response_mismatch": {"statuses": [503], "meaning": "A smoke check did not match its fixture or expected result.", "retryable": false},
+    "canary_storage_unavailable": {"statuses": [503], "meaning": "A canary fixture could not be stored or read.", "retryable": true},
+    "cannot_revoke_current_owner": {"statuses": [409], "meaning": "Rotate the current owner credential before revoking it.", "retryable": false},
+    "duplicate_query_parameter": {"statuses": [400], "meaning": "A query parameter name appears more than once.", "retryable": false},
+    "file_unavailable": {"statuses": [502], "meaning": "The upstream file host did not provide the requested audio.", "retryable": true},
     "files_expired": {
       "statuses": [410],
-      "meaning": "At least one file recorded for this job is no longer in storage. Create a new job to download it again."
+      "meaning": "At least one file recorded for this job is no longer in storage. Create a new job to download it again.",
+      "retryable": false
     },
     "forbidden": {
       "statuses": [403],
-      "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation. Callback redelivery also returns this code when the caller cannot see the job."
+      "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation. Callback redelivery also returns this code when the caller cannot see the job.",
+      "retryable": false
     },
-    "idempotency_conflict": {"statuses": [409], "meaning": "The same idempotency key was reused with a different overlap."},
-    "internal_error": {"statuses": [500], "meaning": "The Worker could not complete the request due to an internal failure."},
-    "invalid_callback_url": {"statuses": [400], "meaning": "The callback URL is neither a string nor null."},
+    "idempotency_conflict": {"statuses": [409], "meaning": "The same idempotency key was reused with a different overlap.", "retryable": false},
+    "internal_error": {"statuses": [500], "meaning": "The Worker could not complete the request due to an internal failure.", "retryable": false},
+    "invalid_callback_url": {"statuses": [400], "meaning": "The callback URL is neither a string nor null.", "retryable": false},
     "invalid_catalog_url": {
       "statuses": [400],
-      "meaning": "The URL does not identify a supported item on an accepted catalog host."
+      "meaning": "The URL does not identify a supported item on an accepted catalog host.",
+      "retryable": false
     },
-    "invalid_duration": {"statuses": [400], "meaning": "Match duration must be a positive integer in seconds."},
-    "invalid_explicit": {"statuses": [400], "meaning": "The match explicit preference must be true or false."},
-    "invalid_featured_type": {"statuses": [400], "meaning": "The featured collection type is unsupported for this route."},
-    "invalid_idempotency_key": {"statuses": [400], "meaning": "Send 32 cryptographically random bytes as lowercase hex in Idempotency-Key."},
+    "invalid_duration": {"statuses": [400], "meaning": "Match duration must be a positive integer in seconds.", "retryable": false},
+    "invalid_explicit": {"statuses": [400], "meaning": "The match explicit preference must be true or false.", "retryable": false},
+    "invalid_featured_type": {"statuses": [400], "meaning": "The featured collection type is unsupported for this route.", "retryable": false},
+    "invalid_idempotency_key": {"statuses": [400], "meaning": "Send 32 cryptographically random bytes as lowercase hex in Idempotency-Key.", "retryable": false},
     "invalid_identifier": {
       "statuses": [400],
-      "meaning": "An identifier or identifier-like filter has an invalid value for this route."
+      "meaning": "An identifier or identifier-like filter has an invalid value for this route.",
+      "retryable": false
     },
-    "invalid_isrc": {"statuses": [400], "meaning": "The value is not a valid ISRC."},
-    "invalid_job_type": {"statuses": [400], "meaning": "Job type must be track, album or playlist."},
-    "invalid_json": {"statuses": [400], "meaning": "The request could not be read as the expected JSON object."},
-    "invalid_key_id": {"statuses": [400], "meaning": "The credential ID must be the 64 lowercase hex characters returned by inventory."},
-    "invalid_key_label": {"statuses": [400], "meaning": "The callback policy label must be between 1 and 64 UTF-8 bytes."},
-    "invalid_library_type": {"statuses": [400], "meaning": "The requested library filter is unsupported for this route."},
+    "invalid_isrc": {"statuses": [400], "meaning": "The value is not a valid ISRC.", "retryable": false},
+    "invalid_job_type": {"statuses": [400], "meaning": "Job type must be track, album or playlist.", "retryable": false},
+    "invalid_json": {"statuses": [400], "meaning": "The request could not be read as the expected JSON object.", "retryable": false},
+    "invalid_key_id": {"statuses": [400], "meaning": "The credential ID must be the 64 lowercase hex characters returned by inventory.", "retryable": false},
+    "invalid_key_label": {"statuses": [400], "meaning": "The callback policy label must be between 1 and 64 UTF-8 bytes.", "retryable": false},
+    "invalid_library_type": {"statuses": [400], "meaning": "The requested library filter is unsupported for this route.", "retryable": false},
     "invalid_match_query": {
       "statuses": [400],
-      "meaning": "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together."
+      "meaning": "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together.",
+      "retryable": false
     },
-    "invalid_max_retries": {"statuses": [400], "meaning": "The job retry ceiling must be an integer from zero through six."},
-    "invalid_overlap": {"statuses": [400], "meaning": "The overlap must be between 60 and 86,400 seconds for owner keys or 0 and 86,400 for callback secrets."},
+    "invalid_max_retries": {"statuses": [400], "meaning": "The job retry ceiling must be an integer from zero through six.", "retryable": false},
+    "invalid_overlap": {"statuses": [400], "meaning": "The overlap must be between 60 and 86,400 seconds for owner keys or 0 and 86,400 for callback secrets.", "retryable": false},
     "invalid_pagination": {
       "statuses": [400],
-      "meaning": "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed."
+      "meaning": "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed.",
+      "retryable": false
     },
-    "invalid_quality": {"statuses": [400], "meaning": "The requested quality must be one of 27, 7, 6 or 5."},
-    "invalid_request_url": {"statuses": [400], "meaning": "The Worker could not parse the request URL."},
+    "invalid_quality": {"statuses": [400], "meaning": "The requested quality must be one of 27, 7, 6 or 5.", "retryable": false},
+    "invalid_request_url": {"statuses": [400], "meaning": "The Worker could not parse the request URL.", "retryable": false},
     "invalid_search_query": {
       "statuses": [400],
-      "meaning": "A search term is missing, blank or exceeds the endpoint's length limit."
+      "meaning": "A search term is missing, blank or exceeds the endpoint's length limit.",
+      "retryable": false
     },
-    "invalid_search_type": {"statuses": [400], "meaning": "The requested search result type is not supported."},
-    "invalid_upc": {"statuses": [400], "meaning": "The value is not a supported UPC, EAN or GTIN."},
-    "invalid_usage_range": {"statuses": [400], "meaning": "Usage dates must be ordered YYYY-MM-DD values in the retained UTC window."},
-    "invalid_usage_selector": {"statuses": [400], "meaning": "Use true or false for all, and omit key when all is true."},
-    "job_ledger_unavailable": {"statuses": [503], "meaning": "The Worker could not access the job ledger."},
-    "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs."},
-    "key_not_found": {"statuses": [404], "meaning": "No credential or eligible callback policy matches the supplied ID or label."},
-    "key_registry_unavailable": {"statuses": [503], "meaning": "The Worker could not check or update the credential registry."},
-    "key_rotation_in_progress": {"statuses": [409], "meaning": "The previous credential is still in its overlap window."},
-    "length_required": {"statuses": [411], "meaning": "A valid Content-Length header is required for this request."},
+    "invalid_search_type": {"statuses": [400], "meaning": "The requested search result type is not supported.", "retryable": false},
+    "invalid_upc": {"statuses": [400], "meaning": "The value is not a supported UPC, EAN or GTIN.", "retryable": false},
+    "invalid_usage_range": {"statuses": [400], "meaning": "Usage dates must be ordered YYYY-MM-DD values in the retained UTC window.", "retryable": false},
+    "invalid_usage_selector": {"statuses": [400], "meaning": "Use true or false for all, and omit key when all is true.", "retryable": false},
+    "job_ledger_unavailable": {"statuses": [503], "meaning": "The Worker could not access the job ledger.", "retryable": true},
+    "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs.", "retryable": true},
+    "key_not_found": {"statuses": [404], "meaning": "No credential or eligible callback policy matches the supplied ID or label.", "retryable": false},
+    "key_registry_unavailable": {"statuses": [503], "meaning": "The Worker could not check or update the credential registry.", "retryable": true},
+    "key_rotation_in_progress": {"statuses": [409], "meaning": "The previous credential is still in its overlap window.", "retryable": false},
+    "length_required": {"statuses": [411], "meaning": "A valid Content-Length header is required for this request.", "retryable": false},
     "link_invalid_or_expired": {
       "statuses": [403],
-      "meaning": "The proof for a stored-file GET or HEAD is missing, expired, or invalid for the current key and file. GET provides this code in its error body. HEAD returns status 403 and provides this code in X-Error-Code."
+      "meaning": "The proof for a stored-file GET or HEAD is missing, expired, or invalid for the current key and file. GET provides this code in its error body. HEAD returns status 403 and provides this code in X-Error-Code.",
+      "retryable": false
     },
-    "method_not_allowed": {"statuses": [405], "meaning": "The method is unsupported for the route. Read the Allow header."},
+    "method_not_allowed": {"statuses": [405], "meaning": "The method is unsupported for the route. Read the Allow header.", "retryable": false},
     "not_found": {
       "statuses": [404],
-      "meaning": "The route, upstream resource or caller-owned job or file could not be found or is not visible to this key."
+      "meaning": "The route, upstream resource or caller-owned job or file could not be found or is not visible to this key.",
+      "retryable": false
     },
-    "playlist_has_no_tracks": {"statuses": [422], "meaning": "The playlist has no usable tracks for a job."},
+    "playlist_has_no_tracks": {"statuses": [422], "meaning": "The playlist has no usable tracks for a job.", "retryable": false},
     "playlist_pagination_invalid": {
       "statuses": [502],
-      "meaning": "The upstream playlist pages were inconsistent and a complete playlist could not be built."
+      "meaning": "The upstream playlist pages were inconsistent and a complete playlist could not be built.",
+      "retryable": false
     },
-    "playlist_too_large": {"statuses": [422], "meaning": "The playlist exceeds the 200-track job limit."},
-    "playlist_track_unavailable": {"statuses": [422], "meaning": "At least one playlist entry lacks a usable track identifier."},
-    "query_too_long": {"statuses": [400], "meaning": "The encoded query string exceeds 4,096 bytes."},
-    "queue_unavailable": {"statuses": [503], "meaning": "The job could not be queued for processing."},
+    "playlist_too_large": {"statuses": [422], "meaning": "The playlist exceeds the 200-track job limit.", "retryable": false},
+    "playlist_track_unavailable": {"statuses": [422], "meaning": "At least one playlist entry lacks a usable track identifier.", "retryable": false},
+    "query_too_long": {"statuses": [400], "meaning": "The encoded query string exceeds 4,096 bytes.", "retryable": false},
+    "queue_unavailable": {"statuses": [503], "meaning": "The job could not be queued for processing.", "retryable": true},
+    "range_not_satisfiable": {"statuses": [416], "meaning": "The requested byte range does not overlap the file. Content-Range contains the file size.", "retryable": false},
     "rate_limit_exceeded": {
       "statuses": [429],
-      "meaning": "This key has exhausted its Worker request budget. Read the Retry-After header."
+      "meaning": "This key has exhausted its Worker request budget. Read the Retry-After header.",
+      "retryable": true
     },
-    "rate_limit_unavailable": {"statuses": [503], "meaning": "The Worker could not check the request budget for the key."},
+    "rate_limit_unavailable": {"statuses": [503], "meaning": "The Worker could not check the request budget for the key.", "retryable": true},
     "session_expired": {
       "statuses": [503],
-      "meaning": "The upstream rejected the owner's session and the Worker could not renew it."
+      "meaning": "The upstream rejected the owner's session and the Worker could not renew it.",
+      "retryable": false
     },
-    "session_unavailable": {"statuses": [503], "meaning": "The owner session could not be established or read at this time."},
-    "session_unconfigured": {"statuses": [503], "meaning": "The Worker has no configured owner sign-in."},
-    "session_upstream_error": {"statuses": [502], "meaning": "An upstream error prevented the owner session request from completing."},
-    "session_upstream_rate_limited": {"statuses": [503], "meaning": "The upstream rate-limited the owner session request."},
-    "storage_unavailable": {"statuses": [503], "meaning": "The Worker could not read the stored job file."},
+    "session_unavailable": {"statuses": [503], "meaning": "The owner session could not be established or read at this time.", "retryable": true},
+    "session_unconfigured": {"statuses": [503], "meaning": "The Worker has no configured owner sign-in.", "retryable": false},
+    "session_upstream_error": {"statuses": [502], "meaning": "An upstream error prevented the owner session request from completing.", "retryable": true},
+    "session_upstream_rate_limited": {"statuses": [503], "meaning": "The upstream rate-limited the owner session request.", "retryable": true},
+    "storage_unavailable": {"statuses": [503], "meaning": "The Worker could not read the stored job file.", "retryable": true},
     "track_restricted": {
       "statuses": [403],
-      "meaning": "The upstream denied playback or download of the track. The restriction field may give its reason."
+      "meaning": "The upstream denied playback or download of the track.",
+      "retryable": false
     },
-    "track_unavailable": {"statuses": [422], "meaning": "The track metadata cannot be used to create a download job."},
+    "track_unavailable": {"statuses": [422], "meaning": "The track metadata cannot be used to create a download job.", "retryable": false},
     "transfers_busy": {
       "statuses": [503],
-      "meaning": "There are no available transfer slots. Retry after an active transfer finishes."
+      "meaning": "There are no available transfer slots. Retry after an active transfer finishes.",
+      "retryable": true
     },
     "unauthorized": {
       "statuses": [401],
-      "meaning": "The bearer key is missing, invalid, revoked or lacks catalog scope on a catalog operation."
+      "meaning": "The bearer key is missing, invalid, revoked or lacks catalog scope on a catalog operation.",
+      "retryable": false
     },
     "unknown_field": {
       "statuses": [400],
-      "meaning": "The job request contains a field outside type, id, quality and callback_url."
+      "meaning": "The job request contains a field outside type, id, quality, callback_url and max_retries.",
+      "retryable": false
     },
-    "unsupported_file": {"statuses": [502], "meaning": "The upstream audio cannot be tagged as FLAC or MP3."},
+    "unsupported_file": {"statuses": [502], "meaning": "The upstream audio cannot be tagged as FLAC or MP3.", "retryable": false},
     "upstream_authentication_required": {
       "statuses": [502],
-      "meaning": "The catalog request was rejected because upstream authentication was required."
+      "meaning": "The catalog request was rejected because upstream authentication was required.",
+      "retryable": false
     },
-    "upstream_catalog_timeout": {"statuses": [503], "meaning": "The upstream catalog request exceeded its last attempt deadline."},
+    "upstream_catalog_timeout": {"statuses": [503], "meaning": "The upstream catalog request exceeded its last attempt deadline.", "retryable": true},
     "upstream_circuit_open": {
       "statuses": [503],
-      "meaning": "This Worker isolate has temporarily paused upstream catalog calls after failures."
+      "meaning": "This Worker isolate has temporarily paused upstream catalog calls after failures.",
+      "retryable": true
     },
-    "upstream_credentials_unavailable": {"statuses": [503], "meaning": "Usable upstream credentials were unavailable."},
-    "upstream_error": {"statuses": [502], "meaning": "The upstream request failed or its response could not be used."},
+    "upstream_credentials_unavailable": {"statuses": [503], "meaning": "Usable upstream credentials were unavailable.", "retryable": true},
+    "upstream_error": {"statuses": [502], "meaning": "The upstream request failed or its response could not be used.", "retryable": true},
     "upstream_rate_limited": {
       "statuses": [503],
-      "meaning": "The upstream throttled the request or the shared upstream pacing clock could not grant a permit in time. Honor Retry-After when present."
+      "meaning": "The upstream throttled the request or the shared upstream pacing clock could not grant a permit in time. Honor Retry-After.",
+      "retryable": true
     },
-    "upstream_rejected_query": {"statuses": [400], "meaning": "The upstream rejected the catalog query."},
-    "upstream_timeout": {"statuses": [502], "meaning": "The upstream file host timed out before starting a queued track transfer."},
-    "upstream_unavailable": {"statuses": [503], "meaning": "The upstream catalog returned a server error or could not be reached."}
+    "upstream_rejected_query": {"statuses": [400], "meaning": "The upstream rejected the catalog query.", "retryable": false},
+    "upstream_timeout": {"statuses": [502], "meaning": "The upstream file host timed out before starting a queued track transfer.", "retryable": true},
+    "upstream_unavailable": {"statuses": [503], "meaning": "The upstream catalog returned a server error or could not be reached.", "retryable": true}
   }
 }

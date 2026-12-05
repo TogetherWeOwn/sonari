@@ -137,7 +137,7 @@ class TestSiteDeploy(unittest.TestCase):
             (200, {"ok": True, "commit": sha}),
             (404, {}),
             (522, {}),
-            (401, {"error": "unauthorized", "request_id": "test1"}),
+            (401, {"error": {"code": "unauthorized", "request_id": "test1"}}),
             (200, {"items": [{"id": "test", "title": "Test", "quality": {}}]}),
         ]
         path, count = deploy.smoke_search(url, "owner", sha)
@@ -170,7 +170,7 @@ class TestSiteDeploy(unittest.TestCase):
         sha = "a" * 40
         request.side_effect = [
             (200, {"ok": True, "commit": sha}),
-            (404, {"error": "not_found", "request_id": "test1"}),
+            (404, {"error": {"code": "not_found", "request_id": "test1"}}),
         ]
         with self.assertRaisesRegex(SystemExit, "Unknown key smoke failed"):
             deploy.smoke_search("https://example.workers.dev", "owner", sha)
