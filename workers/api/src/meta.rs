@@ -28,26 +28,6 @@ pub enum Endpoint<'a> {
 }
 
 impl<'a> Endpoint<'a> {
-    pub fn from_parts(parts: &[&'a str]) -> Option<Self> {
-        Some(match parts {
-            ["", "v1", "search", "count"] => Self::SearchCount,
-            ["", "v1", "artists", id, "page"] => Self::ArtistPage(id),
-            ["", "v1", "artists", id, "similar"] => Self::SimilarArtists(id),
-            ["", "v1", "labels"] => Self::Labels,
-            ["", "v1", "discover"] => Self::Discover,
-            ["", "v1", "discover", "featured"] => Self::DiscoverFeatured,
-            ["", "v1", "featured", "types"] => Self::FeaturedTypes,
-            ["", "v1", "playlists", "featured"] => Self::FeaturedPlaylists,
-            ["", "v1", "playlists", "tags"] => Self::PlaylistTags,
-            ["", "v1", "me"] => Self::Me,
-            ["", "v1", "me", "favorites"] => Self::MeFavorites,
-            ["", "v1", "me", "favorites", "ids"] => Self::MeFavoriteIds,
-            ["", "v1", "me", "playlists"] => Self::MePlaylists,
-            ["", "v1", "me", "purchases"] => Self::MePurchases,
-            _ => return None,
-        })
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::SearchCount => "/v1/search/count",
@@ -113,7 +93,7 @@ impl<'a> Endpoint<'a> {
                 if let Some(kind) = query.get("type") {
                     let kind = kind.to_ascii_lowercase();
                     if !matches!(kind.as_str(), "albums" | "artists" | "playlists") {
-                        return Err(ApiError::bad("invalid_featured_type"));
+                        return Err(ApiError::INVALID_FEATURED_TYPE);
                     }
                     featured.arg("type", kind);
                 }
@@ -132,7 +112,7 @@ impl<'a> Endpoint<'a> {
                     .unwrap_or("editor-picks")
                     .to_ascii_lowercase();
                 if !matches!(kind.as_str(), "editor-picks" | "last-created") {
-                    return Err(ApiError::bad("invalid_featured_type"));
+                    return Err(ApiError::INVALID_FEATURED_TYPE);
                 }
                 featured.arg("type", kind);
                 featured.page(query)?;
@@ -162,7 +142,7 @@ impl<'a> Endpoint<'a> {
                 let mut library = Call::new(path, Resource::Me(view), 0);
                 if let Some(kind) = query.get("type") {
                     if !kinds.contains(&kind) {
-                        return Err(ApiError::bad("invalid_library_type"));
+                        return Err(ApiError::INVALID_LIBRARY_TYPE);
                     }
                     library.arg("type", kind);
                 }
@@ -176,7 +156,7 @@ impl<'a> Endpoint<'a> {
 pub fn search_term(query: &Query) -> Result<&str, ApiError> {
     let term = query.get("q").unwrap_or_default().trim();
     if term.is_empty() || term.len() > 256 {
-        return Err(ApiError::bad("invalid_search_query"));
+        return Err(ApiError::INVALID_SEARCH_QUERY);
     }
     Ok(term)
 }
@@ -211,17 +191,24 @@ mod tests {
 
     #[test]
     fn extra_paths_route_before_entity_ids() {
+        use crate::routes::{Access, Route};
+
         assert!(matches!(
-            Endpoint::from_parts(&["", "v1", "playlists", "featured"]),
-            Some(Endpoint::FeaturedPlaylists)
+            Route::from_path("/v1/playlists/featured"),
+            Route::Meta(Endpoint::FeaturedPlaylists)
         ));
         assert!(matches!(
-            Endpoint::from_parts(&["", "v1", "artists", "36819", "page"]),
-            Some(Endpoint::ArtistPage("36819"))
+            Route::from_path("/v1/artists/36819/page"),
+            Route::Meta(Endpoint::ArtistPage("36819"))
         ));
-        assert!(Endpoint::from_parts(&["", "v1", "playlists", "123"]).is_none());
-        let me = Endpoint::from_parts(&["", "v1", "me", "favorites", "ids"]).unwrap();
-        assert!(me.owner_only());
-        assert!(!Endpoint::Discover.owner_only());
+        assert!(matches!(
+            Route::from_path("/v1/playlists/123"),
+            Route::Entity(_, "123")
+        ));
+        assert_eq!(
+            Route::from_path("/v1/me/favorites/ids").access(),
+            Access::Owner
+        );
+        assert_eq!(Route::from_path("/v1/discover").access(), Access::Catalog);
     }
 }

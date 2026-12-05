@@ -80,7 +80,7 @@ pub(crate) fn record_request(env: &Env, ctx: &Context, caller: &Caller, request_
             console_log!(
                 "{}",
                 json!({"event": "key_usage_failed", "request_id": request_id,
-                       "key": label, "error": error.code})
+                       "key": label, "error": error.code()})
             );
         }
     });

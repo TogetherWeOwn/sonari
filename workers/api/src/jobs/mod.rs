@@ -32,8 +32,6 @@ use file_range::FileRange;
 use ledger::{Command, Created, Notify};
 
 const MAX_BODY_BYTES: usize = 4 * 1024;
-const FILES_EXPIRED: ApiError = ApiError::new(410, "files_expired");
-const STORAGE_UNAVAILABLE: ApiError = ApiError::new(503, "storage_unavailable");
 
 fn can_access_kind(caller: &Caller, kind: JobKind) -> bool {
     kind != JobKind::Playlist || caller.label == OWNER
@@ -64,27 +62,27 @@ pub(crate) async fn create(
         .ok()
         .flatten()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .ok_or_else(|| ApiError::new(411, "length_required"))?;
+        .ok_or(ApiError::LENGTH_REQUIRED)?;
     if length > MAX_BODY_BYTES {
-        return Err(ApiError::new(413, "body_too_large"));
+        return Err(ApiError::BODY_TOO_LARGE);
     }
     let body = req
         .clone()
         .map_err(|_| ApiError::INTERNAL)?
         .bytes()
         .await
-        .map_err(|_| ApiError::bad("invalid_json"))?;
+        .map_err(|_| ApiError::INVALID_JSON)?;
     if body.len() > MAX_BODY_BYTES {
-        return Err(ApiError::new(413, "body_too_large"));
+        return Err(ApiError::BODY_TOO_LARGE);
     }
-    let request = CreateRequest::parse(&body).map_err(ApiError::bad)?;
+    let request = CreateRequest::parse(&body)?;
     if !can_access_kind(caller, request.kind) {
-        return Err(ApiError::new(403, "forbidden"));
+        return Err(ApiError::FORBIDDEN);
     }
     let policy = policies(env)?.policy(&caller.label);
     if let Some(url) = &request.callback_url {
         if policy.callback_key(url).is_none() {
-            return Err(ApiError::bad("callback_url_not_allowed"));
+            return Err(ApiError::CALLBACK_URL_NOT_ALLOWED);
         }
     }
     let kind = match request.kind {
@@ -101,7 +99,7 @@ pub(crate) async fn create(
         result?
     } else {
         let metadata = crate::catalog(env, &call).await?;
-        plan(request.kind, &metadata).map_err(|code| ApiError::new(422, code))?
+        plan(request.kind, &metadata).map_err(ApiError::from)?
     };
     let id = crate::random_id().map_err(|_| ApiError::INTERNAL)?;
     log.job = Some(id.clone());
@@ -118,7 +116,7 @@ pub(crate) async fn create(
     )
     .await?;
     if !created.admitted {
-        return Err(ApiError::new(429, "jobs_in_flight_limit"));
+        return Err(ApiError::JOBS_IN_FLIGHT_LIMIT);
     }
     let mut tasks: Vec<Task> = (0..tracks)
         .map(|track| Task::Track {
@@ -138,7 +136,7 @@ pub(crate) async fn create(
             },
         )
         .await;
-        return Err(ApiError::new(503, "queue_unavailable"));
+        return Err(ApiError::QUEUE_UNAVAILABLE);
     }
     let job = read(env, &id, caller).await?;
     console_log!(
@@ -186,14 +184,16 @@ pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Respo
 
 pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
     let job = read(env, id, caller).await?;
-    let unavailable = || ApiError::new(409, "callback_not_redeliverable");
-    let url = job.callback_url.as_deref().ok_or_else(unavailable)?;
+    let url = job
+        .callback_url
+        .as_deref()
+        .ok_or(ApiError::CALLBACK_NOT_REDELIVERABLE)?;
     if policies(env)?
         .policy(&caller.label)
         .callback_key(url)
         .is_none()
     {
-        return Err(ApiError::new(403, "callback_url_not_allowed"));
+        return Err(ApiError::CALLBACK_REDELIVERY_FORBIDDEN);
     }
     let accepted: Option<bool> = ledger::call(
         env,
@@ -204,7 +204,7 @@ pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Re
     )
     .await?;
     if !accepted.ok_or(ApiError::NOT_FOUND)? {
-        return Err(unavailable());
+        return Err(ApiError::CALLBACK_NOT_REDELIVERABLE);
     }
     // The ledger has already armed reconciliation if the immediate queue send fails.
     consumer::enqueue_callback(env, id).await;
@@ -223,7 +223,9 @@ pub(crate) async fn files(
     let job = read(env, id, caller).await?;
     let mut keys: HashSet<_> = job.files().map(|file| object_key(id, &file.name)).collect();
     if !keys.is_empty() {
-        let bucket = env.bucket("DOWNLOADS").map_err(|_| STORAGE_UNAVAILABLE)?;
+        let bucket = env
+            .bucket("DOWNLOADS")
+            .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
         let prefix = format!("jobs/{id}/");
         let mut usage = R2Usage::default();
         let result = check_job_files(&mut keys, async |cursor| {
@@ -232,7 +234,10 @@ pub(crate) async fn files(
                 list = list.cursor(cursor);
             }
             usage.class_a += 1;
-            let page = list.execute().await.map_err(|_| STORAGE_UNAVAILABLE)?;
+            let page = list
+                .execute()
+                .await
+                .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
             Ok((
                 page.objects()
                     .into_iter()
@@ -289,7 +294,7 @@ async fn check_job_files(
         if keys.is_empty() {
             return Ok(());
         }
-        cursor = Some(next.ok_or(FILES_EXPIRED)?);
+        cursor = Some(next.ok_or(ApiError::FILES_EXPIRED)?);
     }
 }
 
@@ -302,7 +307,7 @@ pub(crate) async fn file(
     name: &str,
     caller: &Caller,
 ) -> Result<Response, ApiError> {
-    let denied = || ApiError::new(403, "link_invalid_or_expired");
+    let denied = || ApiError::LINK_INVALID_OR_EXPIRED;
     if !valid_job_id(id) || !valid_file_name(name) {
         return Err(ApiError::NOT_FOUND);
     }
@@ -321,7 +326,9 @@ pub(crate) async fn file(
     if !job.files().any(|file| file.name == name) {
         return Err(ApiError::NOT_FOUND);
     }
-    let bucket = env.bucket("DOWNLOADS").map_err(|_| STORAGE_UNAVAILABLE)?;
+    let bucket = env
+        .bucket("DOWNLOADS")
+        .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
     let key = object_key(id, name);
     let range = req.headers().get("Range").map_err(|_| ApiError::INTERNAL)?;
     let mut get = bucket.get(&key);
@@ -329,9 +336,12 @@ pub(crate) async fn file(
     let mut usage = R2Usage::default();
     let result = async {
         if let Some(range) = range.as_deref().and_then(FileRange::parse) {
-            let metadata = bucket.head(&key).await.map_err(|_| STORAGE_UNAVAILABLE)?;
+            let metadata = bucket
+                .head(&key)
+                .await
+                .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
             usage.class_b += 1;
-            let metadata = metadata.ok_or(FILES_EXPIRED)?;
+            let metadata = metadata.ok_or(ApiError::FILES_EXPIRED)?;
             let if_range = req
                 .headers()
                 .get("If-Range")
@@ -361,9 +371,12 @@ pub(crate) async fn file(
                 partial = Some(bytes);
             }
         }
-        let object = get.execute().await.map_err(|_| STORAGE_UNAVAILABLE)?;
+        let object = get
+            .execute()
+            .await
+            .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
         usage.class_b += 1;
-        stored_file_response(object.ok_or(FILES_EXPIRED)?, name, partial)
+        stored_file_response(object.ok_or(ApiError::FILES_EXPIRED)?, name, partial)
     }
     .await;
     crate::cost::r2(usage);
@@ -386,7 +399,7 @@ fn stored_file_response(
     // R2 returns metadata alone if the object changed between the HEAD and ranged GET.
     let body = object
         .body()
-        .ok_or(STORAGE_UNAVAILABLE)?
+        .ok_or(ApiError::STORAGE_UNAVAILABLE)?
         .response_body()
         .map_err(|_| ApiError::INTERNAL)?;
     let mut response = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
@@ -517,7 +530,7 @@ fn next_cursor(
     }
     next.filter(|next| !next.is_empty() && Some(next.as_str()) != current)
         .map(Some)
-        .ok_or(STORAGE_UNAVAILABLE)
+        .ok_or(ApiError::STORAGE_UNAVAILABLE)
 }
 
 /// An account-wide transfer slot held by a direct download. Release it when the transfer
@@ -550,7 +563,7 @@ impl TransferSlot {
                 });
             }
         }
-        Err(ApiError::new(503, "transfers_busy"))
+        Err(ApiError::TRANSFERS_BUSY)
     }
 
     pub(crate) async fn release(mut self) {
@@ -602,7 +615,7 @@ mod tests {
         };
         assert!(found(vec![booklet.clone()]).is_ok());
         let expired = found(vec!["jobs/test/another.pdf".into()]).err().unwrap();
-        assert_eq!(expired.status, 410);
+        assert_eq!(expired.status(), 410);
         assert_eq!(expired.body("test-request")["error"], "files_expired");
     }
 
@@ -627,7 +640,7 @@ mod tests {
         assert!(can_access_kind(&service, JobKind::Album));
         assert!(can_access_kind(&service, JobKind::Track));
         for header in [None, Some("Bearer reader-key")] {
-            assert_eq!(authenticate(header).err().unwrap().status, 403);
+            assert_eq!(authenticate(header).err().unwrap().status(), 403);
         }
     }
 }
