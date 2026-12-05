@@ -228,16 +228,20 @@ mod tests {
     #[test]
     fn invalid_options_return_non_retryable_item_errors_without_resolving() {
         let cases = [
-            ("limit", vec![json!(0), json!(51)], "invalid_pagination"),
+            (
+                "limit",
+                vec![json!(0), json!(51)],
+                ApiError::INVALID_PAGINATION,
+            ),
             (
                 "duration",
                 vec![json!(0), json!(4294967296u64)],
-                "invalid_duration",
+                ApiError::INVALID_DURATION,
             ),
             (
                 "explicit",
                 vec![json!(0), json!(1), json!("false"), Value::Null],
-                "invalid_explicit",
+                ApiError::INVALID_EXPLICIT,
             ),
         ];
         let mut inputs = vec![json!({"isrc": "USSM19900543", "limit": 1})];
@@ -250,7 +254,7 @@ mod tests {
                 let mut item = json!({"isrc": "USSM19900543"});
                 item[option] = value;
                 inputs.push(item);
-                expected.push(json!({"error": {"code": code, "retryable": false}}));
+                expected.push(code.body("batch-request"));
             }
         }
         for item in [
@@ -260,10 +264,10 @@ mod tests {
             json!({"isrc": "USSM19900543", "limit": 1, "other": true}),
         ] {
             inputs.push(item);
-            expected.push(json!({"error": {"code": "invalid_match_query", "retryable": false}}));
+            expected.push(ApiError::INVALID_MATCH_QUERY.body("batch-request"));
         }
         let calls = Cell::new(0);
-        let result = pin!(batch(json!(inputs)).resolve(1, |_, _| {
+        let result = pin!(batch(json!(inputs)).resolve(1, "batch-request", |_, _| {
             calls.set(calls.get() + 1);
             std::future::ready(Ok(json!({"items": []})))
         }));
