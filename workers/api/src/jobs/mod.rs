@@ -179,6 +179,10 @@ async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
 
 pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
     let job = read(env, id, caller).await?;
+    status_response(&job)
+}
+
+pub(super) fn status_response(job: &Job) -> Result<Response, ApiError> {
     Response::from_json(&job.detail()).map_err(|_| ApiError::INTERNAL)
 }
 
@@ -307,20 +311,11 @@ pub(crate) async fn file(
     name: &str,
     caller: &Caller,
 ) -> Result<Response, ApiError> {
-    let denied = || ApiError::LINK_INVALID_OR_EXPIRED;
     if !valid_job_id(id) || !valid_file_name(name) {
         return Err(ApiError::NOT_FOUND);
     }
     let url = req.url().map_err(|_| ApiError::INTERNAL)?;
-    let query = Query::parse(&url)?;
-    let expires = query
-        .get("expires")
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(denied)?;
-    let signature = query.get("signature").ok_or_else(denied)?;
-    if !verify_link(caller.key(), id, name, expires, signature, now_ms() / 1_000) {
-        return Err(denied());
-    }
+    verify_file_query(&url, id, name, caller)?;
     // The caller's key must own the job, and the file must be one the job recorded.
     let job = read(env, id, caller).await?;
     if !job.files().any(|file| file.name == name) {
@@ -384,6 +379,24 @@ pub(crate) async fn file(
         record_usage(env, ctx, usage);
     }
     result
+}
+
+pub(super) fn verify_file_query(
+    url: &Url,
+    id: &str,
+    name: &str,
+    caller: &Caller,
+) -> Result<(), ApiError> {
+    let denied = || ApiError::LINK_INVALID_OR_EXPIRED;
+    let query = Query::parse(url)?;
+    let expires = query
+        .get("expires")
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(denied)?;
+    let signature = query.get("signature").ok_or_else(denied)?;
+    verify_link(caller.key(), id, name, expires, signature, now_ms() / 1_000)
+        .then_some(())
+        .ok_or_else(denied)
 }
 
 fn stored_file_response(
