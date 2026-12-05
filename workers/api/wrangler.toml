@@ -1,6 +1,7 @@
 name = "catalog-api"
 main = "build/index.js"
 compatibility_date = "2026-11-01"
+compatibility_flags = ["global_fetch_strictly_public"]
 workers_dev = false
 preview_urls = false
 routes = [{ pattern = "catalog-api.pyr8zdl.com", custom_domain = true }]
@@ -118,8 +119,6 @@ name = "ts-sonari"
 workers_dev = true
 preview_urls = false
 routes = []
-# The contract receiver is another Worker on the same workers.dev zone.
-compatibility_flags = ["global_fetch_strictly_public"]
 
 [[analytics_engine_datasets]]
 binding = "COST_DAILY"

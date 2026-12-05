@@ -77,7 +77,7 @@ class TestSiteDeploy(unittest.TestCase):
 
         self.assertNotIn("analytics_engine_datasets", staging)
         self.assertEqual(staging["kv_namespaces"][0]["id"], "b" * 32)
-        self.assertNotIn("global_fetch_strictly_public", staging.get("compatibility_flags", []))
+        self.assertIn("global_fetch_strictly_public", staging["compatibility_flags"])
         self.assertEqual(staging["vars"]["DEPLOY_COMMIT"], "c" * 40)
         self.assertEqual(staging["vars"]["QOBUZ_MAX_CONCURRENCY"], "1")
         self.assertEqual(staging["queues"]["consumers"][0]["max_concurrency"], 1)
@@ -113,6 +113,14 @@ class TestSiteDeploy(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "Worker transfer concurrency readback differs"):
             deploy.verify_transfer_concurrency(config)
         self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)] * 2)
+
+    @patch.dict(os.environ, {
+        "GITHUB_SHA": "c" * 40, "CREDENTIALS_KV_ID": "b" * 32,
+        "PRODUCTION_HOSTNAME": "catalog-api.pyr8zdl.com",
+    })
+    def test_production_callbacks_use_public_fetch_routing(self):
+        config = deploy.worker_config(False)
+        self.assertIn("global_fetch_strictly_public", config["compatibility_flags"])
 
     @patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account"})
     @patch.object(deploy.time, "sleep")
