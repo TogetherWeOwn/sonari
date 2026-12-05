@@ -68,6 +68,7 @@ pub(crate) enum Command {
         /// SHA-256 (hex) of the reading credential; `None` for internal reads.
         key_sha256: Option<String>,
     },
+    InstallCanary,
     Acquire {
         id: String,
         track: usize,
@@ -267,6 +268,11 @@ impl DurableObject for JobLedger {
                     storage.put(UPSTREAM_NEXT, next).await?;
                 }
                 Response::from_json(&wait)
+            }
+            Command::InstallCanary => {
+                let job = crate::canary::fixture_job(now);
+                storage.put(&job_key(&job.id), &job).await?;
+                Response::from_json(&())
             }
             Command::Acquire {
                 id,
@@ -621,6 +627,9 @@ async fn keys(storage: &Storage, prefix: &str) -> Result<Vec<String>> {
 }
 
 fn job_key(id: &str) -> String {
+    if id == crate::canary::JOB_ID {
+        return "smoke_canary_job".to_owned();
+    }
     format!("job:{id}")
 }
 

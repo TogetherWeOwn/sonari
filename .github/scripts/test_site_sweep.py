@@ -26,9 +26,10 @@ Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
 GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
 first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
 """
-import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, datetime as dt, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 
 CF = "https://api.cloudflare.com/client/v4"
+PROPAGATION_DELAYS = (2, 4, 8, 16, 30, 30)
 
 def http(method, url, token, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
@@ -316,6 +317,13 @@ def delete_site(cf, prefix, key, include_databases):
 
     _, failed = cleanup(cf, target, resources(), empty_buckets=True)
     remaining = resources()
+    if not failed:
+        # A successful deletion can still be visible to the inventory endpoints briefly.
+        for delay in PROPAGATION_DELAYS:
+            if not remaining:
+                break
+            time.sleep(delay)
+            remaining = resources()
     print(f"{target}: {len(remaining)} resources remaining")
     return 1 if failed or remaining else 0
 
