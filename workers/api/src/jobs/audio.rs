@@ -10,7 +10,8 @@ use futures_util::StreamExt;
 use worker::{Bucket, Env, FixedLengthStream};
 
 use super::ledger::{self, Checkpointed, Command};
-use super::source::{job_query, SourceError, TaggedTrack, TrackRequest, TrackSource};
+use super::source::{job_query, SourceError, TaggedTrack};
+use super::transfer::Transfer;
 use super::{storage, CoverCache};
 use crate::{download, now_ms};
 
@@ -35,7 +36,6 @@ impl CachedTrack {
 
 pub(super) async fn store_track(
     env: &Env,
-    source: &impl TrackSource,
     job: &Job,
     index: usize,
     token: u64,
@@ -66,17 +66,54 @@ pub(super) async fn store_track(
         async |usage| read_track(&bucket, &key, job.quality, usage).await,
         async |usage| {
             storage::ensure_job_can_write(env, job).await?;
-            let track = source
-                .open(
+            let (_, tags, complete) = download::prepare_tags(
+                env,
+                &task.track_id,
+                &job_query()?,
+                Some(&mut CoverCache::new(
                     env,
-                    TrackRequest {
-                        track_id: &task.track_id,
-                        quality: job.quality,
-                    },
-                    &mut CoverCache::new(env, &bucket, &job.id, Some(index), usage),
+                    &bucket,
+                    &job.id,
+                    Some(index),
+                    usage,
+                )),
+            )
+            .await
+            .map_err(SourceError::from_upstream)?;
+            let original = Transfer {
+                env,
+                bucket: &bucket,
+                job,
+                track: index,
+                token,
+            }
+            .open(usage)
+            .await?;
+            let stream_error = if original.temporary_key.is_some() {
+                "storage_error"
+            } else {
+                "file_fetch_failed"
+            };
+            let result = async {
+                let track = TaggedTrack::tag(
+                    original.body,
+                    original.format_id,
+                    tags,
+                    complete,
+                    stream_error,
                 )
                 .await?;
-            store_audio(env, job, &bucket, &key, track, usage).await
+                store_audio(env, job, &bucket, &key, track, usage).await
+            }
+            .await;
+            if let Some(key) = original
+                .temporary_key
+                .filter(|_| result.as_ref().err().is_none_or(|error| !error.retryable))
+            {
+                // Lifecycle also clears it if a delivery stops before this delete.
+                let _ = bucket.delete(key).await;
+            }
+            result
         },
     )
     .await?;
@@ -177,24 +214,13 @@ async fn store_audio(
 }
 
 async fn retag(track: TaggedTrack, tags: Tags) -> Result<TaggedTrack, SourceError> {
-    let storage_error = || SourceError::retryable("storage_error");
-    let source = track.body.map(|chunk| {
-        chunk.map_err(|_| worker::Error::RustError("cached audio read failed".into()))
-    });
-    let (format, body) = download::start(source, tags)
+    let updated = TaggedTrack::tag(track.body, track.format_id, tags, true, "storage_error")
         .await
-        .map_err(|_| storage_error())?;
-    if format != track.format {
+        .map_err(|_| SourceError::retryable("storage_error"))?;
+    if updated.format != track.format {
         return Err(SourceError::fatal("invalid_cached_audio"));
     }
-    Ok(TaggedTrack {
-        body: body
-            .map(move |chunk| chunk.map_err(|_| storage_error()))
-            .boxed_local(),
-        format,
-        format_id: track.format_id,
-        tags_complete: true,
-    })
+    Ok(updated)
 }
 
 /// The ledger holds the track/quality lease through this fill. A storage error is retryable,

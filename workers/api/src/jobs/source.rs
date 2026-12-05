@@ -1,12 +1,10 @@
-//! Where tagged track bytes come from. The jobs pipeline only depends on [`TrackSource`]; the
-//! real source is the same resolve-and-tag path as `GET /v1/tracks/:id/download`.
+//! Job audio streams and errors safe to store in the ledger.
 
-use catalog_core::tagger::Format;
+use catalog_core::tagger::{Format, Tags};
 use futures_util::stream::LocalBoxStream;
 use futures_util::StreamExt;
-use worker::{Env, Url};
+use worker::Url;
 
-use super::CoverCache;
 use crate::routes::Query;
 use crate::{download, ApiError};
 
@@ -52,11 +50,6 @@ impl SourceError {
     }
 }
 
-pub(crate) struct TrackRequest<'a> {
-    pub track_id: &'a str,
-    pub quality: u8,
-}
-
 /// A fully tagged audio file as a byte stream of unknown length.
 pub(crate) struct TaggedTrack {
     pub body: Chunks,
@@ -65,44 +58,27 @@ pub(crate) struct TaggedTrack {
     pub tags_complete: bool,
 }
 
-pub(crate) trait TrackSource {
-    async fn open(
-        &self,
-        env: &Env,
-        request: TrackRequest<'_>,
-        cache: &mut CoverCache<'_>,
-    ) -> Result<TaggedTrack, SourceError>;
-}
-
-/// Resolves the signed file for the owner session and streams it through the tagger, so job
-/// files carry the same tags (ISRC, UPC, credits, cover) as direct downloads.
-pub(crate) struct TaggedSource;
-
-impl TrackSource for TaggedSource {
-    async fn open(
-        &self,
-        env: &Env,
-        request: TrackRequest<'_>,
-        cache: &mut CoverCache<'_>,
-    ) -> Result<TaggedTrack, SourceError> {
-        let track_id = request
-            .track_id
-            .parse()
-            .map_err(|_| SourceError::fatal("invalid_identifier"))?;
-        let query = job_query()?;
-        // G1: errors carry codes only; the signed file URL never leaves the download module.
-        let tagged = download::tagged(env, track_id, request.quality, &query, None, Some(cache))
+impl TaggedTrack {
+    pub(super) async fn tag(
+        body: Chunks,
+        format_id: u8,
+        tags: Tags,
+        tags_complete: bool,
+        stream_error: &'static str,
+    ) -> Result<Self, SourceError> {
+        let source = body
+            .map(|chunk| chunk.map_err(|_| worker::Error::RustError("audio read failed".into())));
+        let (format, body) = download::start(source, tags)
             .await
             .map_err(SourceError::from_upstream)?;
-        let body = tagged
-            .body
-            .map(|chunk| chunk.map_err(|_| SourceError::retryable("file_fetch_failed")))
+        let body = body
+            .map(move |chunk| chunk.map_err(|_| SourceError::retryable(stream_error)))
             .boxed_local();
-        Ok(TaggedTrack {
+        Ok(Self {
             body,
-            format: tagged.format,
-            format_id: tagged.format_id,
-            tags_complete: tagged.tags_complete,
+            format,
+            format_id,
+            tags_complete,
         })
     }
 }
