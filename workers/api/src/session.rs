@@ -37,6 +37,28 @@ struct Flight {
     failure: Option<(SessionError, u64)>,
 }
 
+impl Flight {
+    fn reusable(&self, now: u64) -> Option<&Rc<Record>> {
+        self.saved
+            .as_ref()
+            .filter(|record| record.reusable(self.rejected_at, now))
+    }
+
+    fn next(&mut self, now: u64) -> Result<Access, SessionError> {
+        if let Some(record) = self.reusable(now) {
+            return Ok(Access::Cached(record.clone()));
+        }
+        if let Some((error, _)) = self.failure.filter(|(_, until)| *until > now) {
+            return Err(error);
+        }
+        if self.busy {
+            return Ok(Access::Wait);
+        }
+        self.busy = true;
+        Ok(Access::Refresh)
+    }
+}
+
 enum Access {
     Cached(Rc<Record>),
     Refresh,
@@ -77,8 +99,8 @@ struct Source {
 }
 
 impl Source {
-    fn read(env: &Env) -> Result<Self, SessionError> {
-        let token = secret(env, "QOBUZ_USER_AUTH_TOKEN");
+    fn read(env: &Env, catalog_token: Option<&Secret>) -> Result<Self, SessionError> {
+        let token = secret(env, "QOBUZ_USER_AUTH_TOKEN").or_else(|| catalog_token.cloned());
         if token.as_ref().is_some_and(|token| !token.is_header_token()) {
             return Err(SessionError::Unavailable);
         }
@@ -137,6 +159,54 @@ pub async fn status(env: &Env, request_id: &str) -> Result<Response, ApiError> {
         .map_err(|_| ApiError::INTERNAL)
 }
 
+/// Keep the deployed catalog token as the bootstrap credential. Once this
+/// isolate has a maintained session, catalog reads can reuse it without KV I/O.
+pub(crate) fn catalog_token(env: &Env) -> (Option<Secret>, u64) {
+    let now = now_ms();
+    let configured = secret(env, "UPSTREAM_USER_AUTH_TOKEN");
+    if configured.is_some() {
+        let cached = FLIGHT.with_borrow(|flight| {
+            let record = flight.reusable(now)?;
+            let token = record.session.as_ref()?.token.clone();
+            Some((Some(token), record.refreshed_at))
+        });
+        if let Some(cached) = cached {
+            return cached;
+        }
+    }
+    (configured, now)
+}
+
+pub(crate) async fn refresh_catalog_token(
+    env: &Env,
+    rejected_at: u64,
+    request_id: &str,
+) -> Result<(Secret, u64), SessionError> {
+    let configured = secret(env, "UPSTREAM_USER_AUTH_TOKEN");
+    let source = Source::read(env, configured.as_ref())?;
+    let record = access_source(env, &source, Some(rejected_at), Some(request_id)).await?;
+    let token = record
+        .session
+        .as_ref()
+        .ok_or(SessionError::Expired)?
+        .token
+        .clone();
+    Ok((token, record.refreshed_at))
+}
+
+pub(crate) fn reject_catalog_token(generation: u64) {
+    FLIGHT.with_borrow_mut(|flight| {
+        if flight
+            .saved
+            .as_ref()
+            .is_some_and(|record| record.refreshed_at == generation)
+        {
+            flight.rejected_at = flight.rejected_at.max(Some(generation));
+            flight.failure = Some((SessionError::Expired, now_ms() + FAILURE_BACKOFF_MS));
+        }
+    });
+}
+
 /// Run an owner-scoped upstream call and replay it once if its user token is rejected.
 pub async fn with_session<T>(
     env: &Env,
@@ -160,33 +230,26 @@ async fn access(
     rejected_at: Option<u64>,
     request_id: Option<&str>,
 ) -> Result<Rc<Record>, SessionError> {
-    let source = Source::read(env)?;
+    let source = Source::read(env, None)?;
+    access_source(env, &source, rejected_at, request_id).await
+}
+
+async fn access_source(
+    env: &Env,
+    source: &Source,
+    rejected_at: Option<u64>,
+    request_id: Option<&str>,
+) -> Result<Rc<Record>, SessionError> {
     let started = now_ms();
     FLIGHT.with_borrow_mut(|flight| flight.rejected_at = flight.rejected_at.max(rejected_at));
     loop {
         let now = now_ms();
-        let access = FLIGHT.with_borrow_mut(|flight| {
-            if let Some(record) = flight
-                .saved
-                .as_ref()
-                .filter(|record| record.reusable(flight.rejected_at, now))
-            {
-                return Ok(Access::Cached(record.clone()));
-            }
-            if let Some((error, _)) = flight.failure.filter(|(_, until)| *until > now) {
-                return Err(error);
-            }
-            if flight.busy {
-                return Ok(Access::Wait);
-            }
-            flight.busy = true;
-            Ok(Access::Refresh)
-        })?;
+        let access = FLIGHT.with_borrow_mut(|flight| flight.next(now))?;
         match access {
             Access::Cached(record) => return record.active(),
             Access::Refresh => {
                 let _guard = RefreshGuard;
-                let result = update(env, &source, request_id).await.map(Rc::new);
+                let result = update(env, source, request_id).await.map(Rc::new);
                 return FLIGHT.with_borrow_mut(|flight| match result {
                     Ok(record) => {
                         flight.saved = Some(record.clone());
@@ -459,6 +522,30 @@ mod tests {
             Poll::Ready(value) => value,
             Poll::Pending => panic!("the fake upstream must resolve synchronously"),
         }
+    }
+
+    #[test]
+    fn concurrent_token_rejections_share_the_replacement() {
+        let record = |refreshed_at| {
+            Rc::new(Record {
+                refreshed_at,
+                session: Some(
+                    Session::from_login_body(r#"{"user_auth_token":"fake-token"}"#).unwrap(),
+                ),
+            })
+        };
+        let mut flight = Flight {
+            saved: Some(record(1)),
+            rejected_at: Some(1),
+            ..Flight::default()
+        };
+        assert!(matches!(flight.next(2), Ok(Access::Refresh)));
+        assert!(matches!(flight.next(2), Ok(Access::Wait)));
+        assert!(flight.reusable(2).is_none());
+        flight.saved = Some(record(3));
+        flight.busy = false;
+        assert!(matches!(flight.next(3), Ok(Access::Cached(record)) if record.refreshed_at == 3));
+        assert!(matches!(flight.next(3), Ok(Access::Cached(record)) if record.refreshed_at == 3));
     }
 
     #[test]

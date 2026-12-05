@@ -45,8 +45,12 @@ pub(crate) async fn observe(env: &Env, response: &Response) -> Result<(), ApiErr
         500..=599 => ApiError::UPSTREAM,
         _ => return Ok(()),
     };
-    let seconds = response
-        .headers()
+    let seconds = record_cooldown(env, response.headers()).await?;
+    Err(error.with_retry_after(seconds))
+}
+
+pub(crate) async fn record_cooldown(env: &Env, headers: &Headers) -> Result<u64, ApiError> {
+    let seconds = headers
         .get("Retry-After")
         .ok()
         .flatten()
@@ -60,7 +64,7 @@ pub(crate) async fn observe(env: &Env, response: &Response) -> Result<(), ApiErr
         },
     )
     .await?;
-    Err(error.with_retry_after(u64::from(seconds)))
+    Ok(u64::from(seconds))
 }
 
 pub(crate) async fn get(env: &Env, url: &Url, headers: Headers) -> Result<Response, ApiError> {

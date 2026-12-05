@@ -3,7 +3,7 @@
   "info": {
     "title": "Catalog API",
     "version": "1.0.0",
-    "description": "Private catalog and download API. Send a bearer key in Authorization. Operations marked any-key accept any active key. Catalog operations require catalog scope, download operations require download scope, and owner operations require the owner key. Each response carries X-Request-Id for troubleshooting. For JSON failures, branch on the stable error code and use request_id for support. The x-error-codes catalog lists the HTTP statuses and meaning for each code. The rate limit is 60 requests per key per minute at each Cloudflare location."
+    "description": "Private catalog and download API. Send a bearer key in Authorization. Operations marked any-key accept any active key. Catalog operations require catalog scope, download operations require download scope, and owner operations require the owner key. Each response carries X-Request-Id for troubleshooting. For JSON failures, branch on the stable error code and use request_id for support. The x-error-codes catalog lists the HTTP statuses and meaning for each code. The rate limit is 60 requests per key per minute at each Cloudflare location. Catalog reads that serve an expired cache entry while refreshing it include X-Catalog-Cache with the value stale."
   },
   "servers": [{"url": "/"}],
   "security": [{"bearerAuth": []}],
@@ -1654,11 +1654,14 @@
               "unknown_field",
               "unsupported_file",
               "upstream_authentication_required",
+              "upstream_catalog_timeout",
+              "upstream_circuit_open",
               "upstream_credentials_unavailable",
               "upstream_error",
               "upstream_rate_limited",
               "upstream_rejected_query",
-              "upstream_timeout"
+              "upstream_timeout",
+              "upstream_unavailable"
             ]
           },
           "request_id": {"type": "string"},
@@ -2766,13 +2769,19 @@
       "statuses": [502],
       "meaning": "The catalog request was rejected because upstream authentication was required."
     },
-    "upstream_credentials_unavailable": {"statuses": [503], "meaning": "Usable upstream application credentials were unavailable."},
+    "upstream_catalog_timeout": {"statuses": [503], "meaning": "The upstream catalog request exceeded its last attempt deadline."},
+    "upstream_circuit_open": {
+      "statuses": [503],
+      "meaning": "This Worker isolate has temporarily paused upstream catalog calls after failures."
+    },
+    "upstream_credentials_unavailable": {"statuses": [503], "meaning": "Usable upstream credentials were unavailable."},
     "upstream_error": {"statuses": [502], "meaning": "The upstream request failed or its response could not be used."},
     "upstream_rate_limited": {
       "statuses": [503],
       "meaning": "The upstream throttled the request or the shared upstream pacing clock could not grant a permit in time. Honor Retry-After when present."
     },
     "upstream_rejected_query": {"statuses": [400], "meaning": "The upstream rejected the catalog query."},
-    "upstream_timeout": {"statuses": [502], "meaning": "The upstream file host timed out before starting a queued track transfer."}
+    "upstream_timeout": {"statuses": [502], "meaning": "The upstream file host timed out before starting a queued track transfer."},
+    "upstream_unavailable": {"statuses": [503], "meaning": "The upstream catalog returned a server error or could not be reached."}
   }
 }

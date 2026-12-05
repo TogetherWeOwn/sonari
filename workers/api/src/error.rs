@@ -93,11 +93,14 @@ errors! {
     UNKNOWN_FIELD => (400, "unknown_field"),
     UNSUPPORTED_FILE => (502, "unsupported_file"),
     UPSTREAM_AUTHENTICATION_REQUIRED => (502, "upstream_authentication_required"),
+    UPSTREAM_CATALOG_TIMEOUT => (503, "upstream_catalog_timeout"),
+    UPSTREAM_CIRCUIT_OPEN => (503, "upstream_circuit_open"),
     CREDENTIALS => (503, "upstream_credentials_unavailable"),
     UPSTREAM => (502, "upstream_error"),
     UPSTREAM_RATE_LIMITED => (503, "upstream_rate_limited"),
     UPSTREAM_REJECTED_QUERY => (400, "upstream_rejected_query"),
     UPSTREAM_TIMEOUT => (502, "upstream_timeout"),
+    UPSTREAM_UNAVAILABLE => (503, "upstream_unavailable"),
 }
 
 impl ApiError {

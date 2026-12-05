@@ -1,10 +1,12 @@
 mod canary;
+mod catalog_cache;
 mod cost;
 mod credentials;
 mod download;
 mod error;
 mod jobs;
 mod keys;
+mod live_catalog;
 mod matching;
 mod meta;
 mod openapi;
@@ -16,11 +18,7 @@ mod upstream;
 use std::fmt::Write as _;
 
 use catalog_core::jobs::{valid_job_id, Policies};
-use catalog_core::{
-    catalog::Resource,
-    resolve::{CatalogRef, Kind},
-    session::SessionError,
-};
+use catalog_core::{catalog::Resource, resolve::Kind, session::SessionError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -66,6 +64,7 @@ struct RequestLog {
     duration_ms: u64,
     upstream_ms: u64,
     cache_hit: bool,
+    cache_stale: bool,
     /// Audit trail: which configured key called (label only, never the key) and which job.
     key: Option<String>,
     usage_hash: Option<String>,
@@ -96,6 +95,7 @@ impl RequestLog {
             "duration_ms": self.duration_ms,
             "upstream_ms": self.upstream_ms,
             "cache_hit": self.cache_hit,
+            "cache_stale": self.cache_stale,
             "request_id": self.request_id,
             "error": error,
             "key": self.key,
@@ -273,17 +273,7 @@ async fn handle(
     }
 
     let (key, ttl) = request.cache_entry(&url).ok_or(ApiError::INTERNAL)?;
-    let load = async {
-        match &request {
-            CatalogRequest::Upstream(call, _) => catalog(env, call).await,
-            CatalogRequest::Match(lookup) => lookup.find(env).await,
-        }
-    };
-    let reference = match &request {
-        CatalogRequest::Upstream(_, reference) => reference.as_ref(),
-        CatalogRequest::Match(_) => None,
-    };
-    cached_catalog(ctx, log, key, ttl, reference, load).await
+    catalog_cache::respond(ctx, log, env, request, key, ttl).await
 }
 
 fn health(env: &Env, version: Option<&str>) -> std::result::Result<Response, ApiError> {
@@ -294,77 +284,6 @@ fn health(env: &Env, version: Option<&str>) -> std::result::Result<Response, Api
         "commit": version,
     }))
     .map_err(|_| ApiError::INTERNAL)
-}
-
-async fn cached_catalog(
-    ctx: &Context,
-    log: &mut RequestLog,
-    key: String,
-    ttl: u32,
-    reference: Option<&CatalogRef>,
-    load: impl std::future::Future<Output = std::result::Result<Value, ApiError>>,
-) -> std::result::Result<Response, ApiError> {
-    let cache = Cache::default();
-    if let Ok(Some(mut response)) = cache.get(&key, false).await {
-        if reference.is_none()
-            && response.status_code() == 200
-            && response
-                .headers()
-                .get("Content-Type")
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some("application/json")
-            && matches!(response.headers().get("Content-Encoding"), Ok(None))
-            && !matches!(response.body(), ResponseBody::Empty)
-        {
-            // The cache already contains the normalized JSON. Forward its body
-            // with fresh response headers and the current request ID.
-            let (_, body) = response.into_parts();
-            let mut reply = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
-            reply
-                .headers_mut()
-                .set("Content-Type", "application/json")
-                .map_err(|_| ApiError::INTERNAL)?;
-            log.cache_hit = true;
-            cost::cache(true);
-            return Ok(reply);
-        }
-        if let Ok(value) = response.json::<Value>().await {
-            log.cache_hit = true;
-            cost::cache(true);
-            return catalog_response(value, reference);
-        }
-    }
-
-    cost::cache(false);
-    let started = now_ms();
-    let result = load.await;
-    log.upstream_ms = now_ms().saturating_sub(started);
-    let value = result?;
-    if let Ok(mut response) = Response::from_json(&value) {
-        if response
-            .headers_mut()
-            .set("Cache-Control", &format!("public, max-age={ttl}"))
-            .is_ok()
-        {
-            ctx.wait_until(async move {
-                let _ = cache.put(&key, response).await;
-            });
-        }
-    }
-    catalog_response(value, reference)
-}
-
-fn catalog_response(
-    value: Value,
-    reference: Option<&CatalogRef>,
-) -> std::result::Result<Response, ApiError> {
-    let value = match reference {
-        Some(reference) => json!({ "type": reference.kind, "id": reference.id, "object": value }),
-        None => value,
-    };
-    Response::from_json(&value).map_err(|_| ApiError::INTERNAL)
 }
 
 fn authenticate(req: &Request, env: &Env, access: Access) -> std::result::Result<Caller, ApiError> {
@@ -507,6 +426,16 @@ enum CatalogResponse {
     Failure(ApiError),
 }
 
+impl CatalogResponse {
+    fn body(self) -> std::result::Result<String, ApiError> {
+        match self {
+            Self::Success(body) => Ok(body),
+            Self::Failure(error) => Err(error),
+            Self::RejectedCredentials => Err(ApiError::CREDENTIALS),
+        }
+    }
+}
+
 pub(crate) async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
     let body = upstream_body(env, call).await?;
     normalize_catalog(call, &body)
@@ -525,22 +454,30 @@ fn normalize_catalog(call: &Call, body: &str) -> std::result::Result<Value, ApiE
     Ok(normalized)
 }
 
-/// Raw upstream JSON for `call`, recovering rejected app credentials once.
 async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, ApiError> {
-    let token = user_token(env);
+    let token = env
+        .secret("UPSTREAM_USER_AUTH_TOKEN")
+        .ok()
+        .map(|secret| secret.to_string());
+    catalog_with_app(env, call, token.as_deref(), false)
+        .await?
+        .body()
+}
+
+/// Recover a rejected app ID once. Only shared catalog reads use the live policy.
+async fn catalog_with_app(
+    env: &Env,
+    call: &Call,
+    token: Option<&str>,
+    live: bool,
+) -> std::result::Result<CatalogResponse, ApiError> {
     let app_id = credentials::catalog_app_id(env).await?;
-    let outcome = request_catalog(env, call, app_id.as_str(), token.as_deref()).await?;
-    let outcome = match outcome {
+    match request_catalog(env, call, app_id.as_str(), token, live).await? {
         CatalogResponse::RejectedCredentials => {
             let replacement = credentials::recover_catalog(env, &app_id).await?;
-            request_catalog(env, call, &replacement.app_id, token.as_deref()).await?
+            request_catalog(env, call, &replacement.app_id, token, live).await
         }
-        outcome => outcome,
-    };
-    match outcome {
-        CatalogResponse::Success(body) => Ok(body),
-        CatalogResponse::Failure(error) => Err(error),
-        CatalogResponse::RejectedCredentials => Err(ApiError::CREDENTIALS),
+        outcome => Ok(outcome),
     }
 }
 
@@ -555,10 +492,10 @@ async fn owner_catalog(
         let token = Some(session.token.expose());
         let attempt = async {
             let credentials = credentials::read(env).await?;
-            match request_catalog(env, call, &credentials.app_id, token).await? {
+            match request_catalog(env, call, &credentials.app_id, token, false).await? {
                 CatalogResponse::RejectedCredentials => {
                     let replacement = credentials::recover(env, &credentials).await?;
-                    request_catalog(env, call, &replacement.app_id, token).await
+                    request_catalog(env, call, &replacement.app_id, token, false).await
                 }
                 outcome => Ok(outcome),
             }
@@ -582,18 +519,12 @@ async fn owner_catalog(
         .ok_or(ApiError::UPSTREAM)
 }
 
-/// The owner's upstream sign-in; swap for the session accessor once it lands.
-fn user_token(env: &Env) -> Option<String> {
-    env.secret("UPSTREAM_USER_AUTH_TOKEN")
-        .ok()
-        .map(|secret| secret.to_string())
-}
-
 async fn request_catalog(
     env: &Env,
     call: &Call,
     app_id: &str,
     token: Option<&str>,
+    live: bool,
 ) -> std::result::Result<CatalogResponse, ApiError> {
     let url = call.upstream_url(app_id)?;
     let headers = Headers::new();
@@ -608,17 +539,23 @@ async fn request_catalog(
             .set("X-User-Auth-Token", token)
             .map_err(|_| ApiError::INTERNAL)?;
     }
-    let mut response = upstream::get(env, &url, headers).await?;
+    if live {
+        return live_catalog::send(env, || upstream_request(&url, headers.clone())).await;
+    }
+    classify_catalog(upstream::get(env, &url, headers).await?)
+        .await
+        .map_err(|_| ApiError::UPSTREAM)
+}
+
+async fn classify_catalog(mut response: Response) -> Result<CatalogResponse> {
     let status = response.status_code();
     match status {
         200 => {
-            let body = response.text().await.map_err(|_| ApiError::UPSTREAM)?;
+            let body = response.text().await?;
             Ok(CatalogResponse::Success(body))
         }
         400 | 401 => {
-            let error = response
-                .json::<UpstreamError>()
-                .await
+            let error = serde_json::from_str::<UpstreamError>(&response.text().await?)
                 .ok()
                 .and_then(|error| error.message)
                 .unwrap_or_default();
@@ -640,11 +577,14 @@ async fn request_catalog(
 }
 
 async fn fetch_upstream(url: &Url, headers: Headers) -> std::result::Result<Response, ApiError> {
+    send_upstream(upstream_request(url, headers)?).await
+}
+
+fn upstream_request(url: &Url, headers: Headers) -> std::result::Result<Request, ApiError> {
     let mut init = RequestInit::new();
     init.with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
-    let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
-    send_upstream(request).await
+    Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)
 }
 
 async fn send_upstream(request: Request) -> std::result::Result<Response, ApiError> {
