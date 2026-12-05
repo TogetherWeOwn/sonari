@@ -71,7 +71,14 @@ export interface MatchBatchRequest {
   items: MatchLookup[];
 }
 
-export type MatchBatchItem = MatchResult | { error: { code: MatchBatchItemErrorCode } };
+export type MatchBatchItem = MatchResult | {
+  error: {
+    code: MatchBatchItemErrorCode;
+    retryable: boolean;
+    /** Minimum wait before retrying this lookup, if supplied. */
+    retry_after_seconds?: number;
+  };
+};
 
 export interface MatchBatchResult {
   /** One outcome per input, in request order. */

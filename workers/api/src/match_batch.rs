@@ -71,7 +71,13 @@ impl Batch {
 }
 
 fn item_error(error: ApiError) -> Value {
-    json!({ "error": { "code": error.code() } })
+    let mut item = json!({ "error": { "code": error.code(), "retryable": error.retryable() } });
+    if error.retryable() {
+        if let Some(seconds) = error.retry_after_header() {
+            item["error"]["retry_after_seconds"] = json!(seconds);
+        }
+    }
+    item
 }
 
 pub(crate) async fn respond(
@@ -207,7 +213,7 @@ mod tests {
             let result = if key == isrc {
                 Ok(json!({ "items": [{"track_id":"1"}] }))
             } else if key == upc {
-                Err(ApiError::UPSTREAM_UNAVAILABLE)
+                Err(ApiError::UPSTREAM_RATE_LIMITED.with_retry_after(17))
             } else {
                 Ok(json!({ "items": [] }))
             };
@@ -218,18 +224,34 @@ mod tests {
             result.poll(&mut cx),
             Poll::Ready(json!({"items":[
                 {"items":[{"track_id":"1"}]},
-                {"error":{"code":"invalid_isrc"}},
-                {"error":{"code":"upstream_unavailable"}},
+                {"error":{"code":"invalid_isrc","retryable":false}},
+                {"error":{"code":"upstream_rate_limited","retryable":true,"retry_after_seconds":17}},
                 {"items":[{"track_id":"1"}]},
-                {"error":{"code":"invalid_upc"}},
-                {"error":{"code":"invalid_match_query"}},
-                {"error":{"code":"invalid_search_query"}},
+                {"error":{"code":"invalid_upc","retryable":false}},
+                {"error":{"code":"invalid_match_query","retryable":false}},
+                {"error":{"code":"invalid_search_query","retryable":false}},
                 {"items":[]},
-                {"error":{"code":"invalid_match_query"}},
-                {"error":{"code":"invalid_match_query"}}
+                {"error":{"code":"invalid_match_query","retryable":false}},
+                {"error":{"code":"invalid_match_query","retryable":false}}
             ]}))
         );
         assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn uses_http_retry_timing_only_for_retryable_items() {
+        assert_eq!(
+            item_error(ApiError::UPSTREAM_UNAVAILABLE),
+            json!({"error":{"code":"upstream_unavailable","retryable":true,"retry_after_seconds":5}})
+        );
+        assert_eq!(
+            item_error(ApiError::UPSTREAM),
+            json!({"error":{"code":"upstream_error","retryable":true}})
+        );
+        assert_eq!(
+            item_error(ApiError::SESSION_EXPIRED.with_retry_after(120)),
+            json!({"error":{"code":"session_expired","retryable":false}})
+        );
     }
 
     #[test]
