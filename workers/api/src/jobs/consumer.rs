@@ -16,7 +16,8 @@ use worker::{
 use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, KeyTraffic, Notify};
 use super::source::{Chunks, SourceError};
 use super::{audio, storage, CoverCache};
-use crate::{cost, now_ms, upstream};
+use crate::cost::{self, Phase};
+use crate::{now_ms, upstream};
 
 const ASSET_ATTEMPTS: u32 = 3;
 const PDF: &str = "application/pdf";
@@ -77,6 +78,7 @@ async fn handle(message: &Message<Task>, env: &Env) -> Next {
 }
 
 async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
+    let delivery_started = now_ms();
     let acquired: Acquired = match ledger::call(
         env,
         &Command::Acquire {
@@ -112,6 +114,7 @@ async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
         return Next::Ack;
     };
     let started = now_ms();
+    let acquire_ms = started.saturating_sub(delivery_started);
     let mut usage = R2Usage::default();
     let (result, activity) = cost::measure(audio::store_track(
         env,
@@ -146,6 +149,13 @@ async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
             false,
         ),
     };
+    let stored_ms = now_ms().saturating_sub(started);
+    let mut phases = activity.phases;
+    phases.add(Phase::Acquire, acquire_ms);
+    let (next, complete_ms) =
+        finish_track(env, id, index, token, outcome, usage, key_traffic).await;
+    phases.add(Phase::Complete, complete_ms);
+    let wall_ms = now_ms().saturating_sub(delivery_started);
     console_log!(
         "{}",
         json!({
@@ -154,13 +164,16 @@ async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
             "credential_id": super::job_credential_id(&job.key_sha256),
             "job": job.id,
             "track": index,
-            "ms": now_ms().saturating_sub(started),
+            "ms": stored_ms,
+            "wall_ms": wall_ms,
+            "phase_ms": phases.fields(),
             "bytes": bytes,
             "error": error,
             "resumed": resumed,
         })
     );
-    finish_track(env, id, index, token, outcome, usage, key_traffic).await
+    cost::write_track_phases(env, error.unwrap_or("stored"), wall_ms, bytes, &phases);
+    next
 }
 
 async fn finish_track(
@@ -171,12 +184,13 @@ async fn finish_track(
     outcome: Outcome,
     usage: R2Usage,
     key_traffic: Option<KeyTraffic>,
-) -> Next {
+) -> (Next, u64) {
     let retry_delay = match &outcome {
         Outcome::Failed { retry_delay, .. } => *retry_delay,
         Outcome::Stored(_) => 0,
     };
-    let completion: catalog_core::jobs::Completion = match ledger::call(
+    let started = now_ms();
+    let completion: Result<catalog_core::jobs::Completion, _> = ledger::call(
         env,
         &Command::Complete {
             id: id.to_owned(),
@@ -187,20 +201,22 @@ async fn finish_track(
             key_traffic,
         },
     )
-    .await
-    {
+    .await;
+    let complete_ms = now_ms().saturating_sub(started);
+    let completion = match completion {
         Ok(completion) => completion,
         // The lease expires and the redelivered message runs the track again.
-        Err(_) => return Next::Retry(60),
+        Err(_) => return (Next::Retry(60), complete_ms),
     };
     if completion.notify {
         enqueue_callback(env, id).await;
     }
-    if completion.retry {
+    let next = if completion.retry {
         Next::Retry(retry_delay)
     } else {
         Next::Ack
-    }
+    };
+    (next, complete_ms)
 }
 
 pub(super) async fn enqueue_callback(env: &Env, id: &str) {

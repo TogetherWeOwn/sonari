@@ -6,8 +6,10 @@ use catalog_core::jobs::R2Usage;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod phase;
 mod report;
 
+pub(crate) use phase::{Phase, Phases};
 pub(crate) use report::daily;
 
 pub(crate) const CREDENTIAL_REFRESH: &str = "credential_refresh";
@@ -17,6 +19,7 @@ pub(crate) struct Activity {
     pub(crate) traffic: Traffic,
     match_kv_reads: u64,
     r2: R2Usage,
+    pub(crate) phases: Phases,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -58,6 +61,7 @@ pub(crate) async fn measure<F: Future>(future: F) -> (F::Output, Activity) {
         parent.traffic.add(activity.traffic);
         parent.match_kv_reads += activity.match_kv_reads;
         parent.r2.add(activity.r2);
+        parent.phases.add_all(activity.phases);
     });
     (output, activity)
 }
@@ -92,6 +96,46 @@ pub(crate) fn file_bytes(bytes: u64) {
     record(|activity| activity.traffic.r2_bytes_served += bytes);
 }
 
+/// Run a leaf wait and add its wall time to the enclosing delivery's phases.
+pub(crate) async fn timed<F: Future>(phase: Phase, future: F) -> F::Output {
+    let started = crate::now_ms();
+    let output = future.await;
+    let elapsed = crate::now_ms().saturating_sub(started);
+    record(|activity| activity.phases.add(phase, elapsed));
+    output
+}
+
+/// Blob 1 of a per-track phase point. The daily readback selects day strings in blob 1
+/// and this sorts after every one of them, so the two kinds of point never mix.
+const TRACK_PHASES_POINT: &str = "job_phases";
+
+/// One Analytics Engine point per finished track delivery: wall and byte totals, then one
+/// column per phase in `Phase` order. Deployments without the dataset skip it.
+pub(crate) fn write_track_phases(
+    env: &worker::Env,
+    outcome: &str,
+    wall_ms: u64,
+    bytes: u64,
+    phases: &Phases,
+) {
+    let Ok(dataset) = env.analytics_engine(report::DATASET_BINDING) else {
+        return;
+    };
+    let doubles: Vec<f64> = [wall_ms, bytes]
+        .into_iter()
+        .chain(phases.all_ms())
+        .map(|value| value as f64)
+        .collect();
+    let written = worker::AnalyticsEngineDataPointBuilder::new()
+        .indexes([TRACK_PHASES_POINT])
+        .blobs([TRACK_PHASES_POINT, outcome, "v1"])
+        .doubles(doubles)
+        .write_to(&dataset);
+    if written.is_err() {
+        worker::console_log!("{}", json!({"event": "job_phases_write_failed"}));
+    }
+}
+
 pub(crate) fn r2(usage: R2Usage) {
     record(|activity| activity.r2.add(usage));
 }
@@ -122,6 +166,30 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
+
+    #[test]
+    fn phase_points_never_match_a_daily_readback_day() {
+        // The readback selects blob 1 >= start day and < end day, as strings.
+        assert!(TRACK_PHASES_POINT > "9999-12-31");
+    }
+
+    #[test]
+    fn nested_activity_adds_phases_to_invocation_totals() {
+        let mut invocation = pin!(measure(async {
+            let (_, work) = measure(async {
+                record(|activity| activity.phases.add(Phase::Copy, 5));
+            })
+            .await;
+            record(|activity| activity.phases.add(Phase::Copy, 2));
+            work.phases.ms(Phase::Copy)
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready((inner, invocation)) = invocation.as_mut().poll(&mut cx) else {
+            panic!("test future suspended");
+        };
+        assert_eq!(inner, 5);
+        assert_eq!(invocation.phases.ms(Phase::Copy), 7);
+    }
 
     #[test]
     fn nested_activity_adds_to_invocation_totals() {
