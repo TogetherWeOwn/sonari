@@ -11,31 +11,9 @@ use crate::{routes::Query, ApiError, Caller};
 
 const BATCH_SIZE: u32 = 32;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Status {
-    Queued,
-    Running,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-impl From<JobStatus> for Status {
-    fn from(status: JobStatus) -> Self {
-        match status {
-            JobStatus::Queued => Self::Queued,
-            JobStatus::Running => Self::Running,
-            JobStatus::Done => Self::Done,
-            JobStatus::Failed | JobStatus::Partial => Self::Failed,
-            JobStatus::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Options {
-    status: Option<Status>,
+    status: Option<JobStatus>,
     since_ms: u64,
     limit: usize,
     after: Option<Position>,
@@ -45,11 +23,12 @@ impl Options {
     fn parse(query: &Query) -> Result<Self, ApiError> {
         let status = match query.get("status") {
             None => None,
-            Some("queued") => Some(Status::Queued),
-            Some("running") => Some(Status::Running),
-            Some("done") => Some(Status::Done),
-            Some("failed") => Some(Status::Failed),
-            Some("cancelled") => Some(Status::Cancelled),
+            Some("queued") => Some(JobStatus::Queued),
+            Some("running") => Some(JobStatus::Running),
+            Some("done") => Some(JobStatus::Done),
+            Some("partial") => Some(JobStatus::Partial),
+            Some("failed") => Some(JobStatus::Failed),
+            Some("cancelled") => Some(JobStatus::Cancelled),
             Some(_) => return Err(ApiError::INVALID_JOB_STATUS),
         };
         let since_ms = query
@@ -129,7 +108,7 @@ struct Item {
     kind: JobKind,
     catalog_id: String,
     quality: u8,
-    status: Status,
+    status: JobStatus,
     tracks_done: usize,
     tracks_failed: usize,
     tracks_total: usize,
@@ -160,8 +139,14 @@ impl PageBuilder<'_> {
         {
             return Ok(());
         }
-        let status = Status::from(job.status());
-        if self.options.status.is_some_and(|filter| filter != status) {
+        let status = job.status();
+        let matches_status = match self.options.status {
+            None => true,
+            // Preserve the history returned by the existing failed filter.
+            Some(JobStatus::Failed) => matches!(status, JobStatus::Failed | JobStatus::Partial),
+            Some(filter) => filter == status,
+        };
+        if !matches_status {
             return Ok(());
         }
         let position = Position {
@@ -407,26 +392,27 @@ mod tests {
             queued.clone(),
             running.clone(),
         ];
-        let result = page(&jobs, "status=failed&since=1970-01-01T01:00:01%2B01:00");
+        let result = page(&jobs, "status=partial&since=1970-01-01T01:00:01%2B01:00");
         assert_eq!(
             serde_json::to_value(result).unwrap(),
             json!({
                 "items": [{"id": partial.id, "type": "album", "catalog_id": "9", "quality": 6,
-                           "status": "failed", "tracks_done": 1, "tracks_failed": 1, "tracks_total": 2,
+                           "status": "partial", "tracks_done": 1, "tracks_failed": 1, "tracks_total": 2,
                            "created_at": "1970-01-01T00:00:01.000Z", "updated_at": "1970-01-01T00:00:03.500Z"}],
                 "next_cursor": null,
             })
         );
         assert!(
-            page(&jobs, "status=failed&since=1970-01-01T00:00:01.000001Z")
+            page(&jobs, "status=partial&since=1970-01-01T00:00:01.000001Z")
                 .items
                 .is_empty()
         );
-        assert!(
-            page(&jobs, "status=failed&since=1970-01-01T00:00:01.0000000001Z")
-                .items
-                .is_empty()
-        );
+        assert!(page(
+            &jobs,
+            "status=partial&since=1970-01-01T00:00:01.0000000001Z"
+        )
+        .items
+        .is_empty());
         for (status, id) in [
             ("cancelled", cancelled.id),
             ("queued", queued.id),
@@ -439,11 +425,55 @@ mod tests {
     }
 
     #[test]
+    fn job_list_partial_filter_is_exact_and_failed_filter_includes_partial() {
+        let mut partial = job(1, 1000, "caller");
+        partial.tracks[0].state = TaskState::Done;
+        partial.tracks[1].state = TaskState::Failed;
+
+        let mut failed = job(2, 2000, "caller");
+        for track in &mut failed.tracks {
+            track.state = TaskState::Failed;
+        }
+
+        let mut done = job(3, 3000, "caller");
+        for track in &mut done.tracks {
+            track.state = TaskState::Done;
+        }
+
+        let mut running = job(4, 4000, "caller");
+        running.tracks[0].state = TaskState::Failed;
+
+        let jobs = [partial, failed, done, running];
+        let all = serde_json::to_value(page(&jobs, "")).unwrap();
+        let items = all["items"].as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item["status"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["running", "done", "failed", "partial"]
+        );
+        assert_eq!(
+            serde_json::to_value(page(&jobs, "status=partial")).unwrap(),
+            json!({"items": [&items[3]], "next_cursor": null})
+        );
+
+        let first = serde_json::to_value(page(&jobs, "status=failed&limit=1")).unwrap();
+        assert_eq!(first["items"], json!([&items[2]]));
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let next = page(&jobs, &format!("status=failed&limit=1&cursor={cursor}"));
+        assert_eq!(
+            serde_json::to_value(next).unwrap(),
+            json!({"items": [&items[3]], "next_cursor": null})
+        );
+    }
+
+    #[test]
     fn job_list_validates_queries() {
         assert_eq!(Options::parse(&query("")).ok().unwrap().limit, 20);
         assert_eq!(Options::parse(&query("limit=100")).ok().unwrap().limit, 100);
         for (query_text, code) in [
-            ("status=partial", "invalid_job_status"),
+            ("status=unknown", "invalid_job_status"),
             ("since=1970-01-01", "invalid_since"),
             ("limit=0", "invalid_pagination"),
             ("limit=101", "invalid_pagination"),

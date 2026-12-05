@@ -65,7 +65,7 @@ errors! {
     INVALID_FEATURED_TYPE => (400, "invalid_featured_type", false, "The featured collection type is unsupported for this route."),
     INVALID_IDENTIFIER => (400, "invalid_identifier", false, "An identifier or identifier-like filter has an invalid value for this route."),
     INVALID_ISRC => (400, "invalid_isrc", false, "The value is not a valid ISRC."),
-    INVALID_JOB_STATUS => (400, "invalid_job_status", false, "Job status must be queued, running, done, failed or cancelled."),
+    INVALID_JOB_STATUS => (400, "invalid_job_status", false, "Job status must be queued, running, done, partial, failed or cancelled."),
     INVALID_JOB_TYPE => (400, "invalid_job_type", false, "Job type must be track, album or playlist."),
     INVALID_JSON => (400, "invalid_json", false, "The request could not be read as the expected JSON object."),
     INVALID_LIBRARY_TYPE => (400, "invalid_library_type", false, "The requested library filter is unsupported for this route."),

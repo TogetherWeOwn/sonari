@@ -316,12 +316,13 @@
       "get": {
         "operationId": "listDownloadJobs",
         "summary": "List jobs created by the calling credential",
-        "description": "Lists retained jobs newest first by creation time, with job ID descending for ties. Each page reflects the current job states. A partially successful job appears as failed here and retains its completed track count.",
+        "description": "Lists retained jobs newest first by creation time, with job ID descending for ties. Each page reflects the current job states. A finished job with both successful and failed tracks has status partial.",
         "x-access": "download",
         "parameters": [
           {
             "name": "status",
             "in": "query",
+            "description": "Filter by status. The failed filter includes both failed and partial jobs. The partial filter includes only partial jobs.",
             "schema": {"$ref": "#/components/schemas/JobListStatus"}
           },
           {
@@ -2309,7 +2310,7 @@
         },
         "required": ["items", "total", "offset", "limit"]
       },
-      "JobListStatus": {"type": "string", "enum": ["queued", "running", "done", "failed", "cancelled"]},
+      "JobListStatus": {"type": "string", "enum": ["queued", "running", "done", "partial", "failed", "cancelled"]},
       "JobList": {
         "type": "object",
         "additionalProperties": false,
@@ -3206,7 +3207,7 @@
     },
     "invalid_isrc": {"statuses": [400], "meaning": "The value is not a valid ISRC.", "retryable": false},
     "invalid_job_idempotency_key": {"statuses": [400], "meaning": "Send one Idempotency-Key of 1 to 128 visible ASCII characters excluding commas.", "retryable": false},
-    "invalid_job_status": {"statuses": [400], "meaning": "Job status must be queued, running, done, failed or cancelled.", "retryable": false},
+    "invalid_job_status": {"statuses": [400], "meaning": "Job status must be queued, running, done, partial, failed or cancelled.", "retryable": false},
     "invalid_job_type": {"statuses": [400], "meaning": "Job type must be track, album or playlist.", "retryable": false},
     "invalid_json": {"statuses": [400], "meaning": "The request could not be read as the expected JSON object.", "retryable": false},
     "invalid_key_id": {"statuses": [400], "meaning": "The credential ID must be the 64 lowercase hex characters returned by inventory.", "retryable": false},

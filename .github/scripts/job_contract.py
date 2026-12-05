@@ -198,7 +198,7 @@ def verify_errors(api, owner):
                 error="unknown_field")
     api.request("oversized job", "/v1/jobs", owner, (413,), payload={"id": "0" * 16384},
                 error="body_too_large")
-    for query, code in (("status=partial", "invalid_job_status"), ("since=yesterday", "invalid_since"),
+    for query, code in (("status=unknown", "invalid_job_status"), ("since=yesterday", "invalid_since"),
                         ("limit=101", "invalid_pagination"), ("cursor=invalid", "invalid_cursor")):
         api.request("invalid job listing filter", f"/v1/jobs?{query}", owner, (400,), error=code)
 
@@ -473,6 +473,8 @@ def verify_job_list(api, owner, key, album, cancelled_id, track):
     page, _ = api.request("list cancelled jobs", "/v1/jobs?status=cancelled", key, (200,))
     require(cancelled["status"] == "cancelled" and page == {"items": [cancelled], "next_cursor": None},
             "job listing omitted the cancelled job")
+    page, _ = api.request("list partially completed jobs", "/v1/jobs?status=partial", key, (200,))
+    require(page == {"items": [], "next_cursor": None}, "partial filter returned a done or cancelled job")
     owner_page, _ = api.request("owner cannot list service jobs", "/v1/jobs", owner, (200,))
     require(owner_page == {"items": [], "next_cursor": None}, "another key's jobs appeared in the list")
 
