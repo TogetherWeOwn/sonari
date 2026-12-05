@@ -2,16 +2,18 @@
 
 use std::collections::BTreeSet;
 
-use catalog_core::jobs::{hex, reader_label, Policies, Scope, OWNER};
+use catalog_core::jobs::{hex, reader_label, utc_day, Policies, Scope, OWNER};
 use serde::Serialize;
 use serde_json::json;
-use worker::{console_log, Context, Env, Response};
+use worker::{console_log, Context, Env, Request, Response};
 
 use crate::jobs::{
-    ledger::{self, Command, UsageKey, UsageReport, UsageSnapshot},
+    ledger::{self, Command, DailyUsage, UsageKey, UsageReport, UsageSnapshot, RETENTION_MS},
     policies,
 };
-use crate::{now_ms, reader_hashes, reader_keys, ApiError, Caller};
+use crate::{
+    cost::Traffic, now_ms, reader_hashes, reader_keys, routes::Query, ApiError, Caller, RequestLog,
+};
 
 #[derive(Serialize)]
 struct KeyUsage {
@@ -65,18 +67,33 @@ async fn count_request(
     hash: String,
     at_ms: u64,
     read: Vec<UsageKey>,
+    traffic: Traffic,
 ) -> Result<UsageReport, ApiError> {
-    ledger::call(env, &Command::KeyRequest { hash, at_ms, read }).await
+    ledger::call(
+        env,
+        &Command::KeyRequest {
+            hash,
+            at_ms,
+            read,
+            traffic,
+        },
+    )
+    .await
 }
 
-pub(crate) fn record_request(env: &Env, ctx: &Context, caller: &Caller, request_id: &str) {
+pub(crate) fn record_request(
+    env: &Env,
+    ctx: &Context,
+    hash: String,
+    at_ms: u64,
+    traffic: Traffic,
+    log: &RequestLog,
+) {
     let env = env.clone();
-    let hash = caller.key_sha256();
-    let label = caller.label.clone();
-    let request_id = request_id.to_owned();
-    let at_ms = now_ms();
+    let label = log.key.clone();
+    let request_id = log.request_id.clone();
     ctx.wait_until(async move {
-        if let Err(error) = count_request(&env, hash, at_ms, Vec::new()).await {
+        if let Err(error) = count_request(&env, hash, at_ms, Vec::new(), traffic).await {
             console_log!(
                 "{}",
                 json!({"event": "key_usage_failed", "request_id": request_id,
@@ -86,14 +103,20 @@ pub(crate) fn record_request(env: &Env, ctx: &Context, caller: &Caller, request_
     });
 }
 
+impl UsageKey {
+    fn own(caller: &Caller) -> Self {
+        Self {
+            label: caller.label.clone(),
+            hash: caller.key_sha256(),
+        }
+    }
+}
+
 pub(crate) async fn self_usage(env: &Env, caller: &Caller) -> Result<Response, ApiError> {
     let policies = policies(env)?;
-    let read = vec![UsageKey {
-        label: caller.label.clone(),
-        hash: caller.key_sha256(),
-    }];
+    let read = vec![UsageKey::own(caller)];
     let UsageReport { day, mut snapshots } =
-        count_request(env, caller.key_sha256(), now_ms(), read).await?;
+        count_request(env, caller.key_sha256(), now_ms(), read, Traffic::default()).await?;
     let usage = snapshots.pop().ok_or(ApiError::INTERNAL)?;
     let key = KeyUsage::new(&policies, caller.label.clone(), false, usage);
     Response::from_json(&SelfUsage { day, key }).map_err(|_| ApiError::INTERNAL)
@@ -101,21 +124,7 @@ pub(crate) async fn self_usage(env: &Env, caller: &Caller) -> Result<Response, A
 
 pub(crate) async fn summary(env: &Env, caller: &Caller) -> Result<Response, ApiError> {
     let policies = policies(env)?;
-    let mut seen = BTreeSet::new();
-    // Follow authentication precedence when the same credential appears in multiple secrets.
-    let configured: Vec<_> = std::iter::once((OWNER.to_owned(), caller.hash, false))
-        .chain(
-            policies
-                .service_keys()
-                .map(|(label, hash, revoked)| (label.to_owned(), hash, revoked)),
-        )
-        .chain(
-            reader_hashes(&reader_keys(env))?
-                .into_iter()
-                .map(|hash| (reader_label(&hash), hash, false)),
-        )
-        .filter(|(_, hash, _)| seen.insert(*hash))
-        .collect();
+    let configured = configured_keys(env, caller, &policies)?;
     let read = configured
         .iter()
         .map(|(label, hash, _)| UsageKey {
@@ -124,7 +133,7 @@ pub(crate) async fn summary(env: &Env, caller: &Caller) -> Result<Response, ApiE
         })
         .collect();
     let UsageReport { day, snapshots } =
-        count_request(env, caller.key_sha256(), now_ms(), read).await?;
+        count_request(env, caller.key_sha256(), now_ms(), read, Traffic::default()).await?;
     if snapshots.len() != configured.len() {
         return Err(ApiError::INTERNAL);
     }
@@ -136,10 +145,143 @@ pub(crate) async fn summary(env: &Env, caller: &Caller) -> Result<Response, ApiE
     Response::from_json(&Summary { day, keys }).map_err(|_| ApiError::INTERNAL)
 }
 
+fn configured_keys(
+    env: &Env,
+    owner: &Caller,
+    policies: &Policies,
+) -> Result<Vec<(String, [u8; 32], bool)>, ApiError> {
+    let mut seen = BTreeSet::new();
+    // Follow authentication precedence when the same credential appears in multiple secrets.
+    Ok(std::iter::once((OWNER.to_owned(), owner.hash, false))
+        .chain(
+            policies
+                .service_keys()
+                .map(|(label, hash, revoked)| (label.to_owned(), hash, revoked)),
+        )
+        .chain(
+            reader_hashes(&reader_keys(env))?
+                .into_iter()
+                .map(|hash| (reader_label(&hash), hash, false)),
+        )
+        .filter(|(_, hash, _)| seen.insert(*hash))
+        .collect())
+}
+
+#[derive(Serialize)]
+struct KeyHistory {
+    label: String,
+    days: Vec<DailyUsage>,
+}
+
+pub(crate) async fn history(
+    req: &Request,
+    env: &Env,
+    caller: &Caller,
+) -> Result<Response, ApiError> {
+    let url = req.url().map_err(|_| ApiError::INVALID_REQUEST_URL)?;
+    let query = Query::parse(&url)?;
+    let key = query.get("key");
+    let all = match query.get("all") {
+        None | Some("false") => false,
+        Some("true") if key.is_none() => true,
+        _ => return Err(ApiError::INVALID_USAGE_SELECTOR),
+    };
+    let target = key.unwrap_or(&caller.label);
+    let read = if !all && target == caller.label {
+        vec![UsageKey::own(caller)]
+    } else {
+        if caller.label != OWNER {
+            return Err(ApiError::FORBIDDEN);
+        }
+        let configured = configured_keys(env, caller, &policies(env)?)?;
+        let read: Vec<_> = configured
+            .into_iter()
+            .filter(|(label, _, _)| all || target == label)
+            .map(|(label, hash, _)| UsageKey {
+                label,
+                hash: hex(&hash),
+            })
+            .collect();
+        if read.is_empty() {
+            return Err(ApiError::NOT_FOUND);
+        }
+        read
+    };
+    let days = usage_days(query.get("from"), query.get("to"), now_ms())?;
+    let labels: Vec<_> = read.iter().map(|key| key.label.clone()).collect();
+    let daily: Vec<Vec<DailyUsage>> =
+        ledger::call(env, &Command::KeyHistory { keys: read, days }).await?;
+    if daily.len() != labels.len() {
+        return Err(ApiError::INTERNAL);
+    }
+    let keys: Vec<_> = labels
+        .into_iter()
+        .zip(daily)
+        .map(|(label, days)| KeyHistory { label, days })
+        .collect();
+    Response::from_json(&json!({"keys": keys})).map_err(|_| ApiError::INTERNAL)
+}
+
+fn usage_days(from: Option<&str>, to: Option<&str>, now: u64) -> Result<Vec<String>, ApiError> {
+    const DAY_MS: u64 = 86_400_000;
+    // The ledger retains the current UTC day and the preceding 30. Matching
+    // canonical dates here also rejects impossible dates and bounds the reads.
+    let days: Vec<_> = (0..=RETENTION_MS / DAY_MS)
+        .rev()
+        .filter_map(|offset| now.checked_sub(offset * DAY_MS).map(utc_day))
+        .collect();
+    let today = days.last().ok_or(ApiError::INTERNAL)?;
+    let to = to.unwrap_or(today);
+    let from = from.unwrap_or(to);
+    let first = days.iter().position(|day| day == from);
+    let last = days.iter().position(|day| day == to);
+    match (first, last) {
+        (Some(first), Some(last)) if first <= last => Ok(days[first..=last].to_vec()),
+        _ => Err(ApiError::INVALID_USAGE_RANGE),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, to_value};
+
+    #[test]
+    fn usage_dates_are_inclusive_canonical_and_bounded_by_retention() {
+        let now = 1_796_256_000_000; // 2026-12-03 at 00:00 UTC
+        assert_eq!(
+            usage_days(None, None, now).unwrap_or_else(|error| panic!("{}", error.code())),
+            ["2026-12-03"]
+        );
+        assert_eq!(
+            usage_days(None, Some("2026-12-02"), now)
+                .unwrap_or_else(|error| panic!("{}", error.code())),
+            ["2026-12-02"]
+        );
+        assert_eq!(
+            usage_days(Some("2026-11-30"), None, now)
+                .unwrap_or_else(|error| panic!("{}", error.code())),
+            ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"]
+        );
+        assert_eq!(
+            usage_days(Some("2026-11-03"), None, now)
+                .unwrap_or_else(|error| panic!("{}", error.code()))
+                .len(),
+            31
+        );
+        for (from, to) in [
+            ("2026-11-02", "2026-12-03"),
+            ("2026-12-01", "2026-12-04"),
+            ("2026-12-03", "2026-12-02"),
+            ("2026-11-31", "2026-12-01"),
+            ("2026-12-2", "2026-12-03"),
+        ] {
+            assert_eq!(
+                usage_days(Some(from), Some(to), now).unwrap_err().code(),
+                "invalid_usage_range"
+            );
+        }
+    }
 
     #[test]
     fn usage_response_exposes_only_policy_limits_and_counts() {

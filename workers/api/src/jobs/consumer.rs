@@ -13,10 +13,10 @@ use worker::{
     Method, QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
-use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, Notify};
+use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, KeyTraffic, Notify};
 use super::source::{Chunks, SourceError, TaggedSource, TrackSource};
 use super::{audio, storage, CoverCache};
-use crate::{now_ms, upstream};
+use crate::{cost, now_ms, upstream};
 
 /// Queue `max_retries`; a track still waiting for a slot near this gives up instead of
 /// silently dropping (which would leave its job open).
@@ -142,7 +142,11 @@ async fn run_track(
     };
     let started = now_ms();
     let mut usage = R2Usage::default();
-    let result = audio::store_track(env, source, &job, task, index, &mut usage).await;
+    let (result, activity) = cost::measure(audio::store_track(
+        env, source, &job, task, index, &mut usage,
+    ))
+    .await;
+    let key_traffic = KeyTraffic::from_job(&job, started, activity.traffic);
     crate::cost::r2(usage);
     let (outcome, bytes, error) = match result {
         Ok(file) => {
@@ -175,7 +179,7 @@ async fn run_track(
             "error": error,
         })
     );
-    finish_track(env, id, index, token, outcome, usage).await
+    finish_track(env, id, index, token, outcome, usage, key_traffic).await
 }
 
 async fn finish_track(
@@ -185,6 +189,7 @@ async fn finish_track(
     token: u64,
     outcome: Outcome,
     usage: R2Usage,
+    key_traffic: Option<KeyTraffic>,
 ) -> Next {
     let retry_delay = match &outcome {
         Outcome::Failed { retry_delay, .. } => *retry_delay,
@@ -198,6 +203,7 @@ async fn finish_track(
             token,
             outcome,
             usage,
+            key_traffic,
         },
     )
     .await
@@ -252,57 +258,64 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
         return Next::Retry(60);
     };
     let mut usage = R2Usage::default();
-    let mut results = Vec::with_capacity(job.assets.len());
-    let mut retry = None;
-    for asset in &job.assets {
-        if asset.state.terminal() {
-            results.push(Err("already_recorded".to_owned()));
-            continue;
-        }
-        let key = object_key(&job.id, &asset.name);
-        let (result, content_type) = match asset.kind {
-            AssetKind::Cover => {
-                let content_type = "image/jpeg";
-                let body = fetch_job_cover(
-                    env,
-                    &asset.source,
-                    &mut CoverCache::new(env, &bucket, id, None, &mut usage),
-                    id,
-                )
-                .await;
-                let result = match body {
-                    Ok(body) => {
-                        storage::upload(&bucket, &key, content_type, body, &mut usage).await
-                    }
-                    Err(error) => Err(error),
-                };
-                (result, content_type)
+    let started = now_ms();
+    let ((results, retry), activity) = cost::measure(async {
+        let mut results = Vec::with_capacity(job.assets.len());
+        let mut retry = None;
+        for asset in &job.assets {
+            if asset.state.terminal() {
+                results.push(Err("already_recorded".to_owned()));
+                continue;
             }
-            AssetKind::Booklet => (
-                store_booklet(env, &bucket, &key, &asset.source, &mut usage).await,
-                PDF,
-            ),
-        };
-        if let Err(error) = &result {
-            if error.retryable {
-                retry = Some(retry.unwrap_or(0u32).max(error.retry_after));
+            let key = object_key(&job.id, &asset.name);
+            let (result, content_type) = match asset.kind {
+                AssetKind::Cover => {
+                    let content_type = "image/jpeg";
+                    let body = fetch_job_cover(
+                        env,
+                        &asset.source,
+                        &mut CoverCache::new(env, &bucket, id, None, &mut usage),
+                        id,
+                    )
+                    .await;
+                    let result = match body {
+                        Ok(body) => {
+                            storage::upload(&bucket, &key, content_type, body, &mut usage).await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    (result, content_type)
+                }
+                AssetKind::Booklet => (
+                    store_booklet(env, &bucket, &key, &asset.source, &mut usage).await,
+                    PDF,
+                ),
+            };
+            if let Err(error) = &result {
+                if error.retryable {
+                    retry = Some(retry.unwrap_or(0u32).max(error.retry_after));
+                }
             }
+            results.push(
+                result
+                    .map(|bytes| StoredFile {
+                        name: asset.name.clone(),
+                        bytes,
+                        content_type: content_type.to_owned(),
+                        format_id: None,
+                    })
+                    .map_err(|error| error.code),
+            );
         }
-        results.push(
-            result
-                .map(|bytes| StoredFile {
-                    name: asset.name.clone(),
-                    bytes,
-                    content_type: content_type.to_owned(),
-                    format_id: None,
-                })
-                .map_err(|error| error.code),
-        );
-    }
+        (results, retry)
+    })
+    .await;
+    let key_traffic = KeyTraffic::from_job(&job, started, activity.traffic);
     crate::cost::r2(usage);
     if let Some(retry_after) = retry.filter(|_| attempts < ASSET_ATTEMPTS) {
         // Stored objects are overwritten on the next attempt; nothing is recorded yet.
-        let _ = ledger::call::<serde_json::Value>(env, &Command::Usage { usage }).await;
+        let _ =
+            ledger::call::<serde_json::Value>(env, &Command::Usage { usage, key_traffic }).await;
         return Next::Retry(track_retry_delay(
             attempts,
             worker::js_sys::Math::random(),
@@ -315,6 +328,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
             id: id.to_owned(),
             results,
             usage,
+            key_traffic,
         },
     )
     .await
@@ -338,9 +352,11 @@ async fn store_booklet(
 ) -> Result<u64, SourceError> {
     let cache_key = format!("cache/booklets/v1/{:x}", Sha256::digest(url.as_bytes()));
     if let Some(body) = read_booklet(bucket, &cache_key, usage).await {
+        cost::cache(true);
         return storage::upload(bucket, job_key, PDF, body, usage).await;
     }
 
+    cost::cache(false);
     let bytes = storage::upload(bucket, job_key, PDF, fetch_public(env, url).await?, usage).await?;
     // Keep the downloadable job output at its original key. A cache copy is best effort.
     if let Some(body) = read_booklet(bucket, job_key, usage).await {

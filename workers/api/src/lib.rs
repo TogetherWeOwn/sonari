@@ -68,6 +68,7 @@ struct RequestLog {
     cache_hit: bool,
     /// Audit trail: which configured key called (label only, never the key) and which job.
     key: Option<String>,
+    usage_hash: Option<String>,
     job: Option<String>,
 }
 
@@ -114,6 +115,14 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         ..RequestLog::default()
     };
     let (result, activity) = cost::measure(handle(&req, &env, &ctx, route, &mut log)).await;
+    if let Some(hash) = log.usage_hash.take() {
+        let traffic = if matches!(route, Route::TlsTrace) {
+            cost::Traffic::default()
+        } else {
+            activity.traffic
+        };
+        keys::record_request(&env, &ctx, hash, started, traffic, &log);
+    }
     let (mut response, error) = match result {
         Ok(response) => (response, None),
         Err(error) => (error.response(&log.request_id)?, Some(error.code())),
@@ -191,7 +200,7 @@ async fn handle(
             Route::KeyUsage => return keys::summary(env, caller).await,
             _ => {}
         }
-        keys::record_request(env, ctx, caller, &log.request_id);
+        log.usage_hash = Some(caller.key_sha256());
     }
     if matches!(route, Route::Health) {
         return health(env, log.version.as_deref());
@@ -200,6 +209,7 @@ async fn handle(
     if let Some(caller) = &caller {
         match route {
             Route::Canary => return canary::prepare(env).await,
+            Route::Usage => return keys::history(req, env, caller).await,
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) => return jobs::status(env, id, caller).await,
             Route::JobRedeliver(id) => return jobs::redeliver(env, id, caller).await,

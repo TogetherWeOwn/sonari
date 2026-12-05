@@ -63,6 +63,8 @@ errors! {
     INVALID_SEARCH_QUERY => (400, "invalid_search_query"),
     INVALID_SEARCH_TYPE => (400, "invalid_search_type"),
     INVALID_UPC => (400, "invalid_upc"),
+    INVALID_USAGE_RANGE => (400, "invalid_usage_range"),
+    INVALID_USAGE_SELECTOR => (400, "invalid_usage_selector"),
     JOB_LEDGER_UNAVAILABLE => (503, "job_ledger_unavailable"),
     JOBS_IN_FLIGHT_LIMIT => (429, "jobs_in_flight_limit"),
     LENGTH_REQUIRED => (411, "length_required"),

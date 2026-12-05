@@ -31,6 +31,7 @@ pub enum Route<'a> {
     Match,
     KeySelf,
     KeyUsage,
+    Usage,
     Jobs,
     Job(&'a str),
     JobRedeliver(&'a str),
@@ -74,6 +75,7 @@ routes! {
     ["match"] => Self::Match,
     ["keys", "self"] => Self::KeySelf,
     ["keys", "usage"] => Self::KeyUsage,
+    ["usage"] => Self::Usage,
     ["session", "status"] => Self::SessionStatus,
     ["ops", "smoke-canary"] => Self::Canary,
     ["ops", "tls"] => Self::TlsTrace,
@@ -129,6 +131,7 @@ impl<'a> Route<'a> {
             Self::Match => "/v1/match",
             Self::KeySelf => "/v1/keys/self",
             Self::KeyUsage => "/v1/keys/usage",
+            Self::Usage => "/v1/usage",
             Self::Jobs => "/v1/jobs",
             Self::Job(_) => "/v1/jobs/:id",
             Self::JobRedeliver(_) => "/v1/jobs/:id/callback/redeliver",
@@ -140,7 +143,7 @@ impl<'a> Route<'a> {
     pub fn access(self) -> Access {
         match self {
             Self::SessionStatus | Self::TlsTrace | Self::KeyUsage | Self::Canary => Access::Owner,
-            Self::OpenApi | Self::KeySelf => Access::AnyKey,
+            Self::OpenApi | Self::KeySelf | Self::Usage => Access::AnyKey,
             Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
             Self::TrackFile(_)
             | Self::TrackDownload(_)
@@ -258,6 +261,7 @@ impl<'a> Route<'a> {
             | Self::TrackDownload(_)
             | Self::KeySelf
             | Self::KeyUsage
+            | Self::Usage
             | Self::Jobs
             | Self::Job(_)
             | Self::JobRedeliver(_)
