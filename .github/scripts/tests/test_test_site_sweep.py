@@ -8,24 +8,25 @@ NOW = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)
 def iso(h): return (NOW - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
 class FakeCF:
-    def __init__(self, scripts=(), d1=(), r2=(), domains=(), r2_full=(), kv=(), kv_seen=None, queues=(), hyperdrive=()):
+    def __init__(self, scripts=(), d1=(), r2=(), domains=(), r2_full=(), kv=(), kv_seen=None, queues=(),
+                 hyperdrive=(), propagate=True):
         self.kv_marks = dict(kv_seen or {})
         self.data = {"workers/scripts": list(scripts), "d1/database": list(d1), "r2/buckets": list(r2),
                      "queues": list(queues), "storage/kv/namespaces": list(kv), "hyperdrive/configs": list(hyperdrive), "workers/domains": list(domains)}
-        self.deleted, self.r2_full, self.a, self.t = [], set(r2_full), "acct", "tok"
+        self.deleted, self.r2_full, self.propagate = [], set(r2_full), propagate
         self.bindings, self.patched, self.failures = {}, [], set()
         self.http = lambda *a, **k: (200, {})
-    def get_all(self, path, key=None): return self.data[path]
+    def get_all(self, path, key=None): return self.data.get(path, [])
     def read(self, path):
         if path.startswith("queues/"):
             return next((queue for queue in self.data["queues"] if queue["queue_id"] == path.split("/")[1]), None)
-        return {"bindings": self.bindings[path.split("/")[2]]}
+        return {"bindings": self.bindings.get(path.split("/")[2], [])}
     def patch_bindings(self, path, bindings):
         self.patched.append((path, bindings, list(self.deleted)))
         for queue in self.data["queues"]:
             queue.pop("producers", None)
-    def kv_seen(self, ns_id, now):
-        return self.kv_marks.setdefault(ns_id, now)
+    def kv_seen(self, ns_id, now, *, mark=False):
+        return self.kv_marks.setdefault(ns_id, now) if mark else self.kv_marks.get(ns_id)
     def delete(self, path):
         self.deleted.append(path)
         if path in self.failures:
@@ -36,6 +37,17 @@ class FakeCF:
             queue["consumers"] = [entry for entry in queue["consumers"] if entry["consumer_id"] != consumer_id]
         if path.startswith("r2/buckets/") and path.split("/")[-1] in self.r2_full:
             return False, 409, {}
+        if "/objects/" in path:
+            bucket = path.split("/objects/")[0]
+            self.r2_full.remove(bucket.split("/")[-1])
+        elif self.propagate:
+            for collection, field in (("workers/scripts", "id"), ("d1/database", "uuid"),
+                                      ("r2/buckets", "name"), ("queues", "queue_id"),
+                                      ("storage/kv/namespaces", "id"), ("hyperdrive/configs", "id")):
+                if path.startswith(collection + "/"):
+                    self.data[collection] = [entry for entry in self.data[collection]
+                                             if entry[field] != path.split("/")[-1]]
+                    break
         return True, 200, {}
 
 def run(cf, *args, prs=None):
@@ -51,7 +63,7 @@ class T(unittest.TestCase):
                     r2=[{"name": "ts-sonari-pr42-files", "creation_date": iso(1)}])
         rc, out = run(cf, "--apply", prs={42: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr42-api?force=true", "d1/database/u1", "r2/buckets/ts-sonari-pr42-files"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr42-api", "d1/database/u1", "r2/buckets/ts-sonari-pr42-files"])
     def test_merged_pr_deletes_every_resource_type_in_order(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr6-api", "created_on": iso(1), "modified_on": iso(1)}],
                     d1=[{"name": "ts-sonari-pr6-db", "uuid": "u6", "created_at": iso(1)}],
@@ -63,7 +75,7 @@ class T(unittest.TestCase):
                                 {"name": "sonari-pg", "id": "hreal", "created_on": iso(900)}])
         rc, out = run(cf, "--apply", prs={6: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr6-api?force=true", "queues/q6", "hyperdrive/configs/h6",
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr6-api", "queues/q6", "hyperdrive/configs/h6",
                                       "storage/kv/namespaces/k6", "d1/database/u6", "r2/buckets/ts-sonari-pr6-files"])
     def test_queue_and_hyperdrive_only_site_deleted_when_old(self):
         cf = FakeCF(queues=[{"queue_name": "ts-sonari-load-jobs", "queue_id": "q1", "created_on": iso(80), "modified_on": iso(80)}],
@@ -76,31 +88,60 @@ class T(unittest.TestCase):
         self.assertEqual(cf.deleted, []); self.assertIn("keep", out)
     def test_idle_and_too_old_deleted(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-invite-api", "created_on": iso(30), "modified_on": iso(25)},
-                             {"id": "ts-sonari-pr9-api", "created_on": iso(80), "modified_on": iso(1)}])
+                             {"id": "ts-sonari-pr9-api", "created_on": iso(25), "modified_on": iso(1)}])
         run(cf, "--apply")
-        self.assertEqual(sorted(cf.deleted), ["workers/scripts/ts-sonari-invite-api?force=true", "workers/scripts/ts-sonari-pr9-api?force=true"])
+        self.assertEqual(sorted(cf.deleted), ["workers/scripts/ts-sonari-invite-api", "workers/scripts/ts-sonari-pr9-api"])
     def test_dry_run_deletes_nothing(self):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)}])
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)}],
+                    kv=[{"title": "ts-sonari-orphan-credentials", "id": "k1"}])
+        cf.data["workers/scripts/ts-sonari-pr1-api/secrets"] = [{"name": "TOKEN", "text": "fixture-value"}]
         rc, out = run(cf, prs={1: "closed"})
         self.assertEqual(cf.deleted, []); self.assertIn("would delete worker ts-sonari-pr1-api", out)
+        self.assertEqual(cf.kv_marks, {})
+        self.assertIn('Worker secrets ["TOKEN"]', out)
+        self.assertNotIn("fixture-value", out)
     def test_other_projects_and_real_staging_untouched(self):
-        cf = FakeCF(scripts=[{"id": "sonari-api-staging", "created_on": iso(500), "modified_on": iso(500)},
+        cf = FakeCF(scripts=[{"id": "catalog-api", "created_on": iso(500), "modified_on": iso(500)},
+                             {"id": "catalog-api-staging", "created_on": iso(500), "modified_on": iso(500)},
                              {"id": "ts-nntune-pr1-api", "created_on": iso(500), "modified_on": iso(500)}])
         run(cf, "--apply"); self.assertEqual(cf.deleted, [])
     def test_custom_domain_on_test_site_is_red(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr3-api", "created_on": iso(1), "modified_on": iso(1)}],
                     domains=[{"id": "d1", "service": "ts-sonari-pr3-api", "hostname": "x.pyr8zdl.com"}])
-        rc, out = run(cf, "--apply")
-        self.assertEqual(rc, 2); self.assertIn("workers/domains/d1", cf.deleted)
-    def test_full_bucket_is_pending_not_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "custom domain"):
+            run(cf, "--apply")
+        self.assertEqual(cf.deleted, [])
+    def test_protected_live_binding_blocks_cleanup(self):
+        cf = FakeCF(kv=[{"title": "ts-sonari-pr5-credentials", "id": "k5"}])
+        cf.bindings["catalog-api-staging"] = [{"type": "kv_namespace", "name": "CREDENTIALS", "namespace_id": "k5"}]
+        with self.assertRaisesRegex(RuntimeError, "protected kv"):
+            run(cf, "--apply", prs={5: "merged"})
+        self.assertEqual(cf.deleted, [])
+    def test_worker_with_an_ordinary_route_blocks_cleanup(self):
+        worker = "ts-sonari-pr5-api"
+        cf = FakeCF(scripts=[{"id": worker, "created_on": iso(25)}])
+        cf.data[f"workers/scripts/{worker}/routes"] = [{"pattern": "example.com/*"}]
+        with self.assertRaisesRegex(RuntimeError, "Worker route"):
+            run(cf, "--apply")
+        self.assertEqual(cf.deleted, [])
+    def test_confirmed_missing_pr_site_deleted(self):
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr5-api", "created_on": iso(1)}])
+        rc, out = run(cf, "--apply", prs={5: "missing"})
+        self.assertEqual(rc, 0)
+        self.assertIn("deleted worker ts-sonari-pr5-api", out)
+    def test_full_bucket_is_emptied_and_absence_verified(self):
         cf = FakeCF(r2=[{"name": "ts-sonari-pr5-files", "creation_date": iso(1)}], r2_full={"ts-sonari-pr5-files"})
+        bucket_path = "r2/buckets/ts-sonari-pr5-files"
+        cf.data[f"{bucket_path}/objects"] = [{"key": "jobs/file"}]
         rc, out = run(cf, "--apply", prs={5: "merged"})
-        self.assertEqual(rc, 0); self.assertIn("pending r2", out)
+        self.assertEqual(rc, 0)
+        self.assertEqual(cf.deleted, [bucket_path, f"{bucket_path}/objects/jobs%2Ffile", bucket_path])
+        self.assertIn("0 test resources remaining, 0 due", out)
     def test_only_limits_scope(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)},
                              {"id": "ts-sonari-pr2-api", "created_on": iso(1), "modified_on": iso(1)}])
         run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed", 2: "closed"})
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api"])
 
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
@@ -114,7 +155,7 @@ class KV(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr4-api", "created_on": iso(1), "modified_on": iso(1)}],
                     kv=[{"title": "ts-sonari-pr4-kv", "id": "k4"}])
         run(cf, "--apply", prs={4: "merged"})
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr4-api?force=true", "storage/kv/namespaces/k4"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr4-api", "storage/kv/namespaces/k4"])
     def test_kv_of_other_project_untouched(self):
         cf = FakeCF(kv=[{"title": "sonari-credentials", "id": "k9"}, {"title": "ts-nntunev2-pr1-kv", "id": "k8"}])
         run(cf, "--apply"); self.assertEqual(cf.deleted, []); self.assertEqual(cf.kv_marks, {})
@@ -124,7 +165,8 @@ class KV(unittest.TestCase):
             if m == "PUT": store[url] = json.loads(body); return 200, {}
             return (200, store[url]) if url in store else (404, {})
         cf = S.Cloudflare("t", "a", http=http)
-        first = cf.kv_seen("n1", NOW)
+        self.assertIsNone(cf.kv_seen("n1", NOW))
+        first = cf.kv_seen("n1", NOW, mark=True)
         self.assertEqual(cf.kv_seen("n1", NOW + dt.timedelta(hours=5)), first)
 
 class ImmediateDelete(unittest.TestCase):
@@ -132,11 +174,11 @@ class ImmediateDelete(unittest.TestCase):
     def test_delete_uses_exact_key_and_reads_back(self, sleep):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api"}, {"id": "ts-sonari-pr10-api"}],
                     kv=[{"title": "ts-sonari-pr1-credentials", "id": "k1"},
-                        {"title": "ts-sonari-pr10-credentials", "id": "k10"}])
+                        {"title": "ts-sonari-pr10-credentials", "id": "k10"}], propagate=False)
         rc, out = run(cf, "--apply", "--delete-key", "pr1")
         self.assertEqual(rc, 1)  # FakeCF does not remove deleted entries from inventory.
         self.assertIn("ts-sonari-pr1: 2 resources remaining", out)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true",
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api",
                                       "storage/kv/namespaces/k1"])
         self.assertEqual(cf.kv_marks, {})
         self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)])
@@ -149,12 +191,12 @@ class ImmediateDelete(unittest.TestCase):
 
     @patch.object(S.time, "sleep")
     def test_delete_waits_for_inventory_without_deleting_again(self, sleep):
-        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api"}])
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api"}], propagate=False)
         sleep.side_effect = lambda _: cf.data["workers/scripts"].clear()
         rc, out = run(cf, "--apply", "--delete-key", "pr1")
         self.assertEqual(rc, 0)
         self.assertIn("ts-sonari-pr1: 0 resources remaining", out)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api"])
         sleep.assert_called_once_with(2)
 
     def test_rejects_resource_names_in_place_of_key(self):
@@ -167,7 +209,7 @@ class QueueCleanup(unittest.TestCase):
     worker = "ts-sonari-pr1-api"
     queue = "ts-sonari-pr1-jobs"
     consumer_path = "queues/q1/consumers/c1"
-    worker_path = f"workers/scripts/{worker}?force=true"
+    worker_path = f"workers/scripts/{worker}"
 
     def site(self):
         cf = FakeCF(scripts=[{"id": self.worker, "created_on": iso(1)}],
@@ -197,7 +239,7 @@ class QueueCleanup(unittest.TestCase):
                 self.assertEqual(cf.deleted, [self.consumer_path, *ordered])
                 cf.deleted.clear()
                 run(cf, "--apply", *args, prs={1: "closed"})
-                self.assertEqual(cf.deleted, ordered)
+                self.assertEqual(cf.deleted, [])
                 self.assertEqual(len(cf.patched), 1)
 
     def test_failed_detach_or_delete_stops_later_phases(self):
@@ -256,9 +298,17 @@ class KVErr(unittest.TestCase):
             return (503, {}) if m == "GET" else (200, {})
         self.assertIsNone(S.Cloudflare("t", "a", http=http).kv_seen("n", NOW)); self.assertEqual(calls, ["GET"])
         http2 = lambda m, url, tok, body=None, ctype=None: (200, {"raw": "junk"}) if m == "GET" else (200, {})
-        self.assertEqual(S.Cloudflare("t", "a", http=http2).kv_seen("n", NOW), NOW)
+        self.assertEqual(S.Cloudflare("t", "a", http=http2).kv_seen("n", NOW, mark=True), NOW)
 
 class P(unittest.TestCase):
+    def test_confirms_repository_access_before_treating_pr_as_missing(self):
+        http = Mock(side_effect=[(404, {}), (200, [])])
+        self.assertEqual(S.pr_state("org/repo", 123, "fixture", http), "missing")
+        self.assertIn("pulls?per_page=1", http.call_args.args[1])
+        http = Mock(side_effect=[(404, {}), (404, {})])
+        with self.assertRaisesRegex(RuntimeError, "Could not verify PR"):
+            S.pr_state("org/repo", 123, "fixture", http)
+
     def test_paging_follows_pages_and_cursor_and_stops_on_repeat(self):
         calls = []
         def http(m, url, tok, body=None, ctype=None):

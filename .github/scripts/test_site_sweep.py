@@ -15,21 +15,22 @@ share the `ts-<project>-<key>` prefix, so deleting a key deletes all of it
 (Worker secrets go with the Worker).
 
 A key is deleted when ANY of:
-  * its PR is merged or closed;
+  * its keyed PR is merged, closed, or missing;
   * nothing under it changed for --idle-hours (default 24);
-  * it is older than --max-hours (default 72), counted from first creation;
+  * it is older than --max-hours (default 24), counted from first creation;
     a longer-lived site is deleted and recreated, never kept.
-A ts- Worker with a custom domain breaks the workers.dev-only rule: the domain
-is detached, the site deleted, and the run exits 2 so it shows red.
+A test site with a custom domain or route fails preflight before any writes.
 
 Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
-GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
-first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
+GITHUB_REPOSITORY. Without --apply the sweep only reads inventory.
 """
 import argparse, datetime as dt, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+from pathlib import Path
+import tomllib
 
 CF = "https://api.cloudflare.com/client/v4"
 PROPAGATION_DELAYS = (2, 4, 8, 16, 30, 30)
+WRANGLER_CONFIG = Path(__file__).resolve().parents[2] / "workers/api/wrangler.toml"
 
 def http(method, url, token, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
@@ -68,24 +69,40 @@ class Cloudflare:
             sep = "&" if "?" in path else "?"
             q = f"cursor={urllib.parse.quote(cursor)}" if cursor else f"page={page}"
             code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}{sep}{q}&per_page=100", self.t)
+            if path.startswith("workers/scripts/") and (code == 404 or script_missing(body)):
+                return []
             if code != 200 or body.get("success") is False:
-                raise RuntimeError(f"GET {path}: {code} {str(body)[:200]}")
-            res = body.get("result") or []
+                raise RuntimeError(f"GET {path} failed ({code})")
+            res = body.get("result")
+            result_cursor = None
             if isinstance(res, dict):  # R2 buckets
-                res = res.get(key or "buckets", [])
+                result_cursor = res.get("cursor")
+                res = res.get(key or "buckets")
+            if not isinstance(res, list):
+                raise RuntimeError(f"Invalid list response for {path}")
+            info = body.get("result_info") or {}
+            next_cursor = info.get("cursor") or result_cursor
             first = json.dumps(res[0], sort_keys=True) if res else None
             if not res or first in seen:  # empty, or an endpoint that ignores paging
+                if next_cursor or (cursor and res) or (info.get("total_count") or 0) > len(out):
+                    raise RuntimeError(f"Incomplete list response for {path}")
                 return out
             seen.add(first)
             out += res
-            info = body.get("result_info") or {}
-            cursor = info.get("cursor")
+            cursor = next_cursor
             if cursor:
+                continue
+            if path == "r2/buckets" or path.endswith("/objects"):
+                return out
+            if info.get("total_pages") is not None:
+                if page >= info["total_pages"]:
+                    return out
+                page += 1
                 continue
             if len(res) < 100 or (info.get("total_count") is not None and len(out) >= info["total_count"]):
                 return out
             page += 1
-    def kv_seen(self, ns_id, now):
+    def kv_seen(self, ns_id, now, *, mark=False):
         """KV namespaces carry no timestamps: keep a first-seen marker inside the
         namespace itself, so age and idle rules apply to it with no outside state."""
         url = f"{CF}/accounts/{self.a}/storage/kv/namespaces/{ns_id}/values/__ts_sweep_seen"
@@ -97,8 +114,12 @@ class Cloudflare:
                 pass  # unreadable marker: rewrite it below
         elif code != 404:
             return None  # cannot read: age unknown, keep it this run
-        c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
-        return now if c == 200 else None
+        if mark:
+            c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
+            if c != 200:
+                raise RuntimeError(f"Could not record first-seen time for test KV ({c})")
+            return now
+        return None
     def delete(self, path):
         code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
         if path.startswith("workers/scripts/") and script_missing(body):
@@ -128,7 +149,7 @@ class Cloudflare:
 def script_missing(body):
     return any(error.get("code") == 10007 for error in body.get("errors") or [])
 
-def inventory(cf, prefix, now=None, *, mark_kv=True, include_databases=True):
+def inventory(cf, prefix, now=None, *, read_kv=True, include_databases=True):
     """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
@@ -147,7 +168,7 @@ def inventory(cf, prefix, now=None, *, mark_kv=True, include_databases=True):
                           "created": ts(q.get("created_on")), "modified": ts(q.get("modified_on"))})
     for k in cf.get_all("storage/kv/namespaces"):
         if k["title"].startswith(prefix):
-            seen = cf.kv_seen(k["id"], now or dt.datetime.now(dt.timezone.utc)) if mark_kv else None
+            seen = cf.kv_seen(k["id"], now) if read_kv else None
             items.append({"kind": "kv", "name": k["title"], "id": k["id"], "created": seen, "modified": None})
     for h in cf.get_all("hyperdrive/configs") if include_databases else ():
         if h["name"].startswith(prefix):
@@ -163,22 +184,26 @@ def validate_key(key):
         raise SystemExit("Test-site key must contain 1-40 lower-case letters or digits")
 
 def pr_state(repo, number, token, http=http):
-    code, body = http("GET", f"https://api.github.com/repos/{repo}/pulls/{number}", token)
-    if code != 200:
-        return None
+    pulls = f"https://api.github.com/repos/{repo}/pulls"
+    code, body = http("GET", f"{pulls}/{number}", token)
+    if code == 404:
+        # GitHub also returns 404 for inaccessible private repositories.
+        access, result = http("GET", f"{pulls}?per_page=1", token)
+        if access == 200 and isinstance(result, list):
+            return "missing"
+    if code != 200 or body.get("state") not in ("open", "closed"):
+        raise RuntimeError(f"Could not verify PR #{number} ({code})")
     return "merged" if body.get("merged_at") else body.get("state")
 
-def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
+def decide(groups, now, idle_h, max_h, pr_lookup):
     """groups: key -> items. Returns key -> reason for keys to delete."""
     out = {}
     for key, items in groups.items():
-        if only and key != only and not any(i["name"] == only for i in items):
-            continue
         times_c = [i["created"] for i in items if i["created"]]
         times_m = [i["modified"] or i["created"] for i in items if (i["modified"] or i["created"])]
         m = re.search(r"-pr(\d+)$", key)  # key has no hyphen after the prefix
         state = pr_lookup(int(m.group(1))) if m else None
-        if state in ("merged", "closed"):
+        if state in ("merged", "closed", "missing"):
             out[key] = f"PR {state}"
         elif times_c and now - min(times_c) > dt.timedelta(hours=max_h):
             out[key] = f"older than {max_h} h"
@@ -255,7 +280,7 @@ def detach_queues(cf, items):
 def remove(cf, item):
     k = item["kind"]
     if k == "worker":
-        return cf.delete(f"workers/scripts/{item['id']}?force=true")
+        return cf.delete(f"workers/scripts/{item['id']}")
     if k == "d1":
         return cf.delete(f"d1/database/{item['id']}")
     if k == "queue":
@@ -265,24 +290,72 @@ def remove(cf, item):
     if k == "hyperdrive":
         return cf.delete(f"hyperdrive/configs/{item['id']}")
     if k == "r2":
-        ok, code, body = cf.delete(f"r2/buckets/{item['id']}")
-        if not ok:  # not empty: expire everything so the next sweep can delete it
-            cf.http("PUT", f"{CF}/accounts/{cf.a}/r2/buckets/{item['id']}/lifecycle", cf.t,
-                    {"rules": [{"id": "ts-sweep-expire", "enabled": True, "conditions": {"prefix": ""},
-                                "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}},
-                                "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": 86400}}}]})
-        return ok, code, body
+        path = f"r2/buckets/{item['id']}"
+        ok, code, body = cf.delete(path)
+        if code != 409:
+            return ok, code, body
+        objects = cf.get_all(f"{path}/objects", key="objects")
+        for entry in objects:
+            object_key = entry.get("key")
+            if not isinstance(object_key, str) or object_key in ("", ".", ".."):
+                raise RuntimeError(f"Invalid object key in {item['name']}")
+            ok, code, body = cf.delete(f"{path}/objects/{urllib.parse.quote(object_key, safe='')}")
+            if not ok:
+                raise RuntimeError(f"Object deletion failed in {item['name']} ({code})")
+        print(f"  emptied {item['name']}: {len(objects)} objects")
+        return cf.delete(path)
     raise ValueError(k)
 
-def custom_domain_breaches(cf, prefix):
-    try:
-        doms = cf.get_all("workers/domains")
-    except RuntimeError as e:
-        print(f"::warning::custom-domain check could not run: {e}")
-        return []
-    return [d for d in doms if str(d.get("service", "")).startswith(prefix)]
+def check_scope(cf, prefix, items):
+    with WRANGLER_CONFIG.open("rb") as source:
+        config = tomllib.load(source)
+    if prefix != config["env"]["test-site"]["name"] + "-":
+        raise RuntimeError("Sweep prefix does not match the configured test-site deployment")
 
-def cleanup(cf, key, items, *, empty_buckets=False):
+    kinds = {"kv_namespace": ("kv", "namespace_id"), "r2_bucket": ("r2", "bucket_name"),
+             "queue": ("queue", "queue_name")}
+    protected = set()
+    for env in (config, config["env"]["staging"]):
+        worker = env["name"]
+        protected.add(("worker", worker))
+        protected.update(("r2", bucket["bucket_name"]) for bucket in env["r2_buckets"])
+        for consumer in env["queues"]["consumers"]:
+            protected.update(("queue", consumer[field]) for field in ("queue", "dead_letter_queue"))
+        settings = cf.read(f"workers/scripts/{worker}/settings")
+        if settings is None:
+            continue
+        for binding in settings["bindings"]:
+            if binding["type"] in kinds:
+                kind, field = kinds[binding["type"]]
+                protected.add((kind, binding[field]))
+
+    names = {item["name"] for item in items if item["kind"] == "worker"}
+    for domain in cf.get_all("workers/domains"):
+        if domain.get("service") in names:
+            raise RuntimeError(f"workers.dev-only test Worker {domain['service']} has a custom domain")
+    for item in items:
+        kind, name, resource_id = item["kind"], item["name"], item["id"]
+        if (kind, resource_id) in protected or (kind, name) in protected:
+            raise RuntimeError(f"Test site includes a protected {kind} resource")
+        if not re.fullmatch(re.escape(prefix) + r"[a-z0-9]{1,40}(?:-[a-z0-9-]+)?", name):
+            raise RuntimeError(f"Invalid test-site {kind} name")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", resource_id):
+            raise RuntimeError(f"Invalid test-site {kind} identifier")
+        if kind == "worker" and cf.get_all(f"workers/scripts/{name}/routes"):
+            raise RuntimeError(f"workers.dev-only test Worker {name} has a Worker route")
+
+def report_inventory(cf, items, due):
+    for item in sorted(items, key=lambda item: (ORDER[item["kind"]], item["name"])):
+        kind, name = item["kind"], item["name"]
+        action = "would delete" if due else "keep"
+        print(f"  {action} {kind} {name}")
+        if kind == "worker":
+            # The Secrets API returns names and types. Log only the names.
+            secrets = cf.get_all(f"workers/scripts/{name}/secrets")
+            if secrets:
+                print(f"    Worker secrets {json.dumps(sorted(secret['name'] for secret in secrets))}")
+
+def cleanup(cf, key, items):
     try:
         detach_queues(cf, items)
     except (RuntimeError, OSError) as exc:
@@ -290,41 +363,38 @@ def cleanup(cf, key, items, *, empty_buckets=False):
         return 0, 1
     deleted = 0
     for item in sorted(items, key=lambda item: ORDER[item["kind"]]):
-        ok, code, _ = remove(cf, item)
-        if item["kind"] == "r2" and code == 409:
-            if not empty_buckets:
-                print(f"  pending r2 {item['name']}: not empty, set to expire in 1 day; next sweep deletes it")
-                continue
-            path = f"r2/buckets/{item['id']}/objects"
-            for entry in cf.get_all(path, key="objects"):
-                object_key = entry.get("key")
-                if not isinstance(object_key, str) or object_key in ("", ".", ".."):
-                    raise SystemExit("Invalid test-site R2 object key")
-                cf.delete(f"{path}/{urllib.parse.quote(object_key, safe='')}")
+        try:
             ok, code, _ = remove(cf, item)
+        except (RuntimeError, OSError) as exc:
+            print(f"  FAILED {item['kind']} {item['name']}: {exc}")
+            return deleted, 1
         print(f"  {'deleted' if ok else 'FAILED'} {item['kind']} {item['name']} ({code})")
         if not ok:
             return deleted, 1
         deleted += 1
     return deleted, 0
 
+def verify_cleanup(cf, prefix, include_databases, keys, failed):
+    remaining = inventory(cf, prefix, read_kv=False, include_databases=include_databases)
+    pending = sum(site_key(item["name"], prefix) in keys for item in remaining)
+    for delay in PROPAGATION_DELAYS:
+        if failed or not pending:
+            break
+        time.sleep(delay)
+        remaining = inventory(cf, prefix, read_kv=False, include_databases=include_databases)
+        pending = sum(site_key(item["name"], prefix) in keys for item in remaining)
+    return len(remaining), pending
+
 def delete_site(cf, prefix, key, include_databases):
     target = prefix + key
-
-    def resources():
-        return [item for item in inventory(cf, prefix, mark_kv=False, include_databases=include_databases)
-                if site_key(item["name"], prefix) == target]
-
-    _, failed = cleanup(cf, target, resources(), empty_buckets=True)
-    remaining = resources()
-    if not failed:
-        # A successful deletion can still be visible to the inventory endpoints briefly.
-        for delay in PROPAGATION_DELAYS:
-            if not remaining:
-                break
-            time.sleep(delay)
-            remaining = resources()
-    print(f"{target}: {len(remaining)} resources remaining")
+    items = [item for item in inventory(cf, prefix, read_kv=False, include_databases=include_databases)
+             if site_key(item["name"], prefix) == target]
+    if items:
+        check_scope(cf, prefix, items)
+        report_inventory(cf, items, True)
+    _, failed = cleanup(cf, target, items)
+    _, remaining = verify_cleanup(cf, prefix, include_databases, {target}, failed)
+    print(f"{target}: {remaining} resources remaining")
     return 1 if failed or remaining else 0
 
 def main(argv=None, cf=None, now=None, pr_lookup=None):
@@ -332,7 +402,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap.add_argument("--project", required=True)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--idle-hours", type=float, default=24)
-    ap.add_argument("--max-hours", type=float, default=72)
+    ap.add_argument("--max-hours", type=float, default=24)
     ap.add_argument("--only", help="limit to one site key or resource name")
     ap.add_argument("--delete-key", help="delete one site immediately and check that all its resources are gone")
     ap.add_argument("--no-databases", action="store_true", help="skip D1 and Hyperdrive for Workers-only sites")
@@ -351,34 +421,40 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     if pr_lookup is None:
         repo, gh = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")
         pr_lookup = (lambda n: pr_state(repo, n, gh)) if repo and gh else (lambda n: None)
-    rc = 0
-    for d in custom_domain_breaches(cf, prefix):
-        if a.only and site_key(str(d.get("service")), prefix) != site_key(a.only, prefix):
-            continue
-        print(f"BREACH workers.dev-only: {d.get('service')} has custom domain {d.get('hostname')}; detaching")
-        if a.apply:
-            cf.delete(f"workers/domains/{d['id']}")
-        rc = 2
     items = inventory(cf, prefix, now, include_databases=not a.no_databases)
     groups = {}
     for i in items:
         groups.setdefault(site_key(i["name"], prefix), []).append(i)
-    doomed = decide(groups, now, a.idle_hours, a.max_hours, pr_lookup, a.only)
+    if a.only:
+        groups = {key: items for key, items in groups.items()
+                  if a.only == key or any(i["name"] == a.only for i in items)}
+    doomed = decide(groups, now, a.idle_hours, a.max_hours, pr_lookup)
+    scoped = [item for items in groups.values() for item in items]
+    if scoped:
+        check_scope(cf, prefix, scoped)
     for key in sorted(groups):
         print(f"{key}: {len(groups[key])} resources, " + (f"DELETE ({doomed[key]})" if key in doomed else "keep"))
-    deleted = failed = 0
-    for key in doomed:
-        if a.apply:
-            site_deleted, site_failed = cleanup(cf, key, groups[key])
-            deleted += site_deleted
-            failed += site_failed
-        else:
-            for it in sorted(groups[key], key=lambda i: ORDER[i["kind"]]):
-                print(f"  would delete {it['kind']} {it['name']}")
+        report_inventory(cf, groups[key], key in doomed)
+    deleted = failed = due_remaining = 0
+    if a.apply:
+        for key, items in groups.items():
+            if key in doomed:
+                site_deleted, site_failed = cleanup(cf, key, items)
+                deleted += site_deleted
+                failed += site_failed
+            elif not any(item["created"] for item in items):
+                # KV listings have no creation stamp. Track first sight only for
+                # orphaned namespaces that have no dated resource in their site.
+                for item in items:
+                    if item["kind"] == "kv":
+                        cf.kv_seen(item["id"], now, mark=True)
+        remaining, due_remaining = verify_cleanup(cf, prefix, not a.no_databases, doomed, failed)
+        print(f"verified inventory: {remaining} test resources remaining, {due_remaining} due")
     print(f"summary: {len(groups)} test sites, {len(doomed)} due, {deleted} resources deleted, {failed} failed")
-    if failed:
-        rc = rc or 1
-    return rc
+    return int(bool(failed or due_remaining))
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except RuntimeError as error:
+        sys.exit(str(error))

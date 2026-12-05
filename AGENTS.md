@@ -56,8 +56,11 @@ Test sites use public fetch routing to reach the callback receiver on the same
 workers.dev zone.
 
 After recording proof, dispatch the same workflow with the same `key` and
-`delete=true`. Check that it reports zero remaining resources. The hourly sweep
-is the fallback for abandoned sites.
+`delete=true`. Check that it reports zero remaining resources. The daily
+sweep removes abandoned sites after 24 hours, or sooner if their keyed PR
+closes or disappears. A dispatch with no inputs inventories test resources
+and lists Worker secret names. Use `apply=true` to run a live sweep after the
+dry run.
 
 The `test-sites` Actions environment accepts deployments from `main`. It holds
 the staging Worker secret values and an account token for Workers Scripts,

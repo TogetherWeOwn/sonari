@@ -1,6 +1,6 @@
 """Live proof for the test-site sweep: create one throwaway workers.dev test
 site, check it answers, let the sweep delete it, check it is gone. No AI."""
-import json, os, re, sys, time, urllib.request, uuid
+import json, os, sys, time, urllib.request, uuid
 sys.path.insert(0, os.path.dirname(__file__))
 import test_site_sweep as S
 
@@ -31,11 +31,6 @@ c, b = S.http("GET", f"{base}/workers/subdomain", tok)
 sub = ((b or {}).get("result") or {}).get("subdomain") or sub
 assert sub, f"no workers.dev subdomain: API {c}, WORKERS_DEV_SUBDOMAIN unset"
 url = f"https://{name}.{sub}.workers.dev/"
-# Remove throwaways an earlier failed self-test may have left behind.
-for w in S.Cloudflare(tok, acct).get_all("workers/scripts"):
-    if re.fullmatch(r"ts-sonari-selftest(?:[0-9]+|[0-9a-f]{8})", w["id"]) and w["id"] != name:
-        c, _ = S.http("DELETE", f"{base}/workers/scripts/{w['id']}?force=true", tok)
-        print(f"{now()} removed earlier self-test leftover {w['id']} ({c})")
 try:
     c, b = S.http("PUT", f"{base}/workers/scripts/{name}", tok, body, f"multipart/form-data; boundary={boundary}")
     assert c == 200, f"create worker: {c} {str(b)[:300]}"
@@ -66,8 +61,8 @@ try:
         raise SystemExit(f"{url} still answers after delete")
     print(f"{now()} {url} no longer answers ({last})")
 finally:
-    c, b = S.http("DELETE", f"{base}/workers/scripts/{name}?force=true", tok)  # never leave the throwaway behind
+    c, b = S.http("DELETE", f"{base}/workers/scripts/{name}", tok)  # never leave the throwaway behind
     if c not in (200, 404):  # 404 = the sweep already deleted it
-        print(f"::error::{now()} cleanup DELETE of {name} failed: {c} {str(b)[:200]}; the hourly sweep removes it within 24 h")
+        print(f"::error::{now()} cleanup DELETE of {name} failed: {c}; the daily sweep retries once it expires")
         raise SystemExit(1)
 print(f"{now()} SELFTEST PASS: sweep deleted {name}; its workers.dev address no longer answers")
