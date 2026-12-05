@@ -1,18 +1,20 @@
 name: test-site-sweep
 
 # Owner rule 2026-12-04: parallel test sites live on *.workers.dev only and are
-# deleted automatically. Deletes every `ts-sonari-<key>` Worker with its R2,
-# queues and KV once its PR is merged/closed, it is idle 24 h, or it
-# is 72 h old. Deterministic, no AI. Canonical copy:
-# /home/ubuntu/t3-handoff/tools/test-site-sweep/ (same file in every project).
+# swept daily. The inventory includes Workers and their secret names, R2,
+# queues and KV. Sites expire after 24 hours or when their keyed PR is gone.
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
+      apply:
+        description: Delete eligible resources after printing the dry-run inventory
+        type: boolean
+        default: false
       selftest:
-        description: Create one throwaway test site and prove the sweep deletes it
+        description: With apply enabled, create one throwaway Worker and prove the sweep deletes it
         type: boolean
         default: false
       key:
@@ -52,12 +54,15 @@ jobs:
           persist-credentials: false
       - name: Unit tests
         run: python3 -m unittest discover -s .github/scripts/tests -p 'test_test_site_sweep.py'
+      - name: Dry-run inventory
+        run: python3 .github/scripts/test_site_sweep.py --project sonari --no-databases
       - name: Live self-test
-        if: inputs.selftest
+        if: inputs.apply && inputs.selftest
         env:
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
         run: python3 .github/scripts/test_site_selftest.py
-      - name: Sweep
+      - name: Apply sweep and verify inventory
+        if: github.event_name == 'schedule' || inputs.apply
         run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases
 
   package:

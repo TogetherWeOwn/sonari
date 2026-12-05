@@ -3,7 +3,7 @@
 Dispatch the [Fixture load test](../.github/workflows/load-test.yml) workflow on
 `main`. It builds the exact dispatch commit, creates a fresh workers.dev site,
 runs the load, and uploads a JSON report and inventory readback. The cleanup step
-runs after success or failure. The hourly test-site sweep also covers interrupted
+runs after success or failure. The daily test-site sweep also covers interrupted
 runs.
 
 The test-sites API token needs Workers Observability Read for the telemetry
