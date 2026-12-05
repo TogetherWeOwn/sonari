@@ -860,6 +860,32 @@
         }
       }
     },
+    "/v1/ops/smoke-canary": {
+      "post": {
+        "operationId": "runSmokeCanary",
+        "summary": "Provision and run the fixture-based smoke checks",
+        "x-access": "owner",
+        "responses": {
+          "200": {
+            "description": "All fixture checks passed.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SmokeCanaryReport"}}}
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {
+            "description": "A fixture could not be provisioned or a smoke check failed.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"anyOf": [
+              {"$ref": "#/components/schemas/ApiError"},
+              {"$ref": "#/components/schemas/SmokeCanaryReport"}
+            ]}}}
+          }
+        }
+      }
+    },
     "/v1/ops/tls": {
       "get": {
         "operationId": "getOutboundTlsTrace",
@@ -1413,6 +1439,9 @@
               "body_too_large",
               "callback_not_redeliverable",
               "callback_url_not_allowed",
+              "canary_key_unavailable",
+              "canary_response_mismatch",
+              "canary_storage_unavailable",
               "duplicate_query_parameter",
               "file_unavailable",
               "files_expired",
@@ -2281,6 +2310,30 @@
         },
         "required": ["id", "title", "summary", "authors", "image", "published_at", "sections"]
       },
+      "SmokeCanaryReport": {
+        "type": "object",
+        "properties": {
+          "event": {"const": "smoke_canary"},
+          "scheduled_at_ms": {"type": "null"},
+          "version": {"type": ["string", "null"]},
+          "ok": {"type": "boolean"},
+          "duration_ms": {"type": "integer", "minimum": 0},
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {"type": "string"},
+                "ok": {"type": "boolean"},
+                "duration_ms": {"type": "integer", "minimum": 0},
+                "error": {"type": ["string", "null"]}
+              },
+              "required": ["name", "ok", "duration_ms", "error"]
+            }
+          }
+        },
+        "required": ["event", "scheduled_at_ms", "version", "ok", "duration_ms", "checks"]
+      },
       "StoryPage": {
         "type": "object",
         "properties": {
@@ -2394,6 +2447,9 @@
       "statuses": [400, 403],
       "meaning": "The callback URL is outside the key's configured allowlist. Job creation returns 400 and redelivery returns 403."
     },
+    "canary_key_unavailable": {"statuses": [503], "meaning": "The dedicated canary credential is unavailable, revoked or invalid."},
+    "canary_response_mismatch": {"statuses": [503], "meaning": "A smoke check did not match its fixture or expected result."},
+    "canary_storage_unavailable": {"statuses": [503], "meaning": "A canary fixture could not be stored or read."},
     "duplicate_query_parameter": {"statuses": [400], "meaning": "A query parameter name appears more than once."},
     "file_unavailable": {"statuses": [502], "meaning": "The upstream file host did not provide the requested audio."},
     "files_expired": {
