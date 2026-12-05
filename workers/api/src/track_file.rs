@@ -394,9 +394,9 @@ mod tests {
     fn recovers_rejected_signing_credentials_and_reuses_the_validated_candidate() {
         const OLD_APP_ID: &str = "111222333";
         const NEW_APP_ID: &str = "444555666";
-        for (replacement_id, rejection) in [
-            (OLD_APP_ID, "Invalid request signature"),
-            (NEW_APP_ID, "Invalid or missing app_id"),
+        for (replacement_id, rejection, initially_validated) in [
+            (OLD_APP_ID, "Invalid request signature", true),
+            (NEW_APP_ID, "Invalid or missing app_id", false),
         ] {
             VALIDATED_APP.with_borrow_mut(|current| *current = None);
             let primary = SigningApp {
@@ -423,7 +423,7 @@ mod tests {
             let steps = RefCell::new(Vec::new());
             let result = ready(retry_signed(
                 primary,
-                None,
+                initially_validated.then(|| cached.clone()),
                 async |app: &SigningApp| {
                     let (step, status, body) = match (app.id.expose(), app.secret.expose()) {
                         (OLD_APP_ID, "stale") => ("primary", 400, json!({"message": rejection})),
@@ -449,10 +449,12 @@ mod tests {
                 },
             ));
             assert!(matches!(result, Ok(Reply::File(_))));
-            assert_eq!(
-                steps.into_inner(),
-                ["primary", "read", "recover", "decoy", "replacement"]
-            );
+            let expected: &[_] = if initially_validated {
+                &["primary", "recover", "decoy", "replacement"]
+            } else {
+                &["primary", "read", "recover", "decoy", "replacement"]
+            };
+            assert_eq!(steps.into_inner(), expected);
 
             let cached = VALIDATED_APP.with_borrow(Clone::clone).unwrap();
             assert!(Rc::ptr_eq(&cached.bundle, &fresh));

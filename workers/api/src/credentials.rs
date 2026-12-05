@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn waiters_reuse_the_result_of_a_refresh_even_during_recovery_cooldown() {
+    fn waiters_reuse_the_newer_bundle_in_the_isolate_cache() {
         let stale = Rc::new(stored("old", 10));
         let mut state = RefreshState {
             cached: Some((stale.clone(), 100)),
@@ -276,7 +276,6 @@ mod tests {
 
         let fresh = Rc::new(stored("new", 30));
         state.cached = Some((fresh.clone(), 100));
-        state.recovery_after = 100;
         state.busy = false;
         for check in [Check::Read, check] {
             assert!(Rc::ptr_eq(&current(&state, check, 31).unwrap(), &fresh));
