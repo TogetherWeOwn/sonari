@@ -14,7 +14,7 @@ use worker::{
 };
 
 use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, KeyTraffic, Notify};
-use super::source::{Chunks, SourceError, TaggedSource, TrackSource};
+use super::source::{Chunks, SourceError};
 use super::{audio, storage, CoverCache};
 use crate::{cost, now_ms, upstream};
 
@@ -69,20 +69,14 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
 async fn handle(message: &Message<Task>, env: &Env) -> Next {
     let attempts = message.attempts();
     match message.body() {
-        Task::Track { job, track } => run_track(env, &TaggedSource, job, *track, attempts).await,
+        Task::Track { job, track } => run_track(env, job, *track, attempts).await,
         Task::Assets { job } => run_assets(env, job, attempts).await,
         Task::Callback { job } => deliver_callback(env, job).await,
         Task::Cleanup { job } => cleanup(env, job).await,
     }
 }
 
-async fn run_track(
-    env: &Env,
-    source: &impl TrackSource,
-    id: &str,
-    index: usize,
-    attempts: u32,
-) -> Next {
+async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
     let acquired: Acquired = match ledger::call(
         env,
         &Command::Acquire {
@@ -121,7 +115,6 @@ async fn run_track(
     let mut usage = R2Usage::default();
     let (result, activity) = cost::measure(audio::store_track(
         env,
-        source,
         &job,
         index,
         token,
@@ -156,6 +149,7 @@ async fn run_track(
         json!({
             "event": "job_track",
             "key": job.key,
+            "credential_id": super::job_credential_id(&job.key_sha256),
             "job": job.id,
             "track": index,
             "ms": now_ms().saturating_sub(started),
@@ -539,7 +533,14 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
     };
     console_log!(
         "{}",
-        json!({"event": "job_callback", "key": job.key, "job": job.id, "status": status, "attempt": job.callback.attempts + 1})
+        json!({
+            "event": "job_callback",
+            "key": job.key,
+            "credential_id": super::job_credential_id(&job.key_sha256),
+            "job": job.id,
+            "status": status,
+            "attempt": job.callback.attempts + 1,
+        })
     );
     match ledger::call::<CallbackReply>(
         env,

@@ -5,7 +5,7 @@
 
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
-    R2Usage, Retry, StoredFile, UploadCheckpoint,
+    R2Usage, Retry, StoredFile, TransferCheckpoint, UploadCheckpoint,
 };
 use std::time::Duration;
 
@@ -126,6 +126,11 @@ pub(crate) enum Command {
         #[serde(default)]
         retry_started_at: Option<u64>,
     },
+    CanWriteTransfer {
+        id: String,
+        track: usize,
+        token: u64,
+    },
     CleanupPending {
         id: String,
     },
@@ -144,6 +149,12 @@ pub(crate) enum Command {
         track: usize,
         token: u64,
         upload: UploadCheckpoint,
+    },
+    CheckpointTransfer {
+        id: String,
+        track: usize,
+        token: u64,
+        transfer: Option<TransferCheckpoint>,
     },
     UpstreamPace {
         cooldown: Option<u32>,
@@ -423,6 +434,15 @@ impl DurableObject for JobLedger {
                     .is_some_and(|job| !job.cancelled && job.retry_started_at == retry_started_at);
                 Response::from_json(&can_write)
             }
+            Command::CanWriteTransfer { id, track, token } => {
+                let can_write = match load(&storage, &id).await? {
+                    Some(job) => meta(&storage)
+                        .await?
+                        .can_checkpoint_track(&job, track, token, now),
+                    None => false,
+                };
+                Response::from_json(&can_write)
+            }
             Command::CleanupPending { id } => {
                 Response::from_json(&meta(&storage).await?.cleanup.contains_key(&id))
             }
@@ -499,6 +519,25 @@ impl DurableObject for JobLedger {
                     meta.checkpoint_upload(job, track, token, upload, now)
                 })
                 .await?;
+                Response::from_json(&Checkpointed { saved })
+            }
+            Command::CheckpointTransfer {
+                id,
+                track,
+                token,
+                transfer,
+            } => {
+                let saved = if let Some(mut job) = load(&storage, &id).await? {
+                    let saved = meta(&storage)
+                        .await?
+                        .checkpoint_transfer(&mut job, track, token, transfer, now);
+                    if saved {
+                        storage.put(&job_key(&id), &job).await?;
+                    }
+                    saved
+                } else {
+                    false
+                };
                 Response::from_json(&Checkpointed { saved })
             }
             Command::Complete {

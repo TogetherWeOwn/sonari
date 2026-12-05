@@ -14,6 +14,7 @@ when the cron is retried.
 | Metric | Measurement |
 |---|---|
 | Invocations and upstream calls | Completed route, queue, and scheduled activity records. Calls count Worker-initiated external fetch attempts, including retries. Callback delivery and the collector's own analytics queries are excluded. |
+| Background upstream calls | `background_upstream_calls` counts fetch attempts made during catalog cache revalidation and attributes them to the initiating route. Add it to `upstream_calls` for the route's total. Older readbacks show null for this field. Coverage starts when the Worker first logs revalidations with their routes. |
 | Cache hit ratio | Usable catalog Cache API responses divided by catalog lookups. A route without lookups has a null ratio. |
 | CPU ms p50 and p95 | Cloudflare Workers trace CPU, grouped by the route's path pattern or invocation type. Production traces sample 5%. See `cpu_samples` before using a percentile and expect nulls on quiet routes. Unmatched URLs have no route percentile. |
 | R2 Class A/B and bytes written | The existing R2 ledger supplies bucket totals. Route counters attribute job-file reads to the file route and upload and cover-cache activity to the queue. Inventory scans contribute to bucket totals on the day they run. |

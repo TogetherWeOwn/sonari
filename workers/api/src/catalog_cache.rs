@@ -13,6 +13,7 @@ use crate::{cost, now_ms, ApiError, RequestLog};
 
 const STALE_SECONDS: u32 = 3_600;
 const FRESH_UNTIL: &str = "X-Catalog-Fresh-Until";
+pub(crate) const REVALIDATE_EVENT: &str = "catalog_revalidate";
 
 thread_local! {
     static REVALIDATING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -38,6 +39,7 @@ pub(crate) async fn respond(
     ctx: &Context,
     log: &mut RequestLog,
     env: &Env,
+    route: &'static str,
     request: CatalogRequest,
     key: String,
     ttl: u32,
@@ -62,7 +64,7 @@ pub(crate) async fn respond(
                     let env = env.clone();
                     let request_id = log.request_id.clone();
                     ctx.wait_until(async move {
-                        revalidate(cache, refresh, request, &env, &request_id, ttl).await;
+                        revalidate(cache, refresh, request, &env, &request_id, route, ttl).await;
                     });
                 }
             }
@@ -208,6 +210,7 @@ async fn revalidate(
     request: CatalogRequest,
     env: &Env,
     request_id: &str,
+    route: &str,
     ttl: u32,
 ) {
     let (result, activity) = cost::measure(async {
@@ -233,10 +236,11 @@ async fn revalidate(
     console_log!(
         "{}",
         json!({
-            "event": "catalog_revalidate",
+            "event": REVALIDATE_EVENT,
+            "route": route,
             "request_id": request_id,
             "result": result,
-            "upstream_calls": activity.fields()["upstream_calls"],
+            "upstream_calls": activity.traffic.upstream_calls,
         })
     );
 }

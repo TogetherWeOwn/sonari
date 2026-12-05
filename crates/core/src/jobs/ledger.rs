@@ -104,6 +104,33 @@ pub struct TrackTask {
     pub last_error_code: Option<String>,
     #[serde(default)]
     pub upload: Option<UploadCheckpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<TransferCheckpoint>,
+}
+
+/// Identifies the immutable CDN representation across signed URLs. The URL itself
+/// never enters the ledger.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct SourceVersion {
+    pub bytes: u64,
+    pub etag: String,
+    pub format_id: u8,
+}
+
+/// The temporary R2 upload and contiguous prefix committed by its current or
+/// preceding queue delivery. Part numbers are implicit and start at one.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct TransferCheckpoint {
+    pub generation: u64,
+    pub upload_id: String,
+    pub source: SourceVersion,
+    pub parts: Vec<String>,
+}
+
+impl TransferCheckpoint {
+    pub fn offset(&self) -> u64 {
+        (self.parts.len() as u64 * super::PART_BYTES as u64).min(self.source.bytes)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -224,6 +251,7 @@ impl Job {
                     retry_count: 0,
                     last_error_code: None,
                     upload: None,
+                    transfer: None,
                 }
             })
             .collect();
@@ -682,6 +710,7 @@ impl Meta {
             track.last_error_code = None;
             track.error = None;
             track.upload = None;
+            track.transfer = None;
         }
         // Old deliveries retain their account slots until they end, but cannot commit a result.
         for lease in self.leases.iter_mut().filter(|lease| lease.job == job.id) {
@@ -789,22 +818,37 @@ impl Meta {
         upload: UploadCheckpoint,
         now: u64,
     ) -> bool {
-        if !self
-            .live_lease(&job.id, index, now)
-            .is_some_and(|lease| lease.token == token && !lease.recover_only && !lease.discarded)
-        {
+        if !self.can_checkpoint_track(job, index, token, now) {
             return false;
         }
-        let Some(track) = job
-            .tracks
-            .get_mut(index)
-            .filter(|track| !track.state.terminal())
-        else {
-            return false;
-        };
-        track.upload = Some(upload);
+        job.tracks[index].upload = Some(upload);
         job.touched_at = now;
         true
+    }
+
+    pub fn checkpoint_transfer(
+        &self,
+        job: &mut Job,
+        index: usize,
+        token: u64,
+        transfer: Option<TransferCheckpoint>,
+        now: u64,
+    ) -> bool {
+        if !self.can_checkpoint_track(job, index, token, now) {
+            return false;
+        }
+        job.tracks[index].transfer = transfer;
+        job.touched_at = now;
+        true
+    }
+
+    pub fn can_checkpoint_track(&self, job: &Job, index: usize, token: u64, now: u64) -> bool {
+        self.live_lease(&job.id, index, now)
+            .is_some_and(|lease| lease.token == token && !lease.recover_only && !lease.discarded)
+            && job
+                .tracks
+                .get(index)
+                .is_some_and(|track| !track.state.terminal())
     }
 
     /// Take an account-wide transfer slot for a direct (non-job) download. Direct slots share
@@ -877,6 +921,7 @@ impl Meta {
                 task.file = Some(file);
                 task.error = None;
                 task.upload = None;
+                task.transfer = None;
             }
             Outcome::Failed {
                 error,
@@ -898,6 +943,7 @@ impl Meta {
                     TaskState::Queued
                 } else {
                     task.upload = None;
+                    task.transfer = None;
                     TaskState::Failed
                 };
             }
@@ -916,6 +962,7 @@ impl Meta {
             task.last_error_code = task.error.take();
         }
         task.error = Some("retry_budget_exhausted".to_owned());
+        task.transfer = None;
         job.touched_at = now;
         self.settle(job, now)
     }
@@ -965,6 +1012,7 @@ impl Meta {
             track.error.clone_from(&error);
             track.last_error_code.clone_from(&error);
             track.upload = None;
+            track.transfer = None;
         }
         for asset in job
             .assets
@@ -1632,6 +1680,42 @@ mod tests {
             now += TRANSFER_INTERVAL_MS;
         }
         assert_eq!(album.status(), JobStatus::Done);
+    }
+
+    #[test]
+    fn interrupted_source_upload_keeps_its_parts_across_deliveries() {
+        let mut job = job("j1", 1, false);
+        let mut meta = Meta::default();
+        meta.admit(&job, 1, 0);
+        let first = go(&mut meta, &mut job, 0, 0);
+        let part_bytes = crate::jobs::PART_BYTES as u64;
+        let mut checkpoint = TransferCheckpoint {
+            generation: first,
+            upload_id: "multipart-id".into(),
+            source: SourceVersion {
+                bytes: part_bytes + 32,
+                etag: "source-etag".into(),
+                format_id: 7,
+            },
+            parts: vec!["part-one".into()],
+        };
+        assert!(meta.checkpoint_transfer(&mut job, 0, first, Some(checkpoint.clone()), 1));
+        assert!(meta.complete(&mut job, 0, first, failure(true), 2).retry);
+        let mut job: Job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+        let now = job.tracks[0].retry_at.max(TRANSFER_INTERVAL_MS);
+        let next = go(&mut meta, &mut job, 0, now);
+        assert_eq!(job.tracks[0].transfer.as_ref(), Some(&checkpoint));
+        assert_eq!(checkpoint.offset(), part_bytes);
+        assert!(!job.detail().to_string().contains("multipart-id"));
+        assert!(!meta.checkpoint_transfer(&mut job, 0, first, None, now));
+        assert_eq!(job.tracks[0].transfer.as_ref(), Some(&checkpoint));
+        assert!(meta.checkpoint_transfer(&mut job, 0, next, None, now));
+        assert!(job.tracks[0].transfer.is_none());
+        checkpoint.parts.push("part-two".into());
+        assert_eq!(checkpoint.offset(), part_bytes + 32);
+        assert!(meta.checkpoint_transfer(&mut job, 0, next, Some(checkpoint), now));
+        meta.complete(&mut job, 0, next, stored("track.flac"), now);
+        assert!(job.tracks[0].transfer.is_none());
     }
 
     #[test]
