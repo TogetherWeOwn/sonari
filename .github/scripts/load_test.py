@@ -21,7 +21,7 @@ LABELS = ("owner", "load-a", "load-b")
 TRACKS = 3
 WAVES = 5
 FILE_BURST = 60
-SESSION_BURST = 8
+FRESH_RATE_WINDOW_SECONDS = 61
 
 
 @dataclass(frozen=True)
@@ -257,13 +257,16 @@ def rate_burst(client):
 def run(client, sha, report):
     client.verify_fixture(sha)
     started = time.monotonic()
+    # Seed the empty KV session once. The job waves test the maintained session,
+    # while telemetry still checks for any write errors throughout the run.
+    session = client.request(0, "/v1/session/status")
+    session.check(200)
+    require(session.body.get("active") is True, "Fixture session status not healthy")
+    report["session_warmup"] = summarize([session])
     report["catalog"] = catalog_burst(client)
-    report["cold_session"] = summarize(
-        replies := simultaneous([(0, "/v1/session/status")] * SESSION_BURST, client.request)
-    )
-    for reply in replies:
-        reply.check(200)
-        require(reply.body.get("active") is True, "Fixture session status not healthy")
+    # The job admission burst must measure the job cap independently of the
+    # request-rate bucket. Let the catalog window expire and KV propagate.
+    time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["waves"] = []
     terminal, polls = [], []
     for wave in range(WAVES):
@@ -286,7 +289,7 @@ def run(client, sha, report):
     }
     report["polling"] = summarize(polls)
     # Give the file burst a fresh rate-limit window, independent of status polls.
-    time.sleep(61)
+    time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["files"] = files_burst(client, terminal)
     report["minute_rate_burst"] = rate_burst(client)
     report["wall_seconds"] = round(time.monotonic() - started, 2)
