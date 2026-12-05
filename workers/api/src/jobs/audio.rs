@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use catalog_core::jobs::{
-    object_key, track_cache_key, Job, R2Usage, StoredFile, UploadCheckpoint, SOURCE_ETAG_METADATA,
+    object_key, single_part_md5, track_cache_key, Job, R2Usage, StoredFile, UploadCheckpoint,
+    SOURCE_ETAG_METADATA,
 };
 use catalog_core::tagger::{Format, Tags};
 use catalog_core::track_file::FORMATS;
@@ -237,9 +238,11 @@ async fn copy_track(
     else {
         return Err(storage_error());
     };
+    // A single-part source's ETag is its content MD5, so R2 can verify those copies.
+    let md5 = single_part_md5(&source_etag);
     usage.class_a += 1;
     usage.bytes_written += bytes;
-    let copy = bucket
+    let mut put = bucket
         .put(key, body)
         .http_metadata(HttpMetadata {
             content_type: Some(content_type.to_owned()),
@@ -248,7 +251,11 @@ async fn copy_track(
         .custom_metadata(HashMap::from([(
             SOURCE_ETAG_METADATA.to_owned(),
             source_etag,
-        )]))
+        )]));
+    if let Some(md5) = md5 {
+        put = put.md5(md5);
+    }
+    let copy = put
         .execute()
         .await
         .map_err(|_| storage_error())?
