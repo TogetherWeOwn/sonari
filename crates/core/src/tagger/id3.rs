@@ -274,7 +274,6 @@ fn tag(tags: &Tags) -> Vec<u8> {
         (b"TPE1", Field::Artist),
         (b"TALB", Field::Album),
         (b"TPE2", Field::AlbumArtist),
-        (b"TCOM", Field::Composer),
         (b"TSRC", Field::Isrc),
         (b"TPUB", Field::Label),
         (b"TCOP", Field::Copyright),
@@ -285,14 +284,28 @@ fn tag(tags: &Tags) -> Vec<u8> {
             frame(&mut frames, id, &text(value));
         }
     }
+    let composers: Vec<_> = fields
+        .iter()
+        .filter(|(field, _)| *field == Field::Composer)
+        .map(|(_, name)| name.as_str())
+        .collect();
+    if !composers.is_empty() {
+        frame(&mut frames, b"TCOM", &text(&composers.join("\0")));
+    }
     if let Some(track) = pair(Field::TrackNumber, Field::TrackTotal) {
         frame(&mut frames, b"TRCK", &text(&track));
     }
     if let Some(disc) = pair(Field::DiscNumber, Field::DiscTotal) {
         frame(&mut frames, b"TPOS", &text(&disc));
     }
-    if let Some(upc) = value(Field::Upc) {
-        frame(&mut frames, b"TXXX", &user_text("BARCODE", &[upc]));
+    for (field, description) in [
+        (Field::Isrc, "ISRC"),
+        (Field::Upc, "UPC"),
+        (Field::Upc, "BARCODE"),
+    ] {
+        if let Some(value) = value(field) {
+            frame(&mut frames, b"TXXX", &user_text(description, &[value]));
+        }
     }
     let artists = tags.artist_names();
     if !artists.is_empty() {

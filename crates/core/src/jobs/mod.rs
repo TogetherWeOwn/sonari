@@ -41,53 +41,63 @@ pub struct CreateRequest {
     pub callback_url: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreateError {
+    InvalidCallbackUrl,
+    InvalidIdentifier,
+    InvalidJobType,
+    InvalidJson,
+    InvalidQuality,
+    UnknownField,
+}
+
 impl CreateRequest {
-    pub fn parse(body: &[u8]) -> Result<Self, &'static str> {
-        let value: Value = serde_json::from_slice(body).map_err(|_| "invalid_json")?;
-        let object = value.as_object().ok_or("invalid_json")?;
+    pub fn parse(body: &[u8]) -> Result<Self, CreateError> {
+        let value: Value = serde_json::from_slice(body).map_err(|_| CreateError::InvalidJson)?;
+        let object = value.as_object().ok_or(CreateError::InvalidJson)?;
         if object
             .keys()
             .any(|key| !matches!(key.as_str(), "type" | "id" | "quality" | "callback_url"))
         {
-            return Err("unknown_field");
+            return Err(CreateError::UnknownField);
         }
         let kind = match object.get("type").and_then(Value::as_str) {
             Some("track") => JobKind::Track,
             Some("album") => JobKind::Album,
             Some("playlist") => JobKind::Playlist,
-            _ => return Err("invalid_job_type"),
+            _ => return Err(CreateError::InvalidJobType),
         };
         let id = match object.get("id") {
             Some(Value::String(id)) => id.clone(),
             Some(Value::Number(id)) => id.to_string(),
-            _ => return Err("invalid_identifier"),
+            _ => return Err(CreateError::InvalidIdentifier),
         };
         let id = match kind {
             _ if valid_id(&id) => id,
             JobKind::Playlist => {
                 resolve_url(&id)
                     .filter(|reference| reference.kind == Kind::Playlist)
-                    .ok_or("invalid_identifier")?
+                    .ok_or(CreateError::InvalidIdentifier)?
                     .id
             }
-            _ => return Err("invalid_identifier"),
+            _ => return Err(CreateError::InvalidIdentifier),
         };
         let quality = match object.get("quality") {
             None | Some(Value::Null) => DEFAULT_QUALITY,
             Some(Value::Number(number)) => number
                 .as_u64()
                 .and_then(|value| u8::try_from(value).ok())
-                .ok_or("invalid_quality")?,
-            Some(Value::String(text)) => text.parse().map_err(|_| "invalid_quality")?,
-            Some(_) => return Err("invalid_quality"),
+                .ok_or(CreateError::InvalidQuality)?,
+            Some(Value::String(text)) => text.parse().map_err(|_| CreateError::InvalidQuality)?,
+            Some(_) => return Err(CreateError::InvalidQuality),
         };
         if !QUALITIES.contains(&quality) {
-            return Err("invalid_quality");
+            return Err(CreateError::InvalidQuality);
         }
         let callback_url = match object.get("callback_url") {
             None | Some(Value::Null) => None,
             Some(Value::String(url)) => Some(url.clone()),
-            Some(_) => return Err("invalid_callback_url"),
+            Some(_) => return Err(CreateError::InvalidCallbackUrl),
         };
         Ok(Self {
             kind,
@@ -116,8 +126,18 @@ pub struct Plan {
     pub assets: Vec<(AssetKind, String)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlanError {
+    AlbumHasNoTracks,
+    AlbumTooLarge,
+    PlaylistHasNoTracks,
+    PlaylistTooLarge,
+    PlaylistTrackUnavailable,
+    TrackUnavailable,
+}
+
 /// Build a job plan from normalised catalog JSON with all playlist pages already joined.
-pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, &'static str> {
+pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, PlanError> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
     let planned = |track: &Value| -> Option<PlannedTrack> {
         let track_id = match &track["id"] {
@@ -135,19 +155,21 @@ pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, &'static str> {
     };
     let (tracks, album) = match kind {
         JobKind::Track => (
-            vec![planned(object).ok_or("track_unavailable")?],
+            vec![planned(object).ok_or(PlanError::TrackUnavailable)?],
             &object["album"],
         ),
         JobKind::Album => {
             let page = &object["tracks"];
-            let items = page["items"].as_array().ok_or("album_has_no_tracks")?;
+            let items = page["items"]
+                .as_array()
+                .ok_or(PlanError::AlbumHasNoTracks)?;
             let total = page["total"].as_u64().unwrap_or(items.len() as u64);
             if total > items.len() as u64 || items.len() > MAX_TRACKS {
-                return Err("album_too_large");
+                return Err(PlanError::AlbumTooLarge);
             }
             let tracks: Vec<_> = items.iter().filter_map(planned).collect();
             if tracks.is_empty() {
-                return Err("album_has_no_tracks");
+                return Err(PlanError::AlbumHasNoTracks);
             }
             (tracks, object)
         }
@@ -155,13 +177,13 @@ pub fn plan(kind: JobKind, object: &Value) -> Result<Plan, &'static str> {
             let items = object["tracks"]["items"]
                 .as_array()
                 .filter(|items| !items.is_empty())
-                .ok_or("playlist_has_no_tracks")?;
+                .ok_or(PlanError::PlaylistHasNoTracks)?;
             if items.len() > MAX_TRACKS {
-                return Err("playlist_too_large");
+                return Err(PlanError::PlaylistTooLarge);
             }
             let tracks = items
                 .iter()
-                .map(|track| planned(track).ok_or("playlist_track_unavailable"))
+                .map(|track| planned(track).ok_or(PlanError::PlaylistTrackUnavailable))
                 .collect::<Result<Vec<_>, _>>()?;
             (tracks, &Value::Null)
         }
@@ -249,28 +271,34 @@ mod tests {
             assert_eq!(playlist.id, "123");
         }
         for (body, error) in [
-            (&b"nope"[..], "invalid_json"),
-            (br#"{"type":"artist","id":"1"}"#, "invalid_job_type"),
+            (&b"nope"[..], CreateError::InvalidJson),
+            (
+                br#"{"type":"artist","id":"1"}"#,
+                CreateError::InvalidJobType,
+            ),
             (
                 br#"{"type":"playlist","id":"https://open.qobuz.com/album/1"}"#,
-                "invalid_identifier",
+                CreateError::InvalidIdentifier,
             ),
             (
                 br#"{"type":"playlist","id":"https://other.example/playlist/1"}"#,
-                "invalid_identifier",
+                CreateError::InvalidIdentifier,
             ),
-            (br#"{"type":"album","id":"../x"}"#, "invalid_identifier"),
+            (
+                br#"{"type":"album","id":"../x"}"#,
+                CreateError::InvalidIdentifier,
+            ),
             (
                 br#"{"type":"album","id":"1","quality":8}"#,
-                "invalid_quality",
+                CreateError::InvalidQuality,
             ),
             (
                 br#"{"type":"album","id":"1","callback_url":5}"#,
-                "invalid_callback_url",
+                CreateError::InvalidCallbackUrl,
             ),
             (
                 br#"{"type":"album","id":"1","extra":true}"#,
-                "unknown_field",
+                CreateError::UnknownField,
             ),
         ] {
             assert_eq!(CreateRequest::parse(body), Err(error));
@@ -307,14 +335,14 @@ mod tests {
             ]
         );
         let truncated = json!({"tracks": {"total": 3, "items": [{"id": "1"}]}});
-        assert_eq!(plan_error(&truncated), "album_too_large");
+        assert_eq!(plan_error(&truncated), PlanError::AlbumTooLarge);
         assert_eq!(
             plan_error(&json!({"tracks": {"items": []}})),
-            "album_has_no_tracks"
+            PlanError::AlbumHasNoTracks
         );
     }
 
-    fn plan_error(value: &Value) -> &'static str {
+    fn plan_error(value: &Value) -> PlanError {
         plan(JobKind::Album, value).unwrap_err()
     }
 

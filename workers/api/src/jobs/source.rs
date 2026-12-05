@@ -40,11 +40,11 @@ impl SourceError {
         // The API's static code is the only value that crosses into the job ledger.
         // Restrictions, missing tracks and an expired sign-in cannot recover by retry.
         Self {
-            code: error.code,
-            retryable: matches!(error.status, 408 | 429 | 500..=599)
-                && !matches!(error.code, "session_expired" | "unsupported_file"),
+            code: error.code(),
+            retryable: matches!(error.status(), 408 | 429 | 500..=599)
+                && !matches!(error.code(), "session_expired" | "unsupported_file"),
             retry_after: error
-                .retry_after
+                .retry_after()
                 .unwrap_or_default()
                 .min(u64::from(catalog_core::jobs::MAX_RETRY_AFTER_SECONDS))
                 as u32,
@@ -119,21 +119,22 @@ mod tests {
 
     #[test]
     fn source_failures_keep_safe_codes_and_bounded_retry_hints() {
-        for (status, code, retryable) in [
-            (502, "upstream_error", true),
-            (502, "upstream_timeout", true),
-            (503, "upstream_rate_limited", true),
-            (429, "upstream_rate_limited", true),
-            (403, "track_restricted", false),
-            (404, "not_found", false),
-            (503, "session_expired", false),
+        for (api_error, retryable) in [
+            (ApiError::UPSTREAM, true),
+            (ApiError::UPSTREAM_TIMEOUT, true),
+            (ApiError::UPSTREAM_RATE_LIMITED, true),
+            (ApiError::RATE_LIMIT_EXCEEDED, true),
+            (ApiError::TRACK_RESTRICTED, false),
+            (ApiError::NOT_FOUND, false),
+            (ApiError::SESSION_EXPIRED, false),
         ] {
             let secret = "https://file.example/audio?signature=secret";
-            let error = SourceError::from_upstream(ApiError {
-                restriction: Some(secret.to_owned()),
-                retry_after: Some(999),
-                ..ApiError::new(status, code)
-            });
+            let code = api_error.code();
+            let error = SourceError::from_upstream(
+                api_error
+                    .with_restriction(secret.to_owned())
+                    .with_retry_after(999),
+            );
             assert_eq!(error.code, code);
             assert_eq!(error.retryable, retryable);
             assert_eq!(error.retry_after, 300);

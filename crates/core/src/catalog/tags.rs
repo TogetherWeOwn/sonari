@@ -1,7 +1,7 @@
 //! Store metadata -> file tags.
 
 use super::upstream::{Album, Image, Track};
-use super::{artists, composer, cover_image, performers};
+use super::{artists, cover_image, credited_composers, performer_composers, performers};
 use crate::tagger::Tags;
 
 /// Tags for `track`. `album` (e.g. from an album lookup with its track list) wins over the
@@ -34,6 +34,20 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
     if track_artists.is_empty() {
         track_artists = album_artists.clone();
     }
+    let mut composers: Vec<String> = Vec::new();
+    for name in credited_composers(&track.credits)
+        .filter_map(|credit| credit.name.as_deref())
+        .chain(performer_composers(&credits).map(|credit| credit.name.as_str()))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if !composers
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            composers.push(name.to_owned());
+        }
+    }
     let dates = |pick: fn(&super::upstream::Dates) -> Option<&String>| {
         pick(&track.dates)
             .or_else(|| album.and_then(|album| pick(&album.dates)))
@@ -48,8 +62,7 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
         artists: track_artists,
         album: album.map(|album| with_version(&album.title, album.version.as_deref())),
         album_artists,
-        composer: composer(&track.credits, &credits)
-            .and_then(|value| value["name"].as_str().map(str::to_owned)),
+        composers,
         isrc: track.isrc.clone(),
         upc: album
             .and_then(|album| album.upc.as_ref())
@@ -179,7 +192,7 @@ mod tests {
         assert_eq!(tags.artists, ["Performer", "Guest"]);
         assert_eq!(tags.album.as_deref(), Some("Synthetic release"));
         assert_eq!(tags.album_artists, ["Performer"]);
-        assert_eq!(tags.composer.as_deref(), Some("Writer"));
+        assert_eq!(tags.composers, ["Writer"]);
         assert_eq!(tags.isrc.as_deref(), Some("XYABC0100001"));
         assert_eq!(tags.upc.as_deref(), Some("0035100000000"));
         assert_eq!(tags.label.as_deref(), Some("Example Label"));

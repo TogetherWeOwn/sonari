@@ -5,8 +5,8 @@ use worker::Env;
 use crate::{owner_catalog, routes::Call, ApiError};
 
 const PAGE_SIZE: usize = 100;
-const TOO_LARGE: ApiError = ApiError::new(422, "playlist_too_large");
-const INVALID_PAGE: ApiError = ApiError::new(502, "playlist_pagination_invalid");
+const TOO_LARGE: ApiError = ApiError::PLAYLIST_TOO_LARGE;
+const INVALID_PAGE: ApiError = ApiError::PLAYLIST_PAGINATION_INVALID;
 
 pub(super) async fn load(env: &Env, mut call: Call, request_id: &str) -> Result<Plan, ApiError> {
     call.arg("limit", PAGE_SIZE.to_string());
@@ -31,7 +31,7 @@ async fn load_pages(
         items.extend(take_items(&mut page, offset, total)?);
     }
     metadata["tracks"]["items"] = Value::Array(items);
-    plan(JobKind::Playlist, &metadata).map_err(|code| ApiError::new(422, code))
+    plan(JobKind::Playlist, &metadata).map_err(ApiError::from)
 }
 
 fn reported_total(page: &Value) -> Option<u64> {
@@ -56,7 +56,7 @@ fn take_items(page: &mut Value, offset: usize, total: u64) -> Result<Vec<Value>,
     let items = match tracks.get_mut("items").map(Value::take) {
         Some(Value::Array(items)) => items,
         None | Some(Value::Null) if total == 0 => {
-            return Err(ApiError::new(422, "playlist_has_no_tracks"));
+            return Err(ApiError::PLAYLIST_HAS_NO_TRACKS);
         }
         _ => return Err(INVALID_PAGE),
     };
@@ -95,7 +95,7 @@ mod tests {
         .now_or_never()
         .expect("fake pages are ready");
         assert!(pages.next().is_none(), "a playlist page was skipped");
-        result.map_err(|error| error.code)
+        result.map_err(|error| error.code())
     }
 
     #[test]

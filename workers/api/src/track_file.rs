@@ -52,14 +52,14 @@ pub(crate) async fn route(
         .then(|| id.parse::<u64>().ok())
         .flatten()
         .filter(|&id| id > 0)
-        .ok_or_else(|| ApiError::bad("invalid_identifier"))?;
+        .ok_or(ApiError::INVALID_IDENTIFIER)?;
     let query = Query::parse(url)?;
     let quality = match query.get("quality") {
         None | Some("27") => 27,
         Some("7") => 7,
         Some("6") => 6,
         Some("5") => 5,
-        _ => return Err(ApiError::bad("invalid_quality")),
+        _ => return Err(ApiError::INVALID_QUALITY),
     };
     let file = resolve(env, track_id, quality, Some(request_id)).await?;
     Response::from_json(&json!({
@@ -85,7 +85,9 @@ pub(crate) async fn resolve(
             token: &active.token,
         };
         match resolve_quality(quality, async |format| request.signed(format).await).await {
-            Err(error) if error.code == SessionError::Expired.code() => Err(SessionError::Expired),
+            Err(error) if error.code() == SessionError::Expired.code() => {
+                Err(SessionError::Expired)
+            }
             result => Ok(result),
         }
     })
@@ -99,7 +101,7 @@ async fn resolve_quality(
     let start = FORMATS
         .iter()
         .position(|&format| format == quality)
-        .ok_or_else(|| ApiError::bad("invalid_quality"))?;
+        .ok_or(ApiError::INVALID_QUALITY)?;
     let mut error = ApiError::UPSTREAM;
     for &format in &FORMATS[start..] {
         match send(format).await? {
@@ -113,10 +115,7 @@ async fn resolve_quality(
 }
 
 fn restricted(reason: String) -> ApiError {
-    ApiError {
-        restriction: Some(reason),
-        ..ApiError::new(403, "track_restricted")
-    }
+    ApiError::TRACK_RESTRICTED.with_restriction(reason)
 }
 
 fn secret(env: &Env, name: &str) -> Option<Redacted> {
@@ -414,10 +413,7 @@ mod tests {
         let Err(error) = result else {
             panic!("expected a format restriction")
         };
-        assert_eq!(
-            error.restriction.as_deref(),
-            Some("TrackRestrictedByFormat")
-        );
+        assert_eq!(error.restriction(), Some("TrackRestrictedByFormat"));
     }
 
     #[test]
@@ -438,11 +434,8 @@ mod tests {
         let Err(error) = result else {
             panic!("expected a territory restriction")
         };
-        assert_eq!(error.status, 403);
-        assert_eq!(
-            error.restriction.as_deref(),
-            Some("TrackRestrictedByTerritory")
-        );
+        assert_eq!(error.status(), 403);
+        assert_eq!(error.restriction(), Some("TrackRestrictedByTerritory"));
     }
 
     #[test]
@@ -500,9 +493,9 @@ mod tests {
             let Err(error) = result else {
                 panic!("expected a redacted error")
             };
-            assert_eq!(error.code, expected);
+            assert_eq!(error.code(), expected);
             let response = error.body("test-request-id");
-            let log = RequestLog::default().entry(route, error.status, Some(error.code));
+            let log = RequestLog::default().entry(route, error.status(), Some(error.code()));
             let output = format!("{response} {log} {wrapped:?} {}", wrapped[1]);
             assert!(
                 values.iter().all(|secret| !output.contains(secret)),
