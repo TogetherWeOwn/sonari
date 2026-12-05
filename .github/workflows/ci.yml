@@ -109,11 +109,22 @@ jobs:
       - name: Build Worker
         if: steps.scope.outputs.docs_only != 'true' && steps.live-checks.outputs.enabled != 'true'
         run: cargo +stable build -p catalog-api-worker --release --target wasm32-unknown-unknown --locked
+      # Main builds trusted code, so it alone saves the worker-build tool cache;
+      # test-site packaging restores it read-only.
+      - name: Restore worker-build
+        if: steps.live-checks.outputs.enabled == 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/worker-build
+          key: worker-build-${{ runner.os }}-${{ runner.arch }}-0.9.0
       - name: Package Worker
         if: steps.live-checks.outputs.enabled == 'true'
         working-directory: workers/api
         run: |
-          cargo +stable install worker-build --version 0.9.0 --locked
+          tool_root="$RUNNER_TEMP/worker-build"
+          test -x "$tool_root/bin/worker-build" ||
+            cargo +stable install worker-build --version 0.9.0 --locked --root "$tool_root"
+          export PATH="$tool_root/bin:$PATH"
           RUSTUP_TOOLCHAIN=stable worker-build --release . -- --locked
       - name: Save Cargo downloads
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
