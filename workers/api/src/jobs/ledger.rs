@@ -23,6 +23,7 @@ use super::{consumer::Task, cover};
 use crate::{now_ms, ApiError};
 
 const META: &str = "meta";
+const UPSTREAM_NEXT: &str = "upstream-next";
 const OBJECT: &str = "ledger";
 /// Job records stay readable as long as their R2 objects live.
 const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -71,6 +72,9 @@ pub(crate) enum Command {
         id: String,
         track: usize,
         max_concurrency: u32,
+    },
+    UpstreamPace {
+        cooldown: Option<u32>,
     },
     Complete {
         id: String,
@@ -140,6 +144,8 @@ pub(crate) struct Acquired {
     pub token: Option<u64>,
     pub skip: bool,
     pub job: Option<Job>,
+    pub retry_after: Option<u32>,
+    pub notify: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -245,6 +251,14 @@ impl DurableObject for JobLedger {
                     .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
                 Response::from_json(&job)
             }
+            Command::UpstreamPace { cooldown } => {
+                let mut next = storage.get(UPSTREAM_NEXT).await?.unwrap_or_default();
+                let wait = crate::upstream::pace(&mut next, now_ms(), cooldown);
+                if wait == 0 {
+                    storage.put(UPSTREAM_NEXT, next).await?;
+                }
+                Response::from_json(&wait)
+            }
             Command::Acquire {
                 id,
                 track,
@@ -255,21 +269,36 @@ impl DurableObject for JobLedger {
                         token: None,
                         skip: true,
                         job: None,
+                        retry_after: None,
+                        notify: false,
                     });
                 };
                 let mut meta = meta(&storage).await?;
                 let acquired = meta.acquire(&mut job, track, max_concurrency, now);
+                let mut notify = false;
                 let token = match acquired {
                     Acquire::Go { token } => {
                         save(&storage, &job, &meta, None).await?;
                         Some(token)
                     }
-                    Acquire::Wait | Acquire::Skip => None,
+                    Acquire::Exhausted => {
+                        notify = meta
+                            .give_up(&mut job, track, "retry_budget_exhausted", now)
+                            .notify;
+                        save(&storage, &job, &meta, None).await?;
+                        None
+                    }
+                    Acquire::Wait | Acquire::Later(_) | Acquire::Skip => None,
                 };
                 Response::from_json(&Acquired {
                     token,
-                    skip: acquired == Acquire::Skip,
+                    skip: matches!(acquired, Acquire::Skip | Acquire::Exhausted),
                     job: token.map(|_| job),
+                    retry_after: match acquired {
+                        Acquire::Later(seconds) => Some(seconds),
+                        _ => None,
+                    },
+                    notify,
                 })
             }
             Command::Complete {

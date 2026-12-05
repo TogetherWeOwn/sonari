@@ -10,6 +10,7 @@ mod openapi;
 mod routes;
 mod session;
 mod track_file;
+mod upstream;
 
 use std::fmt::Write as _;
 
@@ -488,11 +489,11 @@ pub(crate) async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value
 async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, ApiError> {
     let token = user_token(env);
     let app_id = credentials::catalog_app_id(env).await?;
-    let outcome = request_catalog(call, app_id.as_str(), token.as_deref()).await?;
+    let outcome = request_catalog(env, call, app_id.as_str(), token.as_deref()).await?;
     let outcome = match outcome {
         CatalogResponse::RejectedCredentials => {
             let replacement = credentials::recover_catalog(env, &app_id).await?;
-            request_catalog(call, &replacement.app_id, token.as_deref()).await?
+            request_catalog(env, call, &replacement.app_id, token.as_deref()).await?
         }
         outcome => outcome,
     };
@@ -514,10 +515,10 @@ async fn owner_catalog(
         let token = Some(session.token.expose());
         let attempt = async {
             let credentials = credentials::read(env).await?;
-            match request_catalog(call, &credentials.app_id, token).await? {
+            match request_catalog(env, call, &credentials.app_id, token).await? {
                 CatalogResponse::RejectedCredentials => {
                     let replacement = credentials::recover(env, &credentials).await?;
-                    request_catalog(call, &replacement.app_id, token).await
+                    request_catalog(env, call, &replacement.app_id, token).await
                 }
                 outcome => Ok(outcome),
             }
@@ -549,6 +550,7 @@ fn user_token(env: &Env) -> Option<String> {
 }
 
 async fn request_catalog(
+    env: &Env,
     call: &Call,
     app_id: &str,
     token: Option<&str>,
@@ -566,7 +568,7 @@ async fn request_catalog(
             .set("X-User-Auth-Token", token)
             .map_err(|_| ApiError::INTERNAL)?;
     }
-    let mut response = fetch_upstream(&url, headers).await?;
+    let mut response = upstream::get(env, &url, headers).await?;
     let status = response.status_code();
     match status {
         200 => {
@@ -593,7 +595,6 @@ async fn request_catalog(
             Ok(CatalogResponse::Failure(error))
         }
         404 => Ok(CatalogResponse::Failure(ApiError::NOT_FOUND)),
-        429 => Ok(CatalogResponse::Failure(ApiError::UPSTREAM_RATE_LIMITED)),
         _ => Ok(CatalogResponse::Failure(ApiError::UPSTREAM)),
     }
 }

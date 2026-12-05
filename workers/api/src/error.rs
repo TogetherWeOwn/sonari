@@ -10,6 +10,7 @@ pub(crate) struct ApiError {
     status: u16,
     code: &'static str,
     restriction: Option<String>,
+    retry_after: Option<u64>,
 }
 
 // New HTTP errors must be declared here. The contract test compares this
@@ -17,7 +18,12 @@ pub(crate) struct ApiError {
 macro_rules! errors {
     ($($name:ident => ($status:literal, $code:literal)),+ $(,)?) => {
         impl ApiError {
-            $(pub(crate) const $name: Self = Self { status: $status, code: $code, restriction: None };)+
+            $(pub(crate) const $name: Self = Self {
+                status: $status,
+                code: $code,
+                restriction: None,
+                retry_after: None,
+            };)+
 
             #[cfg(test)]
             pub(crate) const CATALOG: &'static [(&'static str, u16)] = &[$(($code, $status)),+];
@@ -96,6 +102,15 @@ impl ApiError {
         self.status
     }
 
+    pub(crate) fn retry_after(&self) -> Option<u64> {
+        self.retry_after
+    }
+
+    pub(crate) fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn restriction(&self) -> Option<&str> {
         self.restriction.as_deref()
@@ -119,8 +134,12 @@ impl ApiError {
         match self.status {
             401 => response.headers_mut().set("WWW-Authenticate", "Bearer")?,
             405 => response.headers_mut().set("Allow", "GET")?,
-            429 => response.headers_mut().set("Retry-After", "60")?,
             _ => {}
+        }
+        if let Some(seconds) = self.retry_after.or((self.status == 429).then_some(60)) {
+            response
+                .headers_mut()
+                .set("Retry-After", &seconds.to_string())?;
         }
         Ok(response)
     }

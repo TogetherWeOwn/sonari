@@ -1233,7 +1233,13 @@
         "schema": {"type": "integer", "enum": [27, 7, 6, 5], "default": 27}
       }
     },
-    "headers": {"RequestId": {"description": "Correlation ID for this response.", "schema": {"type": "string"}}},
+    "headers": {
+      "RequestId": {"description": "Correlation ID for this response.", "schema": {"type": "string"}},
+      "UpstreamRetryAfter": {
+        "description": "When present, the number of seconds to wait before retrying an upstream failure or cooldown.",
+        "schema": {"type": "integer", "minimum": 1}
+      }
+    },
     "responses": {
       "Error400": {
         "description": "Invalid request or rejected upstream query.",
@@ -1309,12 +1315,18 @@
       },
       "Error502": {
         "description": "The upstream response failed or could not be used.",
-        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+        "headers": {
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+          "Retry-After": {"$ref": "#/components/headers/UpstreamRetryAfter"}
+        },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
       "Error503": {
         "description": "A supporting service or transfer slot is temporarily unavailable.",
-        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+        "headers": {
+          "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+          "Retry-After": {"$ref": "#/components/headers/UpstreamRetryAfter"}
+        },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       }
     },
@@ -2481,7 +2493,10 @@
     },
     "upstream_credentials_unavailable": {"statuses": [503], "meaning": "Usable upstream application credentials were unavailable."},
     "upstream_error": {"statuses": [502], "meaning": "The upstream request failed or its response could not be used."},
-    "upstream_rate_limited": {"statuses": [503], "meaning": "The upstream throttled the catalog or file request."},
+    "upstream_rate_limited": {
+      "statuses": [503],
+      "meaning": "The upstream throttled the request or the shared upstream pacing clock could not grant a permit in time. Honor Retry-After when present."
+    },
     "upstream_rejected_query": {"statuses": [400], "meaning": "The upstream rejected the catalog query."}
   }
 }

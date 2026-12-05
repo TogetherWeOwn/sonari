@@ -1,6 +1,7 @@
 //! Owner download jobs: `POST /v1/jobs`, `GET /v1/jobs/:id`, `GET /v1/jobs/:id/files` and the
 //! signed file links they hand out. Every route needs a key with the `download` scope.
 
+mod audio;
 mod consumer;
 mod cover;
 mod file_range;
