@@ -36,7 +36,8 @@ oldest age of zero. An unavailable measurement is null and has a reason in
 The checker appends one open entry per hostname to `progress/sonari.blockers.md`
 when a measurement breaches. The existing n8n Lead tick reads that entry and
 wakes the lead under its normal cooldown. Known breaches still alert when a
-different measurement is unavailable. A clean run resolves the entry. A collection
+different measurement is unavailable. A clean run resolves the entry and re-arms
+the alert, including when a lead has already acknowledged it. A collection
 failure alone writes status and returns exit code 2 for the journal. Configured
 key labels are the only key identifiers in the report.
 

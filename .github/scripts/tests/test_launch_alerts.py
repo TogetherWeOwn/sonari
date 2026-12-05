@@ -88,6 +88,9 @@ class LaunchAlertTest(unittest.TestCase):
             check.update_blockers(path, status, self.now)
             check.update_blockers(path, status, self.now)
             self.assertEqual(path.read_text().count("BLOCKED:"), 1)
+            path.write_text(path.read_text().rstrip() + " | RESOLVED (acknowledged)\n")
+            check.update_blockers(path, status, self.now)
+            self.assertEqual(path.read_text().count("BLOCKED:"), 1)
             status["breaches"] = []
             check.update_blockers(path, status, self.now)
             self.assertNotIn("RESOLVED:", path.read_text())
@@ -95,6 +98,9 @@ class LaunchAlertTest(unittest.TestCase):
             check.update_blockers(path, status, self.now)
             check.update_blockers(path, status, self.now)
             self.assertEqual(path.read_text().count("RESOLVED:"), 1)
+            status.update(ok=False, breaches=["dead_letter_depth"])
+            check.update_blockers(path, status, self.now)
+            self.assertEqual(path.read_text().count("BLOCKED:"), 2)
 
 
 if __name__ == "__main__":

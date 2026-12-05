@@ -295,13 +295,15 @@ def update_blockers(path, status, now):
     existing = path.read_text().splitlines() if path.exists() else []
     prefix = f" | {subject} | "
     previous = next((line.split(prefix, 1)[1] for line in reversed(existing) if prefix in line), "")
-    active = previous.startswith("BLOCKED:") and "RESOLVED" not in previous
+    # A lead can acknowledge a row while the same measurement is still breached.
+    # Re-arm only after the collector has measured recovery.
+    incident = previous.startswith("BLOCKED:")
     breaches = status["breaches"]
-    if breaches and not active:
+    if breaches and not incident:
         environment = "Synthetic test breach" if status["environment"] == "test-site" else "Production threshold breach"
         entry = (f"BLOCKED: {environment} ({', '.join(breaches)})"
                  " | NEEDS: Read the launch-alert status in progress/evidence/son-launch-alerts.")
-    elif status["ok"] and active:
+    elif status["ok"] and incident:
         entry = "RESOLVED: Launch metrics returned below their thresholds."
     else:
         return
