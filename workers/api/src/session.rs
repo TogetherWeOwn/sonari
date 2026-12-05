@@ -14,7 +14,7 @@ use worker::{
 
 use crate::credentials::{self, CatalogAppId};
 use crate::refresh::{self, Shared, FAILURE_BACKOFF_MS};
-use crate::{now_ms, send_upstream, ApiError, UpstreamError};
+use crate::{now_ms, send_upstream, upstream, ApiError, UpstreamError};
 
 const API: &str = "https://www.qobuz.com/api.json/0.2/";
 // Leave room for cron and upstream latency between hourly keep-alives.
@@ -436,12 +436,21 @@ async fn request(
         async |app_id| {
             let mut response = send_request(path, app_id.as_str(), token, form).await?;
             let status = response.status_code();
+            let retry_after = if status == 429 {
+                upstream::retry_hint(response.headers())
+            } else {
+                None
+            };
             let error = if matches!(status, 400 | 401) {
                 response.json::<UpstreamError>().await.ok()
             } else {
                 None
             };
-            check_status(status, error.and_then(|error| error.message).as_deref())?;
+            check_status(
+                status,
+                error.and_then(|error| error.message).as_deref(),
+                retry_after,
+            )?;
             Ok(response)
         },
         async |rejected| {
@@ -465,13 +474,17 @@ impl From<SessionError> for RequestError {
     }
 }
 
-fn check_status(status: u16, message: Option<&str>) -> Result<(), RequestError> {
+fn check_status(
+    status: u16,
+    message: Option<&str>,
+    retry_after: Option<u32>,
+) -> Result<(), RequestError> {
     match status {
         200 => Ok(()),
         400 | 401 if message.is_some_and(credentials::rejects_app_id) => {
             Err(RequestError::RejectedApp)
         }
-        _ => Err(SessionError::from_upstream_status(status).into()),
+        _ => Err(SessionError::from_upstream_status(status, retry_after).into()),
     }
 }
 
@@ -653,9 +666,9 @@ mod tests {
                         assert_eq!(presented.expose(), token.expose());
                         calls.borrow_mut().push(app_id.expose().to_owned());
                         if app_id.expose() == stale.expose() {
-                            check_status(status, Some(message))?;
+                            check_status(status, Some(message), None)?;
                         } else {
-                            check_status(retry_status, Some(retry_message))?;
+                            check_status(retry_status, Some(retry_message), None)?;
                         }
                         Session::from_login_body(&login_body).map_err(Into::into)
                     },
@@ -675,6 +688,23 @@ mod tests {
             let expected_ids = [stale.expose(), fresh.expose()];
             assert_eq!(calls.into_inner(), expected_ids[..=recoveries]);
         }
+    }
+
+    #[test]
+    fn rate_limited_session_preserves_upstream_retry_delay() {
+        for (hint, delay) in [(None, 5), (Some(0), 1), (Some(47), 47)] {
+            let Err(RequestError::Session(error)) = check_status(429, None, hint) else {
+                panic!("expected a rate-limited session");
+            };
+            let error = ApiError::from(error);
+            assert_eq!(error.status(), 503);
+            assert_eq!(error.code(), "session_upstream_rate_limited");
+            assert!(error.retryable());
+            assert_eq!(error.retry_after_header(), Some(delay));
+        }
+        let expired = ApiError::from(SessionError::Expired);
+        assert!(!expired.retryable());
+        assert_eq!(expired.retry_after_header(), Some(EXPIRED_BACKOFF_SECONDS));
     }
 
     #[test]
@@ -701,7 +731,12 @@ mod tests {
             (401, "Invalid app ID", SessionError::Unavailable, 1),
             (400, "Invalid request", SessionError::Upstream, 1),
             (403, "Forbidden", SessionError::Upstream, 1),
-            (429, "Rate limited", SessionError::RateLimited, 1),
+            (
+                429,
+                "Rate limited",
+                SessionError::RateLimited { retry_after: None },
+                1,
+            ),
             (500, "Internal error", SessionError::Upstream, 1),
             (200, "", SessionError::Upstream, 1),
         ] {
@@ -719,7 +754,7 @@ mod tests {
                         retry_rejected_app(
                             app_id.clone(),
                             async |_| {
-                                check_status(status, Some(&message))?;
+                                check_status(status, Some(&message), None)?;
                                 Session::from_login_body(&upstream_echo).map_err(Into::into)
                             },
                             async |_| Ok(Secret::new("fake-replacement".into()).unwrap()),

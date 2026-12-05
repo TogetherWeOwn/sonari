@@ -120,7 +120,7 @@ errors! {
     STORAGE_UNAVAILABLE => (503, "storage_unavailable", true, "The Worker could not read the stored job file."),
     TRACK_RESTRICTED => (403, "track_restricted", false, "The upstream denied playback or download of the track."),
     TRACK_UNAVAILABLE => (422, "track_unavailable", false, "The track metadata cannot be used to create a download job."),
-    TRANSFERS_BUSY => (503, "transfers_busy", true, "There are no available transfer slots. Retry after an active transfer finishes."),
+    TRANSFERS_BUSY => (503, "transfers_busy", true, "No transfer slot is ready. Wait for Retry-After before requesting another transfer."),
     UNAUTHORIZED => (401, "unauthorized", false, "The bearer key is missing, invalid, revoked or lacks catalog scope on a catalog operation."),
     UNKNOWN_FIELD => (400, "unknown_field", false, "The job request contains a field outside type, id, quality, callback_url and max_retries."),
     UNSUPPORTED_FILE => (502, "unsupported_file", false, "The upstream audio cannot be tagged as FLAC or MP3."),
@@ -171,6 +171,9 @@ impl ApiError {
     pub(crate) fn retry_after_header(&self) -> Option<u64> {
         let seconds = self.retry_after.or(match self.status {
             429 => Some(60),
+            503 if self.code == Self::SESSION_EXPIRED.code => {
+                Some(crate::session::EXPIRED_BACKOFF_SECONDS)
+            }
             503 => Some(5),
             _ => None,
         });
@@ -255,7 +258,10 @@ impl From<SessionError> for ApiError {
             SessionError::Unconfigured => Self::SESSION_UNCONFIGURED,
             SessionError::Unavailable => Self::SESSION_UNAVAILABLE,
             SessionError::Upstream => Self::SESSION_UPSTREAM_ERROR,
-            SessionError::RateLimited => Self::SESSION_UPSTREAM_RATE_LIMITED,
+            SessionError::RateLimited { retry_after } => retry_after
+                .map_or(Self::SESSION_UPSTREAM_RATE_LIMITED, |seconds| {
+                    Self::SESSION_UPSTREAM_RATE_LIMITED.with_retry_after(u64::from(seconds))
+                }),
         }
     }
 }

@@ -31,6 +31,7 @@ export interface Job {
   finished_at_ms: number | null
   title: string | null
   upc: string | null
+  /** Job-wide stop code, a shared track error code, or tracks_failed for individual track errors. */
   failure_reason: string | null
   progress: {
     tracks_total: number

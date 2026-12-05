@@ -143,6 +143,15 @@ mod tests {
         for code in codes {
             assert!(spec["x-error-codes"].get(code).is_some(), "{code}");
         }
+        let http_error = &schemas["ApiError"]["properties"]["error"];
+        let item_error = &schemas["MatchBatchItemError"]["properties"]["error"];
+        assert_eq!(item_error["required"], http_error["required"]);
+        for field in ["message", "request_id"] {
+            assert_eq!(
+                item_error["properties"][field],
+                http_error["properties"][field]
+            );
+        }
     }
 
     #[test]

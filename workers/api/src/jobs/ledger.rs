@@ -649,10 +649,13 @@ impl DurableObject for JobLedger {
             Command::Slot { max_concurrency } => {
                 let mut meta = meta(&storage).await?;
                 let token = meta.acquire_direct(max_concurrency, now);
-                if token.is_some() {
+                let retry_after = if token.is_some() {
                     storage.put(META, &meta).await?;
-                }
-                Response::from_json(&json!({ "token": token }))
+                    None
+                } else {
+                    meta.transfer_retry_after(now)
+                };
+                Response::from_json(&json!({ "token": token, "retry_after": retry_after }))
             }
             Command::Release { token } => {
                 let mut meta = meta(&storage).await?;

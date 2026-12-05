@@ -1056,7 +1056,7 @@
       "post": {
         "operationId": "matchTracksBatch",
         "summary": "Find candidate catalog tracks for up to 50 lookups",
-        "description": "Supply 1 to 50 lookups in items. The response has one entry per input in the same order, including duplicates. A successful entry contains up to 10 candidates, as in GET /v1/match with default options. No candidates is a success with an empty items array. Failed lookups include a code and retryable flag. Use the original input position to retry only retryable lookups, waiting at least retry_after_seconds if supplied. The request accepts up to 96 KiB of JSON.",
+        "description": "Supply 1 to 50 lookups in items. The response has one entry per input in the same order, including duplicates. A successful entry contains up to 10 candidates, as in GET /v1/match with default options. No candidates is a success with an empty items array. Failed lookups include the standard error details and share the response request ID. Use the original input position to retry only retryable lookups, waiting at least retry_after_seconds if supplied. The request accepts up to 96 KiB of JSON.",
         "x-access": "catalog",
         "requestBody": {
           "required": true,
@@ -2349,7 +2349,7 @@
               "upc": {"type": ["string", "null"]},
               "failure_reason": {
                 "type": ["string", "null"],
-                "description": "Job-level error code when the remaining work was stopped."
+                "description": "A code for failed, partial or cancelled jobs. Job-wide stops report their cause, for example queue_unavailable, job_stalled or job_cancelled. Otherwise, a shared code is reported when all failed tracks have the same cause. tracks_failed means to inspect each failed track's error and last_error_code. Null for active and successful jobs. Optional asset failures appear in assets[].error."
               },
               "tracks": {
                 "type": "array",
@@ -2370,12 +2370,12 @@
                     },
                     "last_error_code": {
                       "type": ["string", "null"],
-                      "description": "Most recent track error code, including after a successful retry. session_conflict means the upstream reported another playback session or interrupted the transfer session. session_expired means the owner session could not be renewed."
+                      "description": "Most recent track error code, including after a successful retry. When error is retry_budget_exhausted, this can identify the transfer failure before the budget ran out. session_conflict means the upstream reported another playback session or interrupted the transfer session. session_expired means the owner session could not be renewed."
                     },
                     "file": {"type": ["string", "null"]},
                     "bytes": {"type": ["integer", "null"]},
                     "format_id": {"type": ["integer", "null"]},
-                    "error": {"type": ["string", "null"]}
+                    "error": {"type": ["string", "null"], "description": "Current track error code. It can be set while a retry is queued and clears on success."}
                   },
                   "required": [
                     "track_id",
@@ -2627,7 +2627,7 @@
           "error": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["code", "retryable"],
+            "required": ["code", "message", "retryable", "request_id"],
             "properties": {
               "code": {
                 "type": "string",
@@ -2641,6 +2641,7 @@
                   "job_ledger_unavailable",
                   "not_found",
                   "session_expired",
+                  "session_upstream_rate_limited",
                   "upstream_authentication_required",
                   "upstream_catalog_timeout",
                   "upstream_circuit_open",
@@ -2651,6 +2652,8 @@
                   "upstream_unavailable"
                 ]
               },
+              "message": {"type": "string", "minLength": 1},
+              "request_id": {"type": "string", "minLength": 1},
               "retryable": {
                 "type": "boolean",
                 "description": "Whether to retry this lookup."
@@ -3295,7 +3298,7 @@
     "track_unavailable": {"statuses": [422], "meaning": "The track metadata cannot be used to create a download job.", "retryable": false},
     "transfers_busy": {
       "statuses": [503],
-      "meaning": "There are no available transfer slots. Retry after an active transfer finishes.",
+      "meaning": "No transfer slot is ready. Wait for Retry-After before requesting another transfer.",
       "retryable": true
     },
     "unauthorized": {

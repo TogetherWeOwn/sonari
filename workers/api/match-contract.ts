@@ -45,6 +45,7 @@ export type MatchBatchItemErrorCode =
   | "job_ledger_unavailable"
   | "not_found"
   | "session_expired"
+  | "session_upstream_rate_limited"
   | "upstream_authentication_required"
   | "upstream_catalog_timeout"
   | "upstream_circuit_open"
@@ -74,7 +75,9 @@ export interface MatchBatchRequest {
 export type MatchBatchItem = MatchResult | {
   error: {
     code: MatchBatchItemErrorCode;
+    message: string;
     retryable: boolean;
+    request_id: string;
     /** Minimum wait before retrying this lookup, if supplied. */
     retry_after_seconds?: number;
   };

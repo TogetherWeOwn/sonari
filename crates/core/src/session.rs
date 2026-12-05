@@ -76,7 +76,7 @@ pub enum SessionError {
     Unconfigured,
     Unavailable,
     Upstream,
-    RateLimited,
+    RateLimited { retry_after: Option<u32> },
 }
 
 impl SessionError {
@@ -86,14 +86,14 @@ impl SessionError {
             Self::Unconfigured => "session_unconfigured",
             Self::Unavailable => "session_unavailable",
             Self::Upstream => "session_upstream_error",
-            Self::RateLimited => "session_upstream_rate_limited",
+            Self::RateLimited { .. } => "session_upstream_rate_limited",
         }
     }
 
-    pub const fn from_upstream_status(status: u16) -> Self {
+    pub const fn from_upstream_status(status: u16, retry_after: Option<u32>) -> Self {
         match status {
             401 => Self::Expired,
-            429 => Self::RateLimited,
+            429 => Self::RateLimited { retry_after },
             _ => Self::Upstream,
         }
     }
