@@ -13,7 +13,9 @@ DEPENDENCY_PATHS = {
 RELEASE_WORKFLOW_PATHS = {
     ".github/workflows/ci.yml",
     ".github/scripts/ci_live_checks.py",
+    ".github/scripts/release_key_policies.py",
     ".github/scripts/tests/test_ci_live_checks.py",
+    ".github/scripts/tests/test_release_key_policies.py",
     "AGENTS.md",
 }
 SKIP_MARKER = "[skip live qobuz]"

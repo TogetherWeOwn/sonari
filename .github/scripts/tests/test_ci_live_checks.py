@@ -28,7 +28,11 @@ class LiveChecksTest(unittest.TestCase):
                     self.assertEqual(ci_live_checks.needs_live_checks("base", "head"), expected)
 
     def test_release_workflow_skip_requires_marker_and_no_runtime_changes(self):
-        paths = ".github/workflows/ci.yml\0.github/scripts/ci_live_checks.py\0AGENTS.md\0"
+        paths = (
+            ".github/workflows/ci.yml\0.github/scripts/ci_live_checks.py\0"
+            ".github/scripts/release_key_policies.py\0"
+            ".github/scripts/tests/test_release_key_policies.py\0AGENTS.md\0"
+        )
         marker = "ci: pin reviewed release [skip live qobuz]"
         for changes, history, subject, expected in (
             (paths, "head base", marker, False),
