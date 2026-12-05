@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::upstream::{
     Album, Artist, ArtistPage, Container, DiscoverContainers, FeaturedType, Label, Listing, Page,
-    Playlist, Popular, Search, Story, Tag, Track,
+    Playlist, Popular, PopularSearch, Story, StorySearch, Tag, Track,
 };
 use super::{album, artist, filter_page, label, page, playlist, public, track};
 
@@ -105,10 +105,10 @@ impl Meta {
             serde_json::from_str(body).map(normalize)
         }
         match self {
-            Self::Stories => from(body, |value: Search| {
+            Self::Stories => from(body, |value: StorySearch| {
                 value.stories.map(|stories| page(&stories, story))
             }),
-            Self::MostPopular { offset, limit } => from(body, |value: Search| {
+            Self::MostPopular { offset, limit } => from(body, |value: PopularSearch| {
                 let mut results = value.most_popular?;
                 let items = results.items.take().unwrap_or_default();
                 results.total = Some(items.len() as u64);
