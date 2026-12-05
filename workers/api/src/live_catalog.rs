@@ -62,7 +62,7 @@ impl<'a> Client<'a> {
                 if matches!(&outcome, CatalogResponse::Failure(error)
                     if error.code() == "upstream_authentication_required")
                 {
-                    session::reject_catalog_token(generation);
+                    session::reject_catalog_token(self.env, generation);
                     return Err(ApiError::CREDENTIALS);
                 }
             }

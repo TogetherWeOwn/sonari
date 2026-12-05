@@ -1,43 +1,63 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use catalog_core::credentials::{bundle_version, parse_bundle, Credentials};
-use worker::{console_error, Delay, Env, Headers, Url};
+use serde::{Deserialize, Serialize};
+use worker::{console_error, Env, Headers, Storage, Url};
 
+use crate::refresh::{self, Shared};
 use crate::{fetch_upstream, now_ms, ApiError};
 
 const LOGIN: &str = "https://play.qobuz.com/login";
 const KV_KEY: &str = "upstream-credentials-v1";
 const FRESH_MS: u64 = 60_000;
-const WAIT_MS: u64 = 25_000;
 
-// KV has no atomic lock across isolates. Each isolate coalesces its own refreshes
-// and re-reads KV before fetching a bundle to reuse any newer credentials it can see.
 thread_local! {
-    static REFRESH: RefCell<RefreshState> = RefCell::new(RefreshState::default());
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
 }
 
 #[derive(Default)]
-struct RefreshState {
-    cached: Option<(Rc<Credentials>, u64)>,
-    busy: bool,
-    retry_after: u64,
-    recovery_after: u64,
+struct Cache {
+    bundle: Option<(Rc<Credentials>, u64)>,
     rejected_at: Option<u64>,
-    configured_app_rejected: bool,
+    configured_rejected: bool,
 }
 
-#[derive(Clone, Copy)]
-enum Check {
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) enum Check {
     Read,
     Rejected(u64),
+    ConfiguredRejected,
     Hourly,
 }
 
 impl Check {
-    fn keeps_version(self, saved: &Credentials, version: &str) -> bool {
-        matches!(self, Self::Hourly) && saved.bundle_version == version
+    fn reuses(self, saved: &Record, configured: Option<&str>) -> bool {
+        match self {
+            Self::Read => true,
+            Self::Rejected(rejected) => saved.credentials.fetched_at > rejected,
+            Self::ConfiguredRejected => {
+                configured != Some(saved.credentials.app_id.as_str()) || saved.recovered_configured
+            }
+            Self::Hourly => false,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Record {
+    // Keep existing KV records readable by both the new and previous Worker.
+    #[serde(flatten)]
+    credentials: Credentials,
+    #[serde(default)]
+    recovered_configured: bool,
+}
+
+impl refresh::Record for Record {
+    const KV_RETENTION_SECONDS: Option<u64> = None;
+
+    fn generation(&self) -> u64 {
+        self.credentials.fetched_at
     }
 }
 
@@ -55,16 +75,16 @@ impl CatalogAppId {
     }
 }
 
+fn configured_id(env: &Env) -> Option<String> {
+    env.secret("QOBUZ_APP_ID")
+        .ok()
+        .map(|value| value.to_string())
+        .filter(|value| !value.is_empty())
+}
+
 pub async fn catalog_app_id(env: &Env) -> Result<CatalogAppId, ApiError> {
-    // On a fresh isolate, use the deployed app ID without blocking on KV. A
-    // rotated bundle takes precedence once observed by this isolate.
-    if REFRESH.with_borrow(|state| state.cached.is_none() && !state.configured_app_rejected) {
-        if let Some(id) = env
-            .secret("QOBUZ_APP_ID")
-            .ok()
-            .map(|value| value.to_string())
-            .filter(|value| !value.is_empty())
-        {
+    if CACHE.with_borrow(|cache| cache.bundle.is_none() && !cache.configured_rejected) {
+        if let Some(id) = configured_id(env) {
             return Ok(CatalogAppId::Configured(id));
         }
     }
@@ -77,20 +97,25 @@ pub async fn recover_catalog(
 ) -> Result<Rc<Credentials>, ApiError> {
     match rejected {
         CatalogAppId::Bundle(bundle) => recover(env, bundle).await,
-        CatalogAppId::Configured(id) => {
-            REFRESH.with_borrow_mut(|state| state.configured_app_rejected = true);
-            let bundle = read(env).await?;
-            if bundle.app_id == *id {
-                recover(env, &bundle).await
-            } else {
-                Ok(bundle)
-            }
+        CatalogAppId::Configured(_) => {
+            CACHE.with_borrow_mut(|cache| cache.configured_rejected = true);
+            access(env, Check::ConfiguredRejected).await
         }
     }
 }
 
 pub async fn read(env: &Env) -> Result<Rc<Credentials>, ApiError> {
-    access(env, Check::Read).await
+    let now = now_ms();
+    let (cached, rejected_at) = CACHE.with_borrow(|cache| {
+        let cached = cache.bundle.as_ref().filter(|(saved, expires)| {
+            now < *expires && cache.rejected_at.is_none_or(|at| saved.fetched_at > at)
+        });
+        (cached.map(|(saved, _)| saved.clone()), cache.rejected_at)
+    });
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    access(env, rejected_at.map_or(Check::Read, Check::Rejected)).await
 }
 
 pub fn rejects_app_id(message: &str) -> bool {
@@ -102,10 +127,10 @@ pub fn rejects_app_id(message: &str) -> bool {
 }
 
 pub async fn recover(env: &Env, rejected: &Credentials) -> Result<Rc<Credentials>, ApiError> {
-    REFRESH.with_borrow_mut(|state| {
-        state.rejected_at = state.rejected_at.max(Some(rejected.fetched_at));
+    CACHE.with_borrow_mut(|cache| {
+        cache.rejected_at = cache.rejected_at.max(Some(rejected.fetched_at))
     });
-    access(env, Check::Rejected(rejected.fetched_at)).await
+    read(env).await
 }
 
 pub async fn hourly(env: &Env) {
@@ -117,168 +142,137 @@ pub async fn hourly(env: &Env) {
     }
 }
 
-fn current(state: &RefreshState, check: Check, now: u64) -> Option<Rc<Credentials>> {
-    let (credentials, expires) = state.cached.as_ref()?;
-    match check {
-        Check::Read
-            if state
-                .rejected_at
-                .is_none_or(|rejected| credentials.fetched_at > rejected)
-                && (*expires > now || state.busy || state.retry_after > now) =>
-        {
-            Some(credentials.clone())
-        }
-        Check::Rejected(version) if credentials.fetched_at > version => Some(credentials.clone()),
-        _ => None,
-    }
-}
-
-struct Guard;
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        REFRESH.with_borrow_mut(|state| state.busy = false);
-    }
-}
-
 async fn access(env: &Env, check: Check) -> Result<Rc<Credentials>, ApiError> {
-    let started = now_ms();
-    loop {
-        let now = now_ms();
-        if let Some(credentials) = REFRESH.with_borrow(|state| current(state, check, now)) {
-            return Ok(credentials);
+    let result: Result<Credentials, ()> = refresh::call(
+        env,
+        refresh::BUNDLE_OBJECT,
+        &refresh::Command::Bundle(check),
+    )
+    .await
+    .map_err(|_| ApiError::CREDENTIALS)?;
+    let bundle = Rc::new(result.map_err(|_| ApiError::CREDENTIALS)?);
+    Ok(CACHE.with_borrow_mut(|cache| {
+        if let Some((saved, _)) = &cache.bundle {
+            if saved.fetched_at > bundle.fetched_at {
+                return saved.clone();
+            }
         }
-        let acquired = REFRESH.with_borrow_mut(|state| {
-            if now < state.retry_after
-                || (matches!(check, Check::Rejected(_)) && now < state.recovery_after)
-            {
-                return Err(ApiError::CREDENTIALS);
-            }
-            if state.busy {
-                return Ok(false);
-            }
-            state.busy = true;
-            Ok(true)
-        })?;
-        if acquired {
-            let _guard = Guard;
-            let result = update(env, check).await.map(Rc::new);
-            REFRESH.with_borrow_mut(|state| {
-                let now = now_ms();
-                match &result {
-                    Ok(credentials) => state.cached = Some((credentials.clone(), now + FRESH_MS)),
-                    Err(_) => state.retry_after = now + 5_000,
-                }
-                if matches!(check, Check::Rejected(_)) {
-                    state.recovery_after = now + FRESH_MS;
-                }
+        cache.bundle = Some((bundle.clone(), now_ms() + FRESH_MS));
+        bundle
+    }))
+}
+
+pub(crate) async fn coordinate(
+    shared: &mut Shared<Record>,
+    storage: &Storage,
+    env: &Env,
+    check: Check,
+) -> Result<Credentials, ()> {
+    let kv = env.kv("CREDENTIALS").map_err(|_| ())?;
+    let mut checkpoint = shared.load::<()>(storage, &kv, KV_KEY).await?;
+    let configured = configured_id(env);
+    if let Some(saved) = shared
+        .saved
+        .as_ref()
+        .filter(|saved| check.reuses(saved, configured.as_deref()))
+    {
+        return Ok(saved.credentials.clone());
+    }
+    if now_ms() < checkpoint.retry_at {
+        return Err(());
+    }
+
+    checkpoint.begin(storage).await?;
+    let saved = shared.saved.as_ref().map(|record| &record.credentials);
+    let reuse_version = match check {
+        Check::Hourly => saved.map(|saved| saved.bundle_version.as_str()),
+        _ => None,
+    };
+    let result = fetch_bundle(reuse_version).await;
+    checkpoint.retry_at = now_ms()
+        + match (&result, check) {
+            (Ok(Some(_)), Check::Rejected(_) | Check::ConfiguredRejected) => FRESH_MS,
+            (Err(_), _) => refresh::FAILURE_BACKOFF_MS,
+            _ => 0,
+        };
+    match result {
+        Ok(Some(mut credentials)) => {
+            let rejected = match check {
+                Check::Rejected(at) => Some(at),
+                _ => None,
+            };
+            credentials.fetched_at =
+                checkpoint.next_generation(saved.map(|saved| saved.fetched_at), rejected);
+            let recovered_configured = configured.as_ref().is_some_and(|id| {
+                credentials.app_id == *id
+                    && (matches!(check, Check::ConfiguredRejected)
+                        || saved.is_some_and(|old| {
+                            rejected == Some(old.fetched_at) && old.app_id == *id
+                        }))
             });
-            return result;
+            let record = Record {
+                credentials,
+                recovered_configured,
+            };
+            shared
+                .publish(storage, &kv, KV_KEY, record, &mut checkpoint)
+                .await
+                .map(|record| record.credentials)
         }
-        if now.saturating_sub(started) >= WAIT_MS {
-            return Err(ApiError::CREDENTIALS);
+        Ok(None) => {
+            checkpoint.save(storage).await?;
+            saved.cloned().ok_or(())
         }
-        // Each waiter uses its own timer, so no request awaits another request's I/O.
-        Delay::from(Duration::from_millis(100)).await;
+        Err(()) => {
+            checkpoint.save(storage).await?;
+            Err(())
+        }
     }
 }
 
-async fn update(env: &Env, check: Check) -> Result<Credentials, ApiError> {
-    let kv = env.kv("CREDENTIALS").map_err(|_| ApiError::CREDENTIALS)?;
-    let saved = kv
-        .get(KV_KEY)
-        .json::<Credentials>()
-        .await
-        .map_err(|_| ApiError::CREDENTIALS)?;
-    let local = REFRESH.with_borrow(|state| state.cached.as_ref().map(|(value, _)| value.clone()));
-    let saved = match (saved, local) {
-        (Some(saved), Some(local)) if saved.fetched_at >= local.fetched_at => Some(saved),
-        (_, Some(local)) => Some((*local).clone()),
-        (saved, None) => saved,
-    };
-    if let Some(saved) = &saved {
-        match check {
-            Check::Read => return Ok(saved.clone()),
-            Check::Rejected(version) if saved.fetched_at > version => return Ok(saved.clone()),
-            _ => {}
-        }
-    }
-
+/// Hourly checks reuse a bundle whose URL version is unchanged. A rejected
+/// generation can refresh even when the version embedded in the URL is the same.
+async fn fetch_bundle(reuse_version: Option<&str>) -> Result<Option<Credentials>, ()> {
     let login = text(LOGIN).await?;
-    let version = bundle_version(&login).ok_or(ApiError::CREDENTIALS)?;
-    if let Some(saved) = saved.filter(|saved| check.keeps_version(saved, version)) {
-        return Ok(saved);
+    let version = bundle_version(&login).ok_or(())?;
+    if reuse_version == Some(version) {
+        return Ok(None);
     }
 
     let bundle = text(&format!(
         "https://play.qobuz.com/resources/{version}/bundle.js"
     ))
     .await?;
-    let cached =
-        parse_bundle(&bundle, version.to_owned(), now_ms()).ok_or(ApiError::CREDENTIALS)?;
-    let json = serde_json::to_string(&cached).map_err(|_| ApiError::CREDENTIALS)?;
-    kv.put(KV_KEY, json)
-        .map_err(|_| ApiError::CREDENTIALS)?
-        .execute()
-        .await
-        .map_err(|_| ApiError::CREDENTIALS)?;
-    Ok(cached)
+    parse_bundle(&bundle, version.to_owned(), 0)
+        .map(Some)
+        .ok_or(())
 }
 
-async fn text(url: &str) -> Result<String, ApiError> {
-    let url = Url::parse(url).map_err(|_| ApiError::CREDENTIALS)?;
-    let mut res = fetch_upstream(&url, Headers::new())
-        .await
-        .map_err(|_| ApiError::CREDENTIALS)?;
+async fn text(url: &str) -> Result<String, ()> {
+    let url = Url::parse(url).map_err(|_| ())?;
+    let mut res = fetch_upstream(&url, Headers::new()).await.map_err(|_| ())?;
     if res.status_code() != 200 {
-        return Err(ApiError::CREDENTIALS);
+        return Err(());
     }
-    res.text().await.map_err(|_| ApiError::CREDENTIALS)
+    res.text().await.map_err(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn stored(version: &str, fetched_at: u64) -> Credentials {
-        Credentials {
-            app_id: "123456789".into(),
-            secrets: vec!["synthetic".into()],
-            bundle_version: version.into(),
-            fetched_at,
-        }
-    }
-
     #[test]
-    fn hourly_keeps_the_same_version_but_rejection_forces_a_refresh() {
-        let saved = stored("old", 10);
-        let version = |html| bundle_version(html).unwrap();
-        let unchanged = version(r#"<script src="/resources/old/bundle.js"></script>"#);
-        let changed = version(r#"<script src="/resources/new/bundle.js"></script>"#);
+    fn legacy_bundle_recovers_a_configured_rejection_once() {
+        let legacy = r#"{"app_id":"123456789","secrets":["synthetic"],"bundle_version":"old","fetched_at":10}"#;
+        let mut record: Record = serde_json::from_str(legacy).unwrap();
 
-        assert!(Check::Hourly.keeps_version(&saved, unchanged));
-        assert!(!Check::Hourly.keeps_version(&saved, changed));
-        assert!(!Check::Rejected(saved.fetched_at).keeps_version(&saved, unchanged));
-    }
+        assert!(!Check::ConfiguredRejected.reuses(&record, Some("123456789")));
+        assert!(Check::ConfiguredRejected.reuses(&record, Some("987654321")));
+        record.recovered_configured = true;
+        assert!(Check::ConfiguredRejected.reuses(&record, Some("123456789")));
 
-    #[test]
-    fn waiters_reuse_the_newer_bundle_in_the_isolate_cache() {
-        let stale = Rc::new(stored("old", 10));
-        let mut state = RefreshState {
-            cached: Some((stale.clone(), 100)),
-            busy: true,
-            rejected_at: Some(stale.fetched_at),
-            ..RefreshState::default()
-        };
-        let check = Check::Rejected(stale.fetched_at);
-        assert!(current(&state, Check::Read, 20).is_none());
-        assert!(current(&state, check, 20).is_none());
-
-        let fresh = Rc::new(stored("new", 30));
-        state.cached = Some((fresh.clone(), 100));
-        state.busy = false;
-        for check in [Check::Read, check] {
-            assert!(Rc::ptr_eq(&current(&state, check, 31).unwrap(), &fresh));
-        }
+        assert!(!Check::Rejected(10).reuses(&record, None));
+        assert!(Check::Rejected(9).reuses(&record, None));
+        assert!(!Check::Hourly.reuses(&record, None));
     }
 }
