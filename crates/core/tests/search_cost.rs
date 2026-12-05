@@ -2,7 +2,9 @@
 //!
 //! One upstream search response carries every section (albums, tracks,
 //! artists, playlists, stories, most popular). A view must only build the
-//! section it returns. Run with `--nocapture` to print the benchmark table.
+//! section it returns. The allocation check runs with every `cargo test`. The
+//! timing table is opt-in:
+//! `cargo test -p catalog-core --release --test search_cost -- --ignored --nocapture`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -179,6 +181,26 @@ fn only(body: &str, view: Resource) -> String {
 #[test]
 fn search_views_do_not_build_sections_they_do_not_return() {
     let body = search_body();
+    for (name, view) in views() {
+        let (value, count) = allocations(|| view.normalize(&body).unwrap().unwrap());
+        let section = only(&body, view);
+        let (_, section_count) = allocations(|| view.normalize(&section).unwrap().unwrap());
+        let items = value["items"].as_array().map_or(0, Vec::len);
+        assert!(items > 0, "{name}: no items");
+        // Skipping a section costs no heap work. Allow a little slack for
+        // serde's internal buffers.
+        assert!(
+            count <= section_count + 16,
+            "{name}: {count} allocations on the full response, {section_count} on its section"
+        );
+    }
+}
+
+#[test]
+#[ignore = "benchmark: prints a timing table and asserts nothing on it"]
+fn search_normalize_timing_table() {
+    const RUNS: u32 = 200;
+    let body = search_body();
     println!("search body: {} bytes", body.len());
     println!("| type | items | allocations | section-only allocations | µs per normalize |");
     for (name, view) in views() {
@@ -186,19 +208,12 @@ fn search_views_do_not_build_sections_they_do_not_return() {
         let section = only(&body, view);
         let (_, section_count) = allocations(|| view.normalize(&section).unwrap().unwrap());
         let items = value["items"].as_array().map_or(0, Vec::len);
-        assert!(items > 0, "{name}: no items");
         let started = Instant::now();
-        for _ in 0..200 {
+        for _ in 0..RUNS {
             std::hint::black_box(view.normalize(std::hint::black_box(&body)).unwrap());
         }
-        let micros = started.elapsed().as_micros() / 200;
+        let micros = started.elapsed().as_micros() / u128::from(RUNS);
         println!("| {name} | {items} | {count} | {section_count} | {micros} |");
-        // Skipping a section costs no heap work. Allow a little slack for
-        // serde's internal buffers.
-        assert!(
-            count <= section_count + 16,
-            "{name}: {count} allocations on the full response, {section_count} on its section"
-        );
     }
 }
 
