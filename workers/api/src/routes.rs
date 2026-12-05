@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use catalog_core::catalog::{meta::Meta, Resource};
+use catalog_core::jobs::hex;
 use catalog_core::resolve::{resolve_url, valid_id, CatalogRef, Kind};
+use sha2::{Digest, Sha256};
 use worker::Url;
 
 use crate::matching;
@@ -308,10 +310,12 @@ pub(crate) enum CatalogRequest {
 }
 
 impl CatalogRequest {
-    pub fn cache_entry(&self, url: &Url) -> Option<(String, u32)> {
+    pub fn cache_entry(&self, url: &Url, caller_hash: &[u8; 32]) -> Option<(String, u32)> {
         match self {
-            Self::Upstream(call, _) if call.ttl > 0 => Some((call.cache_key(url), call.ttl)),
-            Self::Match(lookup) => Some((lookup.cache_key(url), SEARCH_TTL)),
+            Self::Upstream(call, _) if call.ttl > 0 => {
+                Some((call.cache_key(url, caller_hash), call.ttl))
+            }
+            Self::Match(lookup) => Some((lookup.cache_key(url, caller_hash), SEARCH_TTL)),
             Self::Upstream(..) => None,
         }
     }
@@ -416,7 +420,7 @@ impl Call {
         Ok(url)
     }
 
-    fn cache_key(&self, url: &Url) -> String {
+    fn cache_key(&self, url: &Url, caller_hash: &[u8; 32]) -> String {
         let mut args = self.args.clone();
         if let Resource::Search(kind) = self.resource {
             let kind = match kind {
@@ -434,18 +438,31 @@ impl Call {
         if let Resource::Meta(Meta::MostPopular { offset, limit }) = self.resource {
             args.insert("window", format!("{offset}-{limit}"));
         }
-        cache_key(url, self.path, &args)
+        cache_key(url, caller_hash, self.path, &args)
     }
 }
 
-pub(crate) fn cache_key(url: &Url, path: &str, args: &BTreeMap<&str, String>) -> String {
+pub(crate) fn cache_key(
+    url: &Url,
+    caller_hash: &[u8; 32],
+    path: &str,
+    args: &BTreeMap<&str, String>,
+) -> String {
     let mut key = url.clone();
-    key.set_path(&format!("/.catalog-cache/v3/{path}"));
+    key.set_path(path);
     key.set_query(None);
     key.set_fragment(None);
     let _ = key.set_username("");
     let _ = key.set_password(None);
     key.query_pairs_mut().extend_pairs(args);
+
+    // Keep the Cache API key on this host. Hash the fixed-width authenticated
+    // identity and canonical URL so cache URLs contain neither query text nor key IDs.
+    let mut digest = Sha256::new();
+    digest.update(caller_hash);
+    digest.update(key.as_str().as_bytes());
+    key.set_path(&format!("/.catalog-cache/v4/{}", hex(&digest.finalize())));
+    key.set_query(None);
     key.into()
 }
 
@@ -453,16 +470,18 @@ pub(crate) fn cache_key(url: &Url, path: &str, args: &BTreeMap<&str, String>) ->
 mod tests {
     use super::{Access, Route, Url};
 
-    fn cache_entry(path: &str) -> Option<(String, u32)> {
+    const CALLER: [u8; 32] = [1; 32];
+
+    fn cache_entry(path: &str, caller_hash: &[u8; 32]) -> Option<(String, u32)> {
         let url = Url::parse(&format!("https://example.test{path}")).unwrap();
         Route::from_path(url.path())
             .catalog_request(&url)
             .unwrap_or_else(|error| panic!("{path}: {}", error.code()))
-            .cache_entry(&url)
+            .cache_entry(&url, caller_hash)
     }
 
     fn cache_key(path: &str) -> String {
-        cache_entry(path)
+        cache_entry(path, &CALLER)
             .expect("catalog route has a cache entry")
             .0
     }
@@ -500,7 +519,11 @@ mod tests {
             let route = Route::from_path(path.split('?').next().unwrap());
             assert_eq!(route.methods(), ["GET"], "{path}");
             assert_eq!(route.access(), Access::Catalog, "{path}");
-            assert_eq!(cache_entry(path).map(|(_, ttl)| ttl), Some(ttl), "{path}");
+            assert_eq!(
+                cache_entry(path, &CALLER).map(|(_, ttl)| ttl),
+                Some(ttl),
+                "{path}"
+            );
         }
     }
 
@@ -528,10 +551,33 @@ mod tests {
             assert!(
                 request
                     .ok()
-                    .and_then(|request| request.cache_entry(&url))
+                    .and_then(|request| request.cache_entry(&url, &CALLER))
                     .is_none(),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn cache_keys_partition_each_lookup_by_credential_and_hide_query_text() {
+        for path in [
+            "/v1/match?isrc=USSM19900543",
+            "/v1/match?upc=886443927087",
+            "/v1/search?type=isrc&q=USSM19900543",
+            "/v1/search?type=track&q=Example+Song",
+            "/v1/search?type=album&q=Example+Song",
+        ] {
+            let key = cache_key(path);
+            assert_ne!(key, cache_entry(path, &[2; 32]).unwrap().0, "{path}");
+            let digest = key
+                .strip_prefix("https://example.test/.catalog-cache/v4/")
+                .unwrap();
+            assert_eq!(digest.len(), 64, "{path}");
+            assert!(
+                digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{path}"
+            );
+            assert_ne!(digest, super::hex(&CALLER), "{path}");
         }
     }
 
@@ -542,7 +588,6 @@ mod tests {
             cache_key(canonical),
             cache_key("/v1/search/?type=ALBUM&offset=00&q=%20Example%20Song&unused=caller&limit=025#fragment")
         );
-        assert!(cache_key(canonical).ends_with("?limit=25&offset=0&query=Example+Song&type=album"));
         assert_ne!(
             cache_key(canonical),
             cache_key("/v1/search?q=Example+Song&type=track")
@@ -567,7 +612,6 @@ mod tests {
     fn match_keys_use_validated_queries_and_keep_modes_distinct() {
         let isrc = cache_key("/v1/match?limit=010&isrc=us-sm1-99-00543");
         assert_eq!(isrc, cache_key("/v1/match?isrc=USSM19900543&unused=caller"));
-        assert!(isrc.ends_with("/match/v2?isrc=ussm19900543&limit=10"));
         assert_ne!(isrc, cache_key("/v1/match?isrc=USSM19900543&limit=11"));
         assert_ne!(isrc, cache_key("/v1/search?type=isrc&q=USSM19900543"));
         assert_eq!(

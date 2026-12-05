@@ -269,7 +269,7 @@ async fn handle(
     }
     let request = route.catalog_request(&url)?;
     if route.access() == Access::Owner {
-        // Owner account data never enters the shared cache.
+        // Owner account data never enters the catalog cache.
         let CatalogRequest::Upstream(call, _) = request else {
             return Err(ApiError::INTERNAL);
         };
@@ -279,7 +279,10 @@ async fn handle(
         return Response::from_json(&result?).map_err(|_| ApiError::INTERNAL);
     }
 
-    let (key, ttl) = request.cache_entry(&url).ok_or(ApiError::INTERNAL)?;
+    let caller = caller.ok_or(ApiError::INTERNAL)?;
+    let (key, ttl) = request
+        .cache_entry(&url, &caller.hash)
+        .ok_or(ApiError::INTERNAL)?;
     catalog_cache::respond(ctx, log, env, request, key, ttl).await
 }
 

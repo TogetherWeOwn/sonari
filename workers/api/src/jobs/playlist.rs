@@ -10,7 +10,7 @@ const INVALID_PAGE: ApiError = ApiError::PLAYLIST_PAGINATION_INVALID;
 
 pub(super) async fn load(env: &Env, mut call: Call, request_id: &str) -> Result<Plan, ApiError> {
     call.arg("limit", PAGE_SIZE.to_string());
-    // The owner session can read private playlists without using the shared catalog cache.
+    // The owner session can read private playlists without using the catalog cache.
     load_pages(async |offset| {
         call.arg("offset", offset.to_string());
         owner_catalog(env, &call, request_id).await
