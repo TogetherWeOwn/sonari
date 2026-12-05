@@ -61,7 +61,11 @@
         "operationId": "getArtist",
         "summary": "Get a catalog artist",
         "x-access": "catalog",
-        "parameters": [{"$ref": "#/components/parameters/CatalogId"}],
+        "parameters": [
+          {"$ref": "#/components/parameters/CatalogId"},
+          {"$ref": "#/components/parameters/Limit"},
+          {"$ref": "#/components/parameters/Offset"}
+        ],
         "responses": {
           "200": {
             "description": "Get a catalog artist.",

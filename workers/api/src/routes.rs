@@ -412,8 +412,8 @@ impl Call {
         if let Some(extra) = extra {
             call.arg("extra", extra);
         }
-        // Playlist tracks and label albums arrive as one upstream page; let callers walk the rest.
-        if matches!(kind, Kind::Playlist | Kind::Label) {
+        // Playlist tracks, label albums and artist albums arrive as one upstream page; let callers walk the rest.
+        if matches!(kind, Kind::Playlist | Kind::Label | Kind::Artist) {
             call.page(query)?;
         }
         Ok(call)
@@ -679,8 +679,8 @@ mod tests {
     }
 
     #[test]
-    fn label_albums_page_like_playlist_tracks() {
-        for path in ["/v1/labels/80905", "/v1/playlists/1"] {
+    fn label_and_artist_albums_page_like_playlist_tracks() {
+        for path in ["/v1/labels/80905", "/v1/playlists/1", "/v1/artists/2"] {
             let (call, _) = Route::from_path(path)
                 .call(
                     &Url::parse(&format!("https://example.test{path}?limit=2&offset=40")).unwrap(),
@@ -717,6 +717,10 @@ mod tests {
         assert_eq!(
             cache_key("/v1/resolve?url=https://play.qobuz.com/label/1&offset=25"),
             cache_key("/v1/labels/1?offset=25")
+        );
+        assert_eq!(
+            cache_key("/v1/resolve?url=https://play.qobuz.com/artist/1&offset=30&limit=2"),
+            cache_key("/v1/artists/1?offset=30&limit=2")
         );
     }
 
