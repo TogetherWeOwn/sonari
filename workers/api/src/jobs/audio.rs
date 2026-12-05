@@ -10,6 +10,7 @@ use catalog_core::jobs::{
 };
 use catalog_core::tagger::{Format, Tags};
 use catalog_core::track_file::FORMATS;
+use futures_util::future::join;
 use futures_util::StreamExt;
 use worker::{Bucket, Env, FixedLengthStream, HttpMetadata, Object, ResponseBody};
 
@@ -192,32 +193,53 @@ pub(super) async fn store_track(
                 async |usage| read_track(&bucket, &key, job.quality, usage).await,
                 async |usage| {
                     storage::ensure_job_can_write(env, job).await?;
-                    let (_, tags, complete) = cost::timed(
-                        Phase::Tags,
-                        download::prepare_tags(
-                            env,
-                            &task.track_id,
-                            &job_query()?,
-                            Some(&mut CoverCache::new(
+                    // The tag lookup (track and album metadata, cover) and the source transfer
+                    // do not depend on each other, so they run together. Their times overlap
+                    // in `phase_ms`.
+                    let query = job_query()?;
+                    let mut tag_usage = R2Usage::default();
+                    let (tags, original) = join(
+                        cost::timed(
+                            Phase::Tags,
+                            download::prepare_tags(
                                 env,
-                                &bucket,
-                                &job.id,
-                                Some(index),
-                                usage,
-                            )),
+                                &task.track_id,
+                                &query,
+                                Some(&mut CoverCache::new(
+                                    env,
+                                    &bucket,
+                                    &job.id,
+                                    Some(index),
+                                    &mut tag_usage,
+                                )),
+                            ),
                         ),
+                        Transfer {
+                            env,
+                            bucket: &bucket,
+                            job,
+                            track: index,
+                            token,
+                        }
+                        .open(usage),
                     )
-                    .await
-                    .map_err(SourceError::from_upstream)?;
-                    let original = Transfer {
-                        env,
-                        bucket: &bucket,
-                        job,
-                        track: index,
-                        token,
-                    }
-                    .open(usage)
-                    .await?;
+                    .await;
+                    usage.add(tag_usage);
+                    let ((_, tags, complete), original) =
+                        match settle(tags.map_err(SourceError::from_upstream), original) {
+                            Ok(settled) => settled,
+                            Err((error, original)) => {
+                                // A retryable failure leaves the finished original for the
+                                // next delivery.
+                                if let Some(key) = original
+                                    .and_then(|original| original.temporary_key)
+                                    .filter(|_| !error.retryable)
+                                {
+                                    let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;
+                                }
+                                return Err(error);
+                            }
+                        };
                     let stream_error = if original.temporary_key.is_some() {
                         "storage_error"
                     } else {
@@ -341,6 +363,19 @@ pub(super) async fn store_track(
     )
     .await?;
     Ok((file, false))
+}
+
+/// Combine the overlapped tag lookup and source transfer. A tag failure wins, as it did when
+/// the lookup ran first; it hands back a finished transfer so the caller can clean it up.
+fn settle<T, O>(
+    tags: Result<T, SourceError>,
+    original: Result<O, SourceError>,
+) -> Result<(T, O), (SourceError, Option<O>)> {
+    match (tags, original) {
+        (Ok(tags), Ok(original)) => Ok((tags, original)),
+        (Err(error), original) => Err((error, original.ok())),
+        (Ok(_), Err(error)) => Err((error, None)),
+    }
 }
 
 /// Write the job copy in one R2 request. The retained object's body is a known-length
@@ -487,6 +522,56 @@ mod tests {
     use futures_util::{stream, FutureExt, TryStreamExt};
 
     use super::*;
+
+    #[test]
+    fn settled_fill_keeps_both_results_and_lets_tag_failures_win() {
+        assert_eq!(settle::<_, u8>(Ok(1), Ok(2)), Ok((1, 2)));
+        assert_eq!(
+            settle::<u8, _>(Err(SourceError::fatal("tags")), Ok(2)),
+            Err((SourceError::fatal("tags"), Some(2)))
+        );
+        assert_eq!(
+            settle::<u8, u8>(
+                Err(SourceError::fatal("tags")),
+                Err(SourceError::retryable("open"))
+            ),
+            Err((SourceError::fatal("tags"), None))
+        );
+        assert_eq!(
+            settle::<_, u8>(Ok(1), Err(SourceError::retryable("open"))),
+            Err((SourceError::retryable("open"), None))
+        );
+    }
+
+    #[test]
+    fn overlapped_fill_starts_both_waits_before_either_finishes() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let started = Cell::new(0);
+        let wait = async |first: bool| {
+            started.set(started.get() + 1);
+            // Suspend once so the other future is polled before this one completes.
+            let mut suspended = !first;
+            std::future::poll_fn(|_| {
+                if std::mem::replace(&mut suspended, true) {
+                    Poll::Ready(started.get())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        };
+        let mut both = std::pin::pin!(join(wait(true), wait(false)));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Pending = both.as_mut().poll(&mut cx) else {
+            panic!("first wait should suspend");
+        };
+        let Poll::Ready((first, second)) = both.as_mut().poll(&mut cx) else {
+            panic!("both waits should finish");
+        };
+        assert_eq!((first, second), (2, 2));
+    }
 
     #[test]
     fn jobs_reuse_complete_audio_by_track_and_requested_quality() {
