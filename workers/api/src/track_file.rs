@@ -139,59 +139,14 @@ impl FileRequest<'_> {
                 secret: secret(self.env, "QOBUZ_APP_SECRET").ok_or(ApiError::CREDENTIALS)?,
             },
         };
-        match self.send(format, &primary).await? {
-            Reply::RejectedApp => {}
-            reply => return Ok(reply),
-        }
-
-        let bundle = match cached {
-            Some(cached) => cached.bundle,
-            None => credentials::read(self.env).await?,
-        };
-        let mut rejected = vec![primary];
-        if let Some(reply) = self.try_bundle(format, &bundle, &mut rejected).await? {
-            return Ok(reply);
-        }
-        let fresh = credentials::recover(self.env, &bundle).await?;
-        self.try_bundle(format, &fresh, &mut rejected)
-            .await?
-            .ok_or(ApiError::CREDENTIALS)
-    }
-
-    async fn try_bundle(
-        &self,
-        format: u8,
-        bundle: &Rc<Credentials>,
-        rejected: &mut Vec<SigningApp>,
-    ) -> Result<Option<Reply>, ApiError> {
-        let id = Redacted::new(bundle.app_id.clone());
-        for secret in &bundle.secrets {
-            let app = SigningApp {
-                id: id.clone(),
-                secret: Redacted::new(secret.clone()),
-            };
-            if rejected.contains(&app) {
-                continue;
-            }
-            match self.send(format, &app).await? {
-                Reply::RejectedApp => rejected.push(app),
-                reply => {
-                    VALIDATED_APP.with_borrow_mut(|current| {
-                        if current
-                            .as_ref()
-                            .is_none_or(|current| current.bundle.fetched_at <= bundle.fetched_at)
-                        {
-                            *current = Some(ValidatedApp {
-                                app,
-                                bundle: bundle.clone(),
-                            });
-                        }
-                    });
-                    return Ok(Some(reply));
-                }
-            }
-        }
-        Ok(None)
+        retry_signed(
+            primary,
+            cached.map(|cached| cached.bundle),
+            async |app| self.send(format, app).await,
+            async || credentials::read(self.env).await,
+            async |rejected| credentials::recover(self.env, rejected).await,
+        )
+        .await
     }
 
     async fn send(&self, format_id: u8, app: &SigningApp) -> Result<Reply, ApiError> {
@@ -234,6 +189,67 @@ impl FileRequest<'_> {
             ],
         )
     }
+}
+
+async fn retry_signed(
+    primary: SigningApp,
+    cached: Option<Rc<Credentials>>,
+    mut send: impl AsyncFnMut(&SigningApp) -> Result<Reply, ApiError>,
+    read: impl AsyncFnOnce() -> Result<Rc<Credentials>, ApiError>,
+    recover: impl AsyncFnOnce(&Credentials) -> Result<Rc<Credentials>, ApiError>,
+) -> Result<Reply, ApiError> {
+    match send(&primary).await? {
+        Reply::RejectedApp => {}
+        reply => return Ok(reply),
+    }
+
+    let bundle = match cached {
+        Some(bundle) => bundle,
+        None => read().await?,
+    };
+    let mut rejected = vec![primary];
+    if let Some(reply) = try_bundle(&bundle, &mut rejected, &mut send).await? {
+        return Ok(reply);
+    }
+    let fresh = recover(&bundle).await?;
+    try_bundle(&fresh, &mut rejected, &mut send)
+        .await?
+        .ok_or(ApiError::CREDENTIALS)
+}
+
+async fn try_bundle(
+    bundle: &Rc<Credentials>,
+    rejected: &mut Vec<SigningApp>,
+    send: &mut impl AsyncFnMut(&SigningApp) -> Result<Reply, ApiError>,
+) -> Result<Option<Reply>, ApiError> {
+    let id = Redacted::new(bundle.app_id.clone());
+    for secret in &bundle.secrets {
+        let app = SigningApp {
+            id: id.clone(),
+            secret: Redacted::new(secret.clone()),
+        };
+        if rejected.contains(&app) {
+            continue;
+        }
+        match send(&app).await? {
+            Reply::RejectedApp => rejected.push(app),
+            reply => {
+                VALIDATED_APP.with_borrow_mut(|current| {
+                    if current
+                        .as_ref()
+                        .is_none_or(|current| current.bundle.fetched_at <= bundle.fetched_at)
+                    {
+                        *current = Some(ValidatedApp {
+                            app,
+                            bundle: bundle.clone(),
+                        });
+                    }
+                });
+                return Ok(Some(reply));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn interpret(
@@ -371,6 +387,86 @@ mod tests {
         match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(value) => value,
             Poll::Pending => panic!("expected a synchronous fake response"),
+        }
+    }
+
+    #[test]
+    fn recovers_rejected_signing_credentials_and_reuses_the_validated_candidate() {
+        const OLD_APP_ID: &str = "111222333";
+        const NEW_APP_ID: &str = "444555666";
+        for (replacement_id, rejection) in [
+            (OLD_APP_ID, "Invalid request signature"),
+            (NEW_APP_ID, "Invalid or missing app_id"),
+        ] {
+            VALIDATED_APP.with_borrow_mut(|current| *current = None);
+            let primary = SigningApp {
+                id: Redacted::new(OLD_APP_ID.into()),
+                secret: Redacted::new("stale".into()),
+            };
+            let cached = Rc::new(Credentials {
+                app_id: OLD_APP_ID.into(),
+                secrets: vec!["stale".into()],
+                bundle_version: "old".into(),
+                fetched_at: 1,
+            });
+            let fixture = format!(
+                r#"production:{{api:{{appId:"{replacement_id}"}}}}
+                   a.initialSeed("ZG",window.utimezone.decoy)
+                   a.initialSeed("cm",window.utimezone.current)
+                   name:"Region/Decoy",info:"Vjb3",extras:"k={padding}"
+                   name:"Region/Current",info:"90YX",extras:"RlZA=={padding}""#,
+                padding = "x".repeat(44),
+            );
+            let fresh = Rc::new(
+                catalog_core::credentials::parse_bundle(&fixture, "rotated".into(), 2).unwrap(),
+            );
+            let steps = RefCell::new(Vec::new());
+            let result = ready(retry_signed(
+                primary,
+                None,
+                async |app: &SigningApp| {
+                    let (step, status, body) = match (app.id.expose(), app.secret.expose()) {
+                        (OLD_APP_ID, "stale") => ("primary", 400, json!({"message": rejection})),
+                        (id, "decoy") if id == replacement_id => {
+                            ("decoy", 401, json!({"code": "InvalidRequestSignature"}))
+                        }
+                        (id, "rotated") if id == replacement_id => {
+                            ("replacement", 200, json!({"url": FILE_URL, "format_id": 6}))
+                        }
+                        _ => panic!("unexpected signing candidate"),
+                    };
+                    steps.borrow_mut().push(step);
+                    interpret(status, &body, 6, &[])
+                },
+                async || {
+                    steps.borrow_mut().push("read");
+                    Ok(cached.clone())
+                },
+                async |rejected| {
+                    assert_eq!(rejected.fetched_at, cached.fetched_at);
+                    steps.borrow_mut().push("recover");
+                    Ok(fresh.clone())
+                },
+            ));
+            assert!(matches!(result, Ok(Reply::File(_))));
+            assert_eq!(
+                steps.into_inner(),
+                ["primary", "read", "recover", "decoy", "replacement"]
+            );
+
+            let cached = VALIDATED_APP.with_borrow(Clone::clone).unwrap();
+            assert!(Rc::ptr_eq(&cached.bundle, &fresh));
+            let result = ready(retry_signed(
+                cached.app,
+                Some(cached.bundle),
+                async |app: &SigningApp| {
+                    assert!(app.id.expose() == replacement_id && app.secret.expose() == "rotated");
+                    interpret(200, &json!({"url": FILE_URL, "format_id": 6}), 6, &[])
+                },
+                async || panic!("validated candidate must avoid another read"),
+                async |_| panic!("validated candidate must avoid another refresh"),
+            ));
+            assert!(matches!(result, Ok(Reply::File(_))));
         }
     }
 

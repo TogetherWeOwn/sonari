@@ -35,6 +35,12 @@ enum Check {
     Hourly,
 }
 
+impl Check {
+    fn keeps_version(self, saved: &Credentials, version: &str) -> bool {
+        matches!(self, Self::Hourly) && saved.bundle_version == version
+    }
+}
+
 pub enum CatalogAppId {
     Configured(String),
     Bundle(Rc<Credentials>),
@@ -200,10 +206,8 @@ async fn update(env: &Env, check: Check) -> Result<Credentials, ApiError> {
 
     let login = text(LOGIN).await?;
     let version = bundle_version(&login).ok_or(ApiError::CREDENTIALS)?;
-    if matches!(check, Check::Hourly) {
-        if let Some(saved) = saved.filter(|saved| saved.bundle_version == version) {
-            return Ok(saved);
-        }
+    if let Some(saved) = saved.filter(|saved| check.keeps_version(saved, version)) {
+        return Ok(saved);
     }
 
     let bundle = text(&format!(
@@ -230,4 +234,52 @@ async fn text(url: &str) -> Result<String, ApiError> {
         return Err(ApiError::CREDENTIALS);
     }
     res.text().await.map_err(|_| ApiError::CREDENTIALS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored(version: &str, fetched_at: u64) -> Credentials {
+        Credentials {
+            app_id: "123456789".into(),
+            secrets: vec!["synthetic".into()],
+            bundle_version: version.into(),
+            fetched_at,
+        }
+    }
+
+    #[test]
+    fn hourly_keeps_the_same_version_but_rejection_forces_a_refresh() {
+        let saved = stored("old", 10);
+        let version = |html| bundle_version(html).unwrap();
+        let unchanged = version(r#"<script src="/resources/old/bundle.js"></script>"#);
+        let changed = version(r#"<script src="/resources/new/bundle.js"></script>"#);
+
+        assert!(Check::Hourly.keeps_version(&saved, unchanged));
+        assert!(!Check::Hourly.keeps_version(&saved, changed));
+        assert!(!Check::Rejected(saved.fetched_at).keeps_version(&saved, unchanged));
+    }
+
+    #[test]
+    fn waiters_reuse_the_result_of_a_refresh_even_during_recovery_cooldown() {
+        let stale = Rc::new(stored("old", 10));
+        let mut state = RefreshState {
+            cached: Some((stale.clone(), 100)),
+            busy: true,
+            rejected_at: Some(stale.fetched_at),
+            ..RefreshState::default()
+        };
+        let check = Check::Rejected(stale.fetched_at);
+        assert!(current(&state, Check::Read, 20).is_none());
+        assert!(current(&state, check, 20).is_none());
+
+        let fresh = Rc::new(stored("new", 30));
+        state.cached = Some((fresh.clone(), 100));
+        state.recovery_after = 100;
+        state.busy = false;
+        for check in [Check::Read, check] {
+            assert!(Rc::ptr_eq(&current(&state, check, 31).unwrap(), &fresh));
+        }
+    }
 }
