@@ -3,8 +3,8 @@
 //! Builds a synthetic FLAC (default 100 MB) and replays the queue consumer's byte path with
 //! owned chunks like the Worker's streams hand out: transfer (chunks -> `PartBuffer`) and
 //! tagging (chunks -> `Tagger` -> `PartBuffer`). A counting allocator reports the bytes and
-//! allocations each stage requests (a growing `Vec` counts its whole new size) beyond the source's own chunk allocation, and the wall time
-//! is the best of several runs. Arguments: `[megabytes] [chunk KiB] [runs]`.
+//! allocations each stage requests beyond the source's own chunk allocation (a growing `Vec`
+//! counts its whole new size). The wall time is the best of several runs. Arguments: `[megabytes] [chunk KiB] [runs]`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
