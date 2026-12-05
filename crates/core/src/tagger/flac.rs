@@ -382,6 +382,9 @@ fn comment_fields(tags: &Tags) -> Vec<u8> {
             Field::TrackTotal => &["TRACKTOTAL"],
             Field::DiscNumber => &["DISCNUMBER"],
             Field::DiscTotal => &["DISCTOTAL"],
+            Field::Work => &["WORK"],
+            Field::ReplayGainTrackGain => &["REPLAYGAIN_TRACK_GAIN"],
+            Field::ReplayGainTrackPeak => &["REPLAYGAIN_TRACK_PEAK"],
         };
         for key in keys {
             entries.push(format!("{key}={value}"));

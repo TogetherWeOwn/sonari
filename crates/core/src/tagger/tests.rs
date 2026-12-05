@@ -21,6 +21,9 @@ fn tags() -> Tags {
         disc_number: Some(1),
         disc_total: Some(2),
         date: Some("2026-05-01".into()),
+        work: Some("Suite No. 1".into()),
+        replaygain_track_gain: Some(-5.934),
+        replaygain_track_peak: Some(0.98765432),
         cover: Some(Picture {
             mime: "image/png".into(),
             data: COVER.to_vec(),
@@ -159,6 +162,9 @@ fn flac_keeps_audio_and_structure_and_replaces_tags() {
             "TRACKTOTAL=11",
             "DISCNUMBER=1",
             "DISCTOTAL=2",
+            "WORK=Suite No. 1",
+            "REPLAYGAIN_TRACK_GAIN=-5.93 dB",
+            "REPLAYGAIN_TRACK_PEAK=0.987654",
             "COMPOSER=Ana Ruiz",
         ]
     );
@@ -202,6 +208,10 @@ fn mp3_replaces_both_old_tags_and_keeps_frames() {
         b"TPOS",
         b"\x031/2",
         b"\x03BARCODE\x000123456789012",
+        b"TIT1",
+        b"\x03Suite No. 1",
+        b"\x03REPLAYGAIN_TRACK_GAIN\x00-5.93 dB",
+        b"\x03REPLAYGAIN_TRACK_PEAK\x000.987654",
         b"APIC",
         b"\x03image/png\x00\x03\x00",
     ] {
@@ -517,4 +527,23 @@ fn drops_a_cover_whose_picture_block_would_overflow() {
     let out = tag_bytes(big, INPUT_FLAC).unwrap();
     let kinds: Vec<u8> = flac_blocks(&out).iter().map(|(kind, _)| *kind).collect();
     assert_eq!(kinds, [0, 3, 4]);
+}
+
+#[test]
+fn skips_unusable_replaygain_and_blank_work() {
+    for (gain, peak) in [(f64::NAN, f64::INFINITY), (f64::NEG_INFINITY, -1.0)] {
+        let mut sparse = tags();
+        sparse.work = Some("  ".into());
+        sparse.replaygain_track_gain = Some(gain);
+        sparse.replaygain_track_peak = Some(peak);
+        let flac = tag_bytes(sparse.clone(), INPUT_FLAC).unwrap();
+        let (_, fields) = comments(&flac_blocks(&flac)[2].1);
+        assert!(fields
+            .iter()
+            .all(|field| !field.starts_with("WORK=") && !field.starts_with("REPLAYGAIN_")));
+        let mp3 = tag_bytes(sparse, INPUT_MP3).unwrap();
+        for needle in [&b"TIT1"[..], b"REPLAYGAIN"] {
+            assert!(!mp3.windows(needle.len()).any(|window| window == needle));
+        }
+    }
 }

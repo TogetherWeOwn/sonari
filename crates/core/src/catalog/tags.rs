@@ -1,7 +1,9 @@
 //! Store metadata -> file tags.
 
 use super::upstream::{Album, Image, Track};
-use super::{artists, cover_image, credited_composers, performer_composers, performers};
+use super::{
+    artists, cover_image, credited_composers, performer_composers, performers, replaygain_values,
+};
 use crate::tagger::Tags;
 
 /// Tags for `track`. `album` (e.g. from an album lookup with its track list) wins over the
@@ -53,6 +55,7 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
             .or_else(|| album.and_then(|album| pick(&album.dates)))
             .cloned()
     };
+    let (replaygain_track_gain, replaygain_track_peak) = replaygain_values(track);
     let disc = disc_number(track).and_then(|value| u32::try_from(value).ok());
     let disc_total = album
         .and_then(|album| album.media_count)
@@ -91,6 +94,14 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
         date: dates(|dates| dates.release_date_original.as_ref())
             .or_else(|| dates(|dates| dates.release_date_download.as_ref()))
             .or_else(|| dates(|dates| dates.release_date_stream.as_ref())),
+        work: track
+            .work
+            .as_deref()
+            .map(str::trim)
+            .filter(|work| !work.is_empty())
+            .map(str::to_owned),
+        replaygain_track_gain,
+        replaygain_track_peak,
         cover: None,
     }
 }
@@ -176,6 +187,8 @@ mod tests {
             "performers": "Performer, MainArtist - Guest, FeaturedArtist - Writer, Composer",
             "copyright": "2021 Track rights",
             "release_date_original": "2021-01-01",
+            "work": " Suite No. 1 ",
+            "audio_info": {"replaygain_track_gain": -5.93, "replaygain_track_peak": 0.987654},
             "album": {
                 "id": "a1", "title": "Synthetic release", "upc": "0035100000000",
                 "artist": {"id": 5, "name": "Performer"},
@@ -205,6 +218,9 @@ mod tests {
             "album total is not a per-disc total"
         );
         assert_eq!(tags.date.as_deref(), Some("2021-01-01"));
+        assert_eq!(tags.work.as_deref(), Some("Suite No. 1"));
+        assert_eq!(tags.replaygain_track_gain, Some(-5.93));
+        assert_eq!(tags.replaygain_track_peak, Some(0.987654));
         assert_eq!(
             cover_urls(&track, None),
             [

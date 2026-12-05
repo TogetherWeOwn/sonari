@@ -8,5 +8,7 @@
   "performers": "אור, FeaturedArtist - Zoë, Composer - يوسف, Composer - 李, Composer",
   "isrc": "XYABC2600001",
   "media_number": 2,
-  "track_number": 2
+  "track_number": 2,
+  "work": "Fixture Suite No. 1",
+  "audio_info": { "replaygain_track_gain": -5.93, "replaygain_track_peak": 0.987654 }
 }
