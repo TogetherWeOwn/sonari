@@ -10,6 +10,7 @@ pub(super) fn respond(url: &Url) -> Result<Response> {
     let response = match url.host_str() {
         Some("www.qobuz.com") => api_response(url),
         Some("audio.example.invalid") if url.path() == "/fixture.flac" => {
+            worker::console_log!(r#"{{"event":"load_fixture_audio_fetch"}}"#);
             let chunks = FLAC
                 .chunks(4096)
                 .map(|chunk| Ok::<_, worker::Error>(chunk.to_vec()));
@@ -67,6 +68,7 @@ fn api_response(url: &Url) -> Option<Value> {
         }
         "track/getFileUrl" => {
             track_id()?;
+            worker::console_log!(r#"{{"event":"load_fixture_sign_fetch"}}"#);
             json!({"url": FLAC_URL, "format_id": 6})
         }
         "user/login" => {
@@ -79,10 +81,11 @@ fn api_response(url: &Url) -> Option<Value> {
 }
 
 fn album(id: u64) -> Value {
+    let upc_id = if id == 904 { 903 } else { id };
     json!({
         "id": format!("load{id:03}"),
         "title": format!("Load fixture album {id}"),
-        "upc": format!("9900000000{id:03}"),
+        "upc": format!("9900000000{upc_id:03}"),
         "tracks_count": 3,
         "media_count": 1,
         "maximum_bit_depth": 16,
@@ -91,10 +94,11 @@ fn album(id: u64) -> Value {
 }
 
 fn track(id: u64, number: u64, embed_album: bool) -> Value {
+    let isrc_id = if id == 902 { 901 } else { id };
     let mut result = json!({
         "id": FIRST_TRACK + id * 10 + number,
         "title": format!("Load fixture track {number}"),
-        "isrc": format!("ZZTST26{id:03}{number:02}"),
+        "isrc": format!("ZZTST26{isrc_id:03}{number:02}"),
         "track_number": number,
         "media_number": 1,
         "duration": 120,
