@@ -471,10 +471,13 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
                 "attempt": job.callback.attempts + 1,
             })
             .to_string();
-            let signatures = match rotated {
-                Some(keys) => keys.signatures(body.as_bytes(), now),
-                None => (callback_signature(signing_key, body.as_bytes()), None),
-            };
+            let service_hash =
+                (job.key != catalog_core::jobs::OWNER).then_some(job.key_sha256.as_str());
+            let signatures =
+                match rotated.filter(|keys| keys.matches_policy(signing_key, service_hash)) {
+                    Some(keys) => keys.signatures(body.as_bytes(), now),
+                    None => (callback_signature(signing_key, body.as_bytes()), None),
+                };
             post_callback(&url, signatures, &body, sent_at).await
         }
     };

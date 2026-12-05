@@ -650,7 +650,7 @@
       "get": {
         "operationId": "listKeys",
         "summary": "List credential status and last use",
-        "description": "Requires the current owner credential. Credential IDs are safe to use in administrative requests. Last use is recorded at successful authentication.",
+        "description": "Requires the current owner credential. Credential IDs are safe to use in administrative requests. Last use is recorded on first authentication and refreshed at most once per minute per key.",
         "x-access": "owner",
         "responses": {
           "200": {
@@ -1663,7 +1663,7 @@
           "label": {"type": "string"},
           "status": {"enum": ["current", "retiring", "active", "expired", "revoked"]},
           "expires_at_ms": {"type": ["integer", "null"], "minimum": 0, "description": "Retiring owner's deadline in Unix milliseconds."},
-          "last_used_at_ms": {"type": ["integer", "null"], "minimum": 0, "description": "Last successful authentication in Unix milliseconds."}
+          "last_used_at_ms": {"type": ["integer", "null"], "minimum": 0, "description": "Last recorded successful authentication in Unix milliseconds."}
         }
       },
       "OwnerKeyRotation": {

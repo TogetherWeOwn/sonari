@@ -15,6 +15,7 @@ use crate::{jobs, now_ms, owner_secret, reader_hashes, reader_keys, ApiError, Ca
 pub(crate) const PATH: &str = "/credentials";
 const STATE: &str = "key-registry";
 const PREFIX: &str = "owner_";
+const LAST_USED_INTERVAL_MS: u64 = 60_000;
 const UNAVAILABLE: ApiError = ApiError::KEY_REGISTRY_UNAVAILABLE;
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -47,6 +48,8 @@ struct RotationRetry {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct CallbackKeys {
+    configured_digest: String,
+    service_key_hash: Option<String>,
     current: String,
     previous: Option<PreviousCallbackKey>,
     retry_digest: String,
@@ -60,6 +63,11 @@ struct PreviousCallbackKey {
 }
 
 impl CallbackKeys {
+    pub(crate) fn matches_policy(&self, configured: &str, service_hash: Option<&str>) -> bool {
+        self.configured_digest == digest(configured)
+            && self.service_key_hash.as_deref() == service_hash
+    }
+
     pub(crate) fn signatures(&self, body: &[u8], now: u64) -> (String, Option<String>) {
         let current = callback_signature(&self.current, body);
         match self.previous.as_ref().filter(|key| now < key.expires_at_ms) {
@@ -177,6 +185,10 @@ pub(crate) fn valid_id(id: &str) -> bool {
     id.bytes()
         .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         && unhex32(id).is_some()
+}
+
+pub(crate) fn is_minted_owner(key: &str) -> bool {
+    key.strip_prefix(PREFIX).is_some_and(valid_id)
 }
 
 pub(crate) fn key_id(hash: &[u8; 32]) -> String {
@@ -378,6 +390,7 @@ async fn rotate_owner(
 async fn rotate_callback(
     storage: &Storage,
     env: &Env,
+    registry: &Registry,
     label: String,
     token: &str,
     overlap_seconds: u32,
@@ -385,19 +398,25 @@ async fn rotate_callback(
 ) -> worker::Result<Reply> {
     let policies =
         jobs::policies(env).map_err(|_| Error::RustError("invalid_key_policies".into()))?;
-    if label != OWNER
-        && !policies
-            .service_keys()
-            .any(|(name, _, revoked)| label == name && !revoked)
-    {
-        return Ok(Reply::Rejected(Rejection::KeyNotFound));
-    }
+    let service_key_hash = if label == OWNER {
+        None
+    } else {
+        let Some((_, hash, _)) = policies.service_keys().find(|(name, hash, revoked)| {
+            label == *name && !revoked && !registry.revoked.contains(&key_id(hash))
+        }) else {
+            return Ok(Reply::Rejected(Rejection::KeyNotFound));
+        };
+        Some(hex(&hash))
+    };
     let policy = policies.policy(&label);
     let Some(configured) = policy.configured_callback_secret() else {
         return Ok(Reply::Rejected(Rejection::CallbackNotConfigured));
     };
     let slot = callback_slot(&label);
-    let prior = storage.get::<CallbackKeys>(&slot).await?;
+    let prior = storage
+        .get::<CallbackKeys>(&slot)
+        .await?
+        .filter(|keys| keys.matches_policy(configured, service_key_hash.as_deref()));
     let retry_digest = digest(token);
     if let Some(prior) = &prior {
         if prior.retry_digest == retry_digest {
@@ -419,6 +438,8 @@ async fn rotate_callback(
         expires_at_ms: expiry(now, overlap_seconds),
     });
     let signing = CallbackKeys {
+        configured_digest: digest(configured),
+        service_key_hash,
         current: secret()?,
         previous,
         retry_digest,
@@ -465,7 +486,11 @@ async fn execute(storage: &Storage, env: &Env, command: Command) -> worker::Resu
     {
         let role = registry.role(&id, configured, now);
         if role.is_some() && record_use {
-            storage.put(&last_used_key(&id), now).await?;
+            let key = last_used_key(&id);
+            let last_used = storage.get::<u64>(&key).await?;
+            if last_used.is_none_or(|last| now.saturating_sub(last) >= LAST_USED_INTERVAL_MS) {
+                storage.put(&key, now).await?;
+            }
         }
         return Ok(Reply::Role(role));
     }
@@ -524,7 +549,7 @@ async fn execute(storage: &Storage, env: &Env, command: Command) -> worker::Resu
             token,
             overlap_seconds,
         } if actor == current => {
-            rotate_callback(storage, env, label, &token, overlap_seconds, now).await
+            rotate_callback(storage, env, &registry, label, &token, overlap_seconds, now).await
         }
         _ => Ok(Reply::Rejected(Rejection::Forbidden)),
     }
@@ -645,7 +670,9 @@ mod tests {
         let (_, retry) = registry.rotation_retry("old", 9).unwrap();
         let (id, key) = minted_owner(&retry.seed, "test-token");
         assert!(valid_id(&id));
-        assert!(key.starts_with(PREFIX));
+        assert!(is_minted_owner(&key));
+        assert!(!is_minted_owner(&id));
+        assert!(!is_minted_owner("owner_other"));
         assert_eq!(minted_owner(&retry.seed, "test-token"), (id, key.clone()));
         assert_ne!(minted_owner(&retry.seed, "another-token").1, key);
         assert!(registry.rotation_retry("new", 9).is_none());
@@ -676,6 +703,8 @@ mod tests {
     #[test]
     fn callbacks_preserve_the_old_header_until_the_overlap_ends() {
         let signing = CallbackKeys {
+            configured_digest: digest("configured"),
+            service_key_hash: Some("service-hash".into()),
             current: "current".into(),
             previous: Some(PreviousCallbackKey {
                 key: "previous".into(),
@@ -685,6 +714,9 @@ mod tests {
             overlap_seconds: 60,
         };
         let body = b"example body";
+        assert!(signing.matches_policy("configured", Some("service-hash")));
+        assert!(!signing.matches_policy("new-configuration", Some("service-hash")));
+        assert!(!signing.matches_policy("configured", Some("replacement-service-hash")));
         let current = callback_signature("current", body);
         let previous = callback_signature("previous", body);
         assert_eq!(

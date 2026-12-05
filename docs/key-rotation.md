@@ -1,9 +1,9 @@
 # Credential rotation
 
 The current owner can list credentials at `GET /v1/keys`. IDs identify credentials in the
-admin API. The list includes lifecycle status and `last_used_at_ms`, the time of the last
-successful authentication in Unix milliseconds. The timestamp is null until a successful
-authentication has been recorded by the registry.
+admin API. The list includes lifecycle status and `last_used_at_ms`, the last recorded
+successful authentication in Unix milliseconds. The registry records the first use and
+refreshes the timestamp at most once per minute per key.
 
 1. Call `POST /v1/keys/rotate` with `{"overlap_seconds":900}` and an `Idempotency-Key`
    header containing 32 cryptographically random bytes in lowercase hex. The response includes
@@ -12,19 +12,26 @@ authentication has been recorded by the registry.
 2. Switch callers to the replacement. Both keys work until the expiry. The replacement controls
    credential administration immediately. If the response was lost, retry with the previous
    key, the same idempotency header and the same overlap while the previous key is still active.
-3. To end the overlap early, call `DELETE /v1/keys/{id}` with the replacement and the previous
+3. If the previous key was leaked, end the overlap as soon as callers have switched. Call
+   `DELETE /v1/keys/{id}` with the replacement and the previous
    ID. Deletion is idempotent and takes effect for subsequent authentication across locations.
    You can also revoke a configured scoped key by ID. The current owner can only be retired by
    rotating it first.
 
 The owner overlap defaults to 900 seconds and accepts 60 to 86,400 seconds. A new owner
 rotation can start when the previous overlap has ended or the previous owner key was revoked.
-Existing job IDs and signed file links stay bound to the exact credential that created them.
-Retrieve those outputs during the overlap if you still need them.
+Existing job IDs, signed file links, and pending callbacks stay bound to the credential
+that created them. Retrieve needed outputs and let pending callbacks finish during the overlap.
 
-Update the environment's protected `OWNER_API_KEY` deployment and smoke-test secret with the
-replacement before the next deployment. An updated deployment secret and an older one both
-remain subject to the registry. A rollback to a Worker build from before this feature cannot
+Keep the original `OWNER_API_KEY` binding through the first overlap if callers still need the
+bootstrap key. Immediately after revocation or expiry, save the replacement into the protected
+deployment and smoke-test configuration. Before the Worker has that binding, requests using a
+replacement key also count against a per-IP lookup limit and can return HTTP 429.
+
+If the replacement is lost after the overlap ends, changing `OWNER_API_KEY` alone cannot
+restore admin access. Recover with a reviewed revert and a fresh deployment secret, then
+reconcile the credential registry before deploying the rotation code again. A rollback to a
+Worker build from before this feature cannot
 enforce the registry. Use a reviewed revert through the deployment workflow in that case,
 so the older code is deployed with current secrets. A Cloudflare version rollback can restore
 old bindings. Include the active callback signing secret in the protected callback policy
@@ -48,3 +55,5 @@ until the returned cutoff. After the cutoff, the sender uses the new secret in
 Callback overlap defaults to 900 seconds and accepts 0 to 86,400 seconds. Use zero to stop
 sending the earlier signature immediately and remove the earlier secret from the receiver.
 Existing callback URL allowlists still apply.
+Changing a policy's signing secret or reissuing a service key under the same label resets its
+callback signing configuration to the policy value. Coordinate that change with the receiver.

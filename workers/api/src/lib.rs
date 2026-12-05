@@ -301,23 +301,17 @@ async fn authenticate(
     let hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
     let configured = configured_grant(env, &hash, access)?;
     if configured.is_none() {
-        // A retiring bootstrap credential may only be known to the registry after
-        // the deployment secret changes. Bound unrecognized credentials before lookup.
+        if !registry::is_minted_owner(key) {
+            return Err(denial(access));
+        }
+        // Bound lookups for keys that could have been minted by the registry.
         let ip = req
             .headers()
             .get("CF-Connecting-IP")
             .ok()
             .flatten()
             .unwrap_or_default();
-        rate_limit(env, format!("credential-probe:{ip}"))
-            .await
-            .map_err(|error| {
-                if error.status() == 429 {
-                    denial(access)
-                } else {
-                    error
-                }
-            })?;
+        rate_limit(env, format!("credential-probe:{ip}")).await?;
     }
     let role = configured.as_ref().map(|label| {
         if label == catalog_core::jobs::OWNER {
