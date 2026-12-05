@@ -253,6 +253,8 @@ def poll(api, key, job_id, *, callback=False, callback_attempts=None):
         require(job.get("id") == job_id, f"poll returned the wrong job ID rid={rid}")
         state = job.get("status")
         delivery = obj(job.get("callback"))
+        ahead = obj(job.get("queue")).get("tracks_ahead")
+        require(type(ahead) is int and ahead >= 0, f"job status has no queue position rid={rid}")
         if state not in ("queued", "running", "done"):
             raise ContractError(f"job failed rid={rid}")
         if delivery.get("status") == "failed":
@@ -263,6 +265,7 @@ def poll(api, key, job_id, *, callback=False, callback_attempts=None):
             print(f"poll completed job={job_id} HTTP 200 rid={rid}", flush=True)
             progress = obj(job.get("progress"))
             tracks = job.get("tracks")
+            require(ahead == 0, "finished job still reports tracks ahead")
             require(isinstance(tracks, list) and tracks
                     and progress.get("tracks_total") == progress.get("tracks_done") == len(tracks)
                     and progress.get("tracks_failed") == 0

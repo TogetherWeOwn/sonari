@@ -31,6 +31,8 @@ export interface Job {
   finished_at_ms: number | null
   title: string | null
   upc: string | null
+  /** Present on GET /v1/jobs/{id}. `tracks_ahead` counts tracks of earlier open jobs the transfer queue serves first; 0 once a track of this job is running. */
+  queue?: { tracks_ahead: number }
   /** Job-wide stop code, a shared track error code, or tracks_failed for individual track errors. */
   failure_reason: string | null
   progress: {
