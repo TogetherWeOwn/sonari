@@ -1980,6 +1980,7 @@
                   "range_not_satisfiable",
                   "rate_limit_exceeded",
                   "rate_limit_unavailable",
+                  "session_conflict",
                   "session_expired",
                   "session_unavailable",
                   "session_unconfigured",
@@ -2369,7 +2370,7 @@
                     },
                     "last_error_code": {
                       "type": ["string", "null"],
-                      "description": "Most recent track error code, including after a successful retry."
+                      "description": "Most recent track error code, including after a successful retry. session_conflict means the upstream reported another playback session or interrupted the transfer session. session_expired means the owner session could not be renewed."
                     },
                     "file": {"type": ["string", "null"]},
                     "bytes": {"type": ["integer", "null"]},
@@ -3270,6 +3271,11 @@
       "retryable": true
     },
     "rate_limit_unavailable": {"statuses": [503], "meaning": "The Worker could not check the request budget for the key.", "retryable": true},
+    "session_conflict": {
+      "statuses": [503],
+      "meaning": "The upstream reported another playback session or interrupted the transfer session.",
+      "retryable": true
+    },
     "session_expired": {
       "statuses": [503],
       "meaning": "The upstream rejected the owner's session and the Worker could not renew it.",

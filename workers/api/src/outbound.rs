@@ -14,5 +14,5 @@ pub(super) async fn send(request: Request, signal: &AbortSignal) -> Result<Respo
 // their native APIs. A fixture artifact has no network fallback.
 #[cfg(feature = "load-fixtures")]
 pub(super) async fn send(request: Request, _signal: &AbortSignal) -> Result<Response> {
-    fixtures::respond(&request.url()?)
+    fixtures::respond(&request)
 }

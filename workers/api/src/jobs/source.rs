@@ -123,6 +123,7 @@ mod tests {
             (ApiError::UPSTREAM, true),
             (ApiError::UPSTREAM_TIMEOUT, true),
             (ApiError::UPSTREAM_RATE_LIMITED, true),
+            (ApiError::SESSION_CONFLICT, true),
             (ApiError::RATE_LIMIT_EXCEEDED, true),
             (ApiError::TRACK_RESTRICTED, false),
             (ApiError::NOT_FOUND, false),

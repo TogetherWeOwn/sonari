@@ -70,11 +70,7 @@ pub(crate) async fn observe(env: &Env, response: &Response) -> Result<(), ApiErr
 }
 
 pub(crate) async fn record_cooldown(env: &Env, headers: &Headers) -> Result<u64, ApiError> {
-    let seconds = headers
-        .get("Retry-After")
-        .ok()
-        .flatten()
-        .and_then(|value| retry_after(&value, now_ms(), worker::js_sys::Date::parse))
+    let seconds = retry_hint(headers)
         .unwrap_or(5)
         .clamp(1, MAX_RETRY_AFTER_SECONDS);
     ledger::call::<u64>(
@@ -85,6 +81,11 @@ pub(crate) async fn record_cooldown(env: &Env, headers: &Headers) -> Result<u64,
     )
     .await?;
     Ok(u64::from(seconds))
+}
+
+pub(crate) fn retry_hint(headers: &Headers) -> Option<u32> {
+    let value = headers.get("Retry-After").ok().flatten()?;
+    retry_after(&value, now_ms(), worker::js_sys::Date::parse)
 }
 
 pub(crate) async fn get(env: &Env, url: &Url, headers: Headers) -> Result<Response, ApiError> {
