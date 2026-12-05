@@ -26,19 +26,32 @@ function proofKey(id, attempt) {
   return `tmp/contract-receipts/${id}/${attempt}`;
 }
 
+async function verifies(body, signatures, secret) {
+  const key = await crypto.subtle.importKey(
+    "raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"],
+  );
+  for (const signature of signatures) {
+    const mac = Uint8Array.from(signature[1].match(/../g), (pair) => Number.parseInt(pair, 16));
+    if (await crypto.subtle.verify("HMAC", key, mac, body)) return true;
+  }
+  return false;
+}
+
 async function receive(request, env) {
   const signature = signatureHeader.exec(request.headers.get("X-Signature") ?? "");
+  const next = signatureHeader.exec(request.headers.get("X-Signature-Next") ?? "");
   const timestamp = request.headers.get("X-Signature-Timestamp") ?? "";
-  if (!signature || !/^\d{10}$/.test(timestamp) || Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) {
+  const now = Date.now();
+  if (!signature || !/^\d{10}$/.test(timestamp) || Math.abs(now / 1000 - Number(timestamp)) > 300) {
     return new Response(null, { status: 401 });
   }
   const body = await readBody(request);
   if (!body) return new Response(null, { status: 413 });
-  const key = await crypto.subtle.importKey(
-    "raw", encoder.encode(env.CALLBACK_SIGNING_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["verify"],
-  );
-  const mac = Uint8Array.from(signature[1].match(/../g), (pair) => Number.parseInt(pair, 16));
-  if (!(await crypto.subtle.verify("HMAC", key, mac, body))) {
+  const signatures = next ? [signature, next] : [signature];
+  const previous = env.CALLBACK_PREVIOUS_SIGNING_KEY;
+  if (!(await verifies(body, signatures, env.CALLBACK_SIGNING_KEY)) &&
+      !(previous && now < Number(env.CALLBACK_PREVIOUS_EXPIRES_AT_MS) &&
+        await verifies(body, signatures, previous))) {
     return new Response(null, { status: 401 });
   }
 

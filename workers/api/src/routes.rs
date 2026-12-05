@@ -32,6 +32,10 @@ pub enum Route<'a> {
     KeySelf,
     KeyUsage,
     Usage,
+    KeyList,
+    KeyRotate,
+    KeyRevoke(&'a str),
+    CallbackRotate,
     Jobs,
     Job(&'a str),
     JobRedeliver(&'a str),
@@ -76,6 +80,10 @@ routes! {
     ["keys", "self"] => Self::KeySelf,
     ["keys", "usage"] => Self::KeyUsage,
     ["usage"] => Self::Usage,
+    ["keys"] => Self::KeyList,
+    ["keys", "rotate"] => Self::KeyRotate,
+    ["keys", "callback", "rotate"] => Self::CallbackRotate,
+    ["keys", id] => Self::KeyRevoke(id),
     ["session", "status"] => Self::SessionStatus,
     ["ops", "smoke-canary"] => Self::Canary,
     ["ops", "tls"] => Self::TlsTrace,
@@ -132,6 +140,10 @@ impl<'a> Route<'a> {
             Self::KeySelf => "/v1/keys/self",
             Self::KeyUsage => "/v1/keys/usage",
             Self::Usage => "/v1/usage",
+            Self::KeyList => "/v1/keys",
+            Self::KeyRotate => "/v1/keys/rotate",
+            Self::KeyRevoke(_) => "/v1/keys/:id",
+            Self::CallbackRotate => "/v1/keys/callback/rotate",
             Self::Jobs => "/v1/jobs",
             Self::Job(_) => "/v1/jobs/:id",
             Self::JobRedeliver(_) => "/v1/jobs/:id/callback/redeliver",
@@ -142,7 +154,14 @@ impl<'a> Route<'a> {
 
     pub fn access(self) -> Access {
         match self {
-            Self::SessionStatus | Self::TlsTrace | Self::KeyUsage | Self::Canary => Access::Owner,
+            Self::SessionStatus
+            | Self::TlsTrace
+            | Self::KeyUsage
+            | Self::Canary
+            | Self::KeyList
+            | Self::KeyRotate
+            | Self::KeyRevoke(_)
+            | Self::CallbackRotate => Access::Owner,
             Self::OpenApi | Self::KeySelf | Self::Usage => Access::AnyKey,
             Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
             Self::TrackFile(_)
@@ -158,7 +177,12 @@ impl<'a> Route<'a> {
 
     pub fn methods(self) -> &'static [&'static str] {
         match self {
-            Self::Jobs | Self::JobRedeliver(_) | Self::Canary => &["POST"],
+            Self::Jobs
+            | Self::JobRedeliver(_)
+            | Self::Canary
+            | Self::KeyRotate
+            | Self::CallbackRotate => &["POST"],
+            Self::KeyRevoke(_) => &["DELETE"],
             Self::JobFile(..) => &["GET", "HEAD"],
             _ => &["GET"],
         }
@@ -263,6 +287,10 @@ impl<'a> Route<'a> {
             | Self::KeySelf
             | Self::KeyUsage
             | Self::Usage
+            | Self::KeyList
+            | Self::KeyRotate
+            | Self::KeyRevoke(_)
+            | Self::CallbackRotate
             | Self::Jobs
             | Self::Job(_)
             | Self::JobRedeliver(_)
