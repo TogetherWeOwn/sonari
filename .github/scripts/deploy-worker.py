@@ -17,7 +17,7 @@ import tomllib
 import urllib.parse
 
 import job_contract
-from test_site_sweep import Cloudflare, queue_attachments, validate_key
+from test_site_sweep import Cloudflare, PROPAGATION_DELAYS, queue_attachments, validate_key
 
 MAX_RESPONSE_BYTES = 1 << 20
 API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
@@ -353,9 +353,23 @@ def verify_production_routing(name, hostname):
     print(f"{hostname} is the only route to {name}; workers.dev=off previews=off")
 
 
+class ConcurrencyMismatch(SystemExit):
+    """A readback did not match the deployed settings."""
+
+
 def verify_transfer_concurrency(config):
-    """Read the actual Worker binding and queue consumer after deployment."""
+    """Wait for Worker and Queue settings to propagate, then require an exact match."""
     cf = Cloudflare(required("CLOUDFLARE_API_TOKEN"), required("CLOUDFLARE_ACCOUNT_ID"))
+    for delay in PROPAGATION_DELAYS:
+        try:
+            read_transfer_concurrency(cf, config)
+            return
+        except ConcurrencyMismatch:
+            time.sleep(delay)
+    read_transfer_concurrency(cf, config)
+
+
+def read_transfer_concurrency(cf, config):
     worker = config["name"]
     binding = "QOBUZ_MAX_CONCURRENCY"
     settings = cf.read(f"workers/scripts/{worker}/settings") or {}
@@ -364,16 +378,16 @@ def verify_transfer_concurrency(config):
         if entry.get("name") == binding and entry.get("type") == "plain_text"
     ]
     if matches != [config["vars"][binding]]:
-        raise SystemExit("Worker transfer concurrency readback differs from configuration")
+        raise ConcurrencyMismatch("Worker transfer concurrency readback differs from configuration")
 
     for consumer in config["queues"]["consumers"]:
         name = consumer["queue"]
         queues = [q for q in cf.get_all("queues") if q.get("queue_name") == name]
         if len(queues) != 1:
-            raise SystemExit(f"Could not identify deployed queue {name}")
+            raise ConcurrencyMismatch(f"Could not identify deployed queue {name}")
         readers, _ = queue_attachments(cf, {"name": name, "id": queues[0]["queue_id"]})
         if len(readers) != 1:
-            raise SystemExit(f"Expected exactly one consumer on {name}")
+            raise ConcurrencyMismatch(f"Expected exactly one consumer on {name}")
         reader = readers[0]
         script = reader.get("script_name") or reader.get("script")
         if not script and reader.get("environment") in (None, "production"):
@@ -381,7 +395,7 @@ def verify_transfer_concurrency(config):
         maximum = consumer["max_concurrency"]
         if (reader.get("type") != "worker" or script != worker
                 or (reader.get("settings") or {}).get("max_concurrency") != maximum):
-            raise SystemExit(f"Queue concurrency readback differs from configuration for {name}")
+            raise ConcurrencyMismatch(f"Queue concurrency readback differs from configuration for {name}")
         print(f"{worker} {binding}={matches[0]} {name} max_concurrency={maximum}")
 
 
@@ -471,7 +485,14 @@ def smoke_search(base_url, owner, sha):
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
+    # A different edge can briefly return a platform error after /health has seen the Worker.
+    # Repeat only this rejected-key probe, which neither authenticates nor calls Qobuz.
     status, denied = request(base_url, path, "deploy-smoke-unknown-key")
+    for delay in PROPAGATION_DELAYS:
+        if status not in (404, 522) or request_id(denied):
+            break
+        time.sleep(delay)
+        status, denied = request(base_url, path, "deploy-smoke-unknown-key")
     if status != 401 or not request_id(denied) or denied.get("error") != "unauthorized":
         raise SystemExit(f"Unknown key smoke failed for {base_url} (HTTP {status})")
     status, catalog = request(base_url, path, owner)

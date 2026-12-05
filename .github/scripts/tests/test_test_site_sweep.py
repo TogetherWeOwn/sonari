@@ -1,5 +1,5 @@
 import datetime as dt, io, contextlib, json, unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import test_site_sweep as S
@@ -128,7 +128,8 @@ class KV(unittest.TestCase):
         self.assertEqual(cf.kv_seen("n1", NOW + dt.timedelta(hours=5)), first)
 
 class ImmediateDelete(unittest.TestCase):
-    def test_delete_uses_exact_key_and_reads_back(self):
+    @patch.object(S.time, "sleep")
+    def test_delete_uses_exact_key_and_reads_back(self, sleep):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api"}, {"id": "ts-sonari-pr10-api"}],
                     kv=[{"title": "ts-sonari-pr1-credentials", "id": "k1"},
                         {"title": "ts-sonari-pr10-credentials", "id": "k10"}])
@@ -138,12 +139,23 @@ class ImmediateDelete(unittest.TestCase):
         self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true",
                                       "storage/kv/namespaces/k1"])
         self.assertEqual(cf.kv_marks, {})
+        self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)])
 
         cf.data["workers/scripts"].pop(0)
         cf.data["storage/kv/namespaces"].pop(0)
         rc, out = run(cf, "--apply", "--delete-key", "pr1")
         self.assertEqual(rc, 0)
         self.assertIn("ts-sonari-pr1: 0 resources remaining", out)
+
+    @patch.object(S.time, "sleep")
+    def test_delete_waits_for_inventory_without_deleting_again(self, sleep):
+        cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api"}])
+        sleep.side_effect = lambda _: cf.data["workers/scripts"].clear()
+        rc, out = run(cf, "--apply", "--delete-key", "pr1")
+        self.assertEqual(rc, 0)
+        self.assertIn("ts-sonari-pr1: 0 resources remaining", out)
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
+        sleep.assert_called_once_with(2)
 
     def test_rejects_resource_names_in_place_of_key(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api"}])
@@ -171,7 +183,8 @@ class QueueCleanup(unittest.TestCase):
         ]
         return cf
 
-    def test_keyed_and_sweep_detach_before_deleting_and_can_retry(self):
+    @patch.object(S.time, "sleep")
+    def test_keyed_and_sweep_detach_before_deleting_and_can_retry(self, _sleep):
         for args in ([], ["--delete-key", "pr1"]):
             with self.subTest(args=args):
                 cf = self.site()
