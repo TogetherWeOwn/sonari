@@ -229,6 +229,9 @@ async fn handle(
                 return keys::admin(req, env, caller, route).await;
             }
             Route::Usage => return keys::history(req, env, caller).await,
+            Route::Jobs if req.method() == Method::Get => {
+                return jobs::list::handle(req, env, caller).await;
+            }
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) if req.inner().method() == "DELETE" => {
                 return jobs::cancel(env, ctx, id, caller).await;

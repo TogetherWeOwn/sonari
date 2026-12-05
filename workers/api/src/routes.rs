@@ -179,11 +179,10 @@ impl<'a> Route<'a> {
 
     pub fn methods(self) -> &'static [&'static str] {
         match self {
-            Self::Jobs
-            | Self::JobRedeliver(_)
-            | Self::Canary
-            | Self::KeyRotate
-            | Self::CallbackRotate => &["POST"],
+            Self::Jobs => &["GET", "POST"],
+            Self::JobRedeliver(_) | Self::Canary | Self::KeyRotate | Self::CallbackRotate => {
+                &["POST"]
+            }
             Self::KeyRevoke(_) => &["DELETE"],
             Self::Job(_) => &["GET", "DELETE"],
             Self::JobFile(..) => &["GET", "HEAD"],
@@ -660,7 +659,7 @@ mod tests {
     #[test]
     fn job_routes_need_the_download_scope() {
         let cases = [
-            ("/v1/jobs", "/v1/jobs", &["POST"][..]),
+            ("/v1/jobs", "/v1/jobs", &["GET", "POST"][..]),
             ("/v1/jobs/abc", "/v1/jobs/:id", &["GET", "DELETE"][..]),
             (
                 "/v1/jobs/abc/callback/redeliver",
