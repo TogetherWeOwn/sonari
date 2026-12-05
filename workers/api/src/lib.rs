@@ -8,6 +8,7 @@ mod meta;
 mod routes;
 mod session;
 mod track_file;
+mod upstream;
 
 use std::fmt::Write as _;
 
@@ -58,6 +59,7 @@ struct ApiError {
     status: u16,
     code: &'static str,
     restriction: Option<String>,
+    retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -65,17 +67,24 @@ impl ApiError {
     const NOT_FOUND: Self = Self::new(404, "not_found");
     const CREDENTIALS: Self = Self::new(503, "upstream_credentials_unavailable");
     const UPSTREAM: Self = Self::new(502, "upstream_error");
+    const UPSTREAM_RATE_LIMITED: Self = Self::new(503, "upstream_rate_limited");
 
     const fn new(status: u16, code: &'static str) -> Self {
         Self {
             status,
             code,
             restriction: None,
+            retry_after: None,
         }
     }
 
     const fn bad(code: &'static str) -> Self {
         Self::new(400, code)
+    }
+
+    fn with_retry_after(mut self, seconds: u64) -> Self {
+        self.retry_after = Some(seconds);
+        self
     }
 
     fn body(&self, request_id: &str) -> Value {
@@ -91,8 +100,12 @@ impl ApiError {
         match self.status {
             401 => response.headers_mut().set("WWW-Authenticate", "Bearer")?,
             405 => response.headers_mut().set("Allow", "GET")?,
-            429 => response.headers_mut().set("Retry-After", "60")?,
             _ => {}
+        }
+        if let Some(seconds) = self.retry_after.or((self.status == 429).then_some(60)) {
+            response
+                .headers_mut()
+                .set("Retry-After", &seconds.to_string())?;
         }
         Ok(response)
     }
@@ -525,11 +538,11 @@ pub(crate) async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value
 async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, ApiError> {
     let token = user_token(env);
     let app_id = credentials::catalog_app_id(env).await?;
-    let outcome = request_catalog(call, app_id.as_str(), token.as_deref()).await?;
+    let outcome = request_catalog(env, call, app_id.as_str(), token.as_deref()).await?;
     let outcome = match outcome {
         CatalogResponse::RejectedCredentials => {
             let replacement = credentials::recover_catalog(env, &app_id).await?;
-            request_catalog(call, &replacement.app_id, token.as_deref()).await?
+            request_catalog(env, call, &replacement.app_id, token.as_deref()).await?
         }
         outcome => outcome,
     };
@@ -551,10 +564,10 @@ async fn owner_catalog(
         let token = Some(session.token.expose());
         let attempt = async {
             let credentials = credentials::read(env).await?;
-            match request_catalog(call, &credentials.app_id, token).await? {
+            match request_catalog(env, call, &credentials.app_id, token).await? {
                 CatalogResponse::RejectedCredentials => {
                     let replacement = credentials::recover(env, &credentials).await?;
-                    request_catalog(call, &replacement.app_id, token).await
+                    request_catalog(env, call, &replacement.app_id, token).await
                 }
                 outcome => Ok(outcome),
             }
@@ -586,6 +599,7 @@ fn user_token(env: &Env) -> Option<String> {
 }
 
 async fn request_catalog(
+    env: &Env,
     call: &Call,
     app_id: &str,
     token: Option<&str>,
@@ -603,7 +617,7 @@ async fn request_catalog(
             .set("X-User-Auth-Token", token)
             .map_err(|_| ApiError::INTERNAL)?;
     }
-    let mut response = fetch_upstream(&url, headers).await?;
+    let mut response = upstream::get(env, &url, headers).await?;
     let status = response.status_code();
     match status {
         200 => {
@@ -630,10 +644,6 @@ async fn request_catalog(
             Ok(CatalogResponse::Failure(error))
         }
         404 => Ok(CatalogResponse::Failure(ApiError::NOT_FOUND)),
-        429 => Ok(CatalogResponse::Failure(ApiError::new(
-            503,
-            "upstream_rate_limited",
-        ))),
         _ => Ok(CatalogResponse::Failure(ApiError::UPSTREAM)),
     }
 }

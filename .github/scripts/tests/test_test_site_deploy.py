@@ -47,9 +47,36 @@ class TestSiteDeploy(unittest.TestCase):
         self.assertEqual(staging["kv_namespaces"][0]["id"], "b" * 32)
         self.assertNotIn("global_fetch_strictly_public", staging.get("compatibility_flags", []))
         self.assertEqual(staging["vars"]["DEPLOY_COMMIT"], "c" * 40)
-        self.assertEqual(staging["vars"]["QOBUZ_MAX_CONCURRENCY"], "4")
-        self.assertEqual(staging["queues"]["consumers"][0]["max_concurrency"], 4)
+        self.assertEqual(staging["vars"]["QOBUZ_MAX_CONCURRENCY"], "1")
+        self.assertEqual(staging["queues"]["consumers"][0]["max_concurrency"], 1)
         self.assertEqual(len({config["ratelimits"][0]["namespace_id"] for config in (first, second, staging)}), 3)
+
+    @patch.dict(os.environ, {
+        "GITHUB_SHA": "c" * 40, "CREDENTIALS_KV_ID": "b" * 32,
+        "PRODUCTION_HOSTNAME": "catalog-api.pyr8zdl.com",
+        "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
+    })
+    @patch.object(deploy, "Cloudflare")
+    def test_production_reads_back_the_binding_and_the_exact_queue_consumer(self, cloudflare):
+        config = deploy.worker_config(False)
+        name = config["queues"]["consumers"][0]["queue"]
+        binding = {"type": "plain_text", "name": "QOBUZ_MAX_CONCURRENCY", "text": "1"}
+        queue = {"queue_id": "id", "queue_name": name}
+        reader = {
+            "type": "worker", "script_name": config["name"], "settings": {"max_concurrency": 1},
+        }
+        cf = cloudflare.return_value
+        cf.get_all.return_value = [queue]
+        cf.read.side_effect = lambda path: (
+            {**queue, "consumers": [reader]} if path == "queues/id" else {"bindings": [binding]}
+        )
+        deploy.verify_transfer_concurrency(config)
+        reader["settings"]["max_concurrency"] = 4
+        with self.assertRaisesRegex(SystemExit, "Queue concurrency readback differs"):
+            deploy.verify_transfer_concurrency(config)
+        binding["text"] = "4"
+        with self.assertRaisesRegex(SystemExit, "Worker transfer concurrency readback differs"):
+            deploy.verify_transfer_concurrency(config)
 
     @patch.dict(os.environ, {
         "TEST_SITE_SHA": "a" * 40, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",

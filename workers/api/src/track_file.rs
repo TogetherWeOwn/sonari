@@ -7,7 +7,7 @@ use catalog_core::track_file::{signature, Redacted, FORMATS, INTENT};
 use serde_json::{json, Value};
 use worker::{Env, Headers, Response, Url};
 
-use crate::{credentials, fetch_upstream, now_ms, routes::Query, session, ApiError};
+use crate::{credentials, now_ms, routes::Query, session, upstream, ApiError};
 
 thread_local! {
     static VALIDATED_APP: RefCell<Option<ValidatedApp>> = const { RefCell::new(None) };
@@ -216,7 +216,7 @@ impl FileRequest<'_> {
         headers
             .set("X-User-Auth-Token", self.token.expose())
             .map_err(|_| ApiError::UPSTREAM)?;
-        let mut response = fetch_upstream(&url, headers).await?;
+        let mut response = upstream::get(self.env, &url, headers).await?;
         let status = response.status_code();
         let body = if matches!(status, 200 | 400 | 401 | 403 | 404) {
             response.json::<Value>().await.unwrap_or(Value::Null)
@@ -253,7 +253,7 @@ fn interpret(
         return Err(SessionError::Expired.into());
     }
     if status == 429 {
-        return Err(ApiError::new(503, "upstream_rate_limited"));
+        return Err(ApiError::UPSTREAM_RATE_LIMITED);
     }
     if !matches!(status, 200 | 400 | 403 | 404) {
         return Err(ApiError::UPSTREAM);
