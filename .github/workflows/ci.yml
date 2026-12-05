@@ -33,11 +33,12 @@ jobs:
     name: Rust checks
     env:
       CARGO_DENY_VERSION: '0.22.3'
-    # Main packages the staged Worker on GitHub-hosted runners.
+    # Same-repo PRs follow the org CI_HEAVY_RUNNER switch (Boat only while
+    # GitHub's queue is deep). Main packages the staged Worker on GitHub.
     runs-on: >-
       ${{ github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
+      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
     concurrency:
       group: ${{ github.workflow }}-rust-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -82,12 +83,26 @@ jobs:
       - name: Test deployment scripts
         if: steps.scope.outputs.docs_only != 'true'
         run: python3 -m unittest discover -s .github/scripts/tests
+      - name: Set up Node
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
       - name: Test callback receiver
         if: steps.scope.outputs.docs_only != 'true'
         run: node --test .github/scripts/tests/test_job_contract_receiver.mjs
       - name: Set up Rust
         if: steps.scope.outputs.docs_only != 'true'
-        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+        shell: bash
+        run: |
+          # Safeguard: GitHub and Boat images ship rustup today; install it only if a runner image drops it.
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --retry 3 https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
       - name: Format
         if: steps.scope.outputs.docs_only != 'true'
         run: cargo +stable fmt --all --check
