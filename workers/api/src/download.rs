@@ -8,7 +8,7 @@ use futures_util::{future, stream, Stream, StreamExt};
 use worker::js_sys::Uint8Array;
 use worker::wasm_bindgen::JsCast;
 use worker::{
-    AbortController, AbortSignal, Delay, Env, Fetch, Headers, Request, RequestInit, Response,
+    AbortController, AbortSignal, Delay, Env, Headers, Request, RequestInit, Response,
     ResponseBody, Url,
 };
 
@@ -174,7 +174,6 @@ async fn open_file(
     let mut init = RequestInit::new();
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
-    let fetch = Fetch::Request(request);
     upstream::permit(env).await?;
     let controller = AbortController::default();
     let signals = worker::js_sys::Array::new();
@@ -183,7 +182,7 @@ async fn open_file(
     let signal = AbortSignal::from(web_sys::AbortSignal::any(&signals));
     let guard = AbortFile(Some(controller));
     crate::cost::upstream();
-    let send = std::pin::pin!(fetch.send_with_signal(&signal));
+    let send = std::pin::pin!(crate::outbound::send(request, &signal));
     let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_millis(
         FILE_HEADERS_TIMEOUT_MS
     )));

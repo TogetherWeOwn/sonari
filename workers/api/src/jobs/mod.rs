@@ -56,7 +56,11 @@ pub(crate) fn policies(env: &Env) -> Result<Policies, ApiError> {
         .secret("KEY_POLICIES")
         .ok()
         .map(|value| value.to_string());
-    Policies::parse(raw.as_deref()).map_err(|_| ApiError::INTERNAL)
+    #[cfg(feature = "load-fixtures")]
+    let parse = Policies::parse_load_fixtures;
+    #[cfg(not(feature = "load-fixtures"))]
+    let parse = Policies::parse;
+    parse(raw.as_deref()).map_err(|_| ApiError::INTERNAL)
 }
 
 pub(crate) async fn create(

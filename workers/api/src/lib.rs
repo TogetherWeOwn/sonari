@@ -10,6 +10,7 @@ mod live_catalog;
 mod matching;
 mod meta;
 mod openapi;
+mod outbound;
 mod routes;
 mod session;
 mod track_file;
@@ -278,12 +279,15 @@ async fn handle(
 
 fn health(env: &Env, version: Option<&str>) -> std::result::Result<Response, ApiError> {
     let configured = env.var("APP_NAME").ok().map(|value| value.to_string());
-    Response::from_json(&json!({
+    let mut body = json!({
         "ok": true,
         "name": catalog_core::app_name(configured.as_deref()),
         "commit": version,
-    }))
-    .map_err(|_| ApiError::INTERNAL)
+    });
+    if cfg!(feature = "load-fixtures") {
+        body["upstream"] = json!("load-fixtures");
+    }
+    Response::from_json(&body).map_err(|_| ApiError::INTERNAL)
 }
 
 fn authenticate(req: &Request, env: &Env, access: Access) -> std::result::Result<Caller, ApiError> {
@@ -590,8 +594,7 @@ fn upstream_request(url: &Url, headers: Headers) -> std::result::Result<Request,
 async fn send_upstream(request: Request) -> std::result::Result<Response, ApiError> {
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(10_000));
     cost::upstream();
-    Fetch::Request(request)
-        .send_with_signal(&signal)
+    outbound::send(request, &signal)
         .await
         .map_err(|_| ApiError::UPSTREAM)
 }

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use worker::{
-    console_log, AbortSignal, Bucket, Env, Fetch, Headers, Message, MessageBatch, MessageExt,
-    Method, QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
+    console_log, AbortSignal, Bucket, Env, Headers, Message, MessageBatch, MessageExt, Method,
+    QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
 use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, KeyTraffic, Notify};
@@ -48,6 +48,11 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
             return;
         }
     };
+    #[cfg(feature = "load-fixtures")]
+    console_log!(
+        "{}",
+        json!({"event": "load_queue_batch", "batch_size": messages.len()})
+    );
     for message in messages {
         match handle(&message, env).await {
             Next::Ack => message.ack(),
@@ -111,6 +116,11 @@ async fn run_track(
         return Next::Ack;
     }
     if let Some(delay) = acquired.retry_after {
+        #[cfg(feature = "load-fixtures")]
+        console_log!(
+            "{}",
+            json!({"event": "load_queue_backpressure", "retry_after_s": delay})
+        );
         return Next::Retry(delay);
     }
     let (Some(token), Some(job)) = (acquired.token, acquired.job) else {
@@ -405,8 +415,7 @@ async fn fetch_public(env: &Env, url: &str) -> Result<super::source::Chunks, Sou
         .await
         .map_err(SourceError::from_upstream)?;
     crate::cost::upstream();
-    let response = Fetch::Request(request)
-        .send_with_signal(&signal)
+    let response = crate::outbound::send(request, &signal)
         .await
         .map_err(|_| SourceError::retryable("asset_fetch_failed"))?;
     upstream::observe(env, &response)
@@ -507,10 +516,7 @@ async fn post_callback(url: &str, signing_key: &str, body: &str, sent_at: u64) -
         .with_redirect(RequestRedirect::Manual);
     let request = Request::new_with_init(url, &init).ok()?;
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(15_000));
-    let response = Fetch::Request(request)
-        .send_with_signal(&signal)
-        .await
-        .ok()?;
+    let response = crate::outbound::send(request, &signal).await.ok()?;
     Some(response.status_code())
 }
 

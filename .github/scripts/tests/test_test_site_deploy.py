@@ -1,5 +1,6 @@
 import importlib
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import sys
@@ -11,6 +12,19 @@ deploy = importlib.import_module("deploy-worker")
 
 
 class TestSiteDeploy(unittest.TestCase):
+    @patch.dict(os.environ, {"OWNER_API_KEY": "configured-owner", "QOBUZ_APP_SECRET": "configured-app"})
+    def test_load_credentials_are_generated_or_synthetic(self):
+        keys, fixture = deploy.fixture_keys()
+        other_keys, _ = deploy.fixture_keys()
+        self.assertEqual(len(set(keys + other_keys)), 6)
+        self.assertEqual(fixture["OWNER_API_KEY"], keys[0])
+        self.assertEqual(fixture["QOBUZ_APP_SECRET"], "fixture-app")
+        self.assertEqual(fixture["QOBUZ_USER_AUTH_TOKEN"], "fixture-user")
+        self.assertNotIn("UPSTREAM_USER_AUTH_TOKEN", fixture)
+        self.assertEqual({name: policy["max_jobs_in_flight"]
+                          for name, policy in json.loads(fixture["KEY_POLICIES"]).items()},
+                         {"owner": 2, "load-a": 1, "load-b": 1})
+
     @patch.object(deploy, "request")
     def test_canary_smoke_requires_every_check_and_the_deployed_commit(self, request):
         sha = "a" * 40

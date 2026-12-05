@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+load-fixtures = []
+
 [dependencies]
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 hmac = "0.13"

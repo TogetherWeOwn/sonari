@@ -99,12 +99,18 @@ impl KeyPolicy {
 }
 
 /// Parsed `KEY_POLICIES`; a missing or empty secret means defaults for every key.
-pub struct Policies(BTreeMap<String, RawPolicy>);
+pub struct Policies {
+    entries: BTreeMap<String, RawPolicy>,
+    download_service_limit: usize,
+}
 
 impl Policies {
     pub fn parse(raw: Option<&str>) -> Result<Self, &'static str> {
         match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
-            None => Ok(Self(BTreeMap::new())),
+            None => Ok(Self {
+                entries: BTreeMap::new(),
+                download_service_limit: 1,
+            }),
             Some(raw) => {
                 let policies: BTreeMap<String, RawPolicy> =
                     serde_json::from_str(raw).map_err(|_| "invalid_key_policies")?;
@@ -122,14 +128,25 @@ impl Policies {
                         return Err("invalid_key_policies");
                     }
                 }
-                Ok(Self(policies))
+                Ok(Self {
+                    entries: policies,
+                    download_service_limit: 1,
+                })
             }
         }
     }
 
+    /// Fixture Worker only. Exercise independent quotas for two synthetic service keys.
+    #[cfg(feature = "load-fixtures")]
+    pub fn parse_load_fixtures(raw: Option<&str>) -> Result<Self, &'static str> {
+        let mut policies = Self::parse(raw)?;
+        policies.download_service_limit = 2;
+        Ok(policies)
+    }
+
     /// Active (not revoked) service keys that ask for `download`.
     fn download_services(&self) -> usize {
-        self.0
+        self.entries
             .values()
             .filter(|raw| {
                 raw.key_sha256.is_some()
@@ -154,7 +171,7 @@ impl Policies {
         if ct_eq(key_sha256, owner_sha256) {
             found = Identity::Owner;
         }
-        for (label, policy) in &self.0 {
+        for (label, policy) in &self.entries {
             let Some(hash) = policy.key_sha256.as_deref().and_then(unhex32) else {
                 continue;
             };
@@ -200,7 +217,7 @@ impl Policies {
     }
 
     pub fn service_keys(&self) -> impl Iterator<Item = (&str, [u8; 32], bool)> + '_ {
-        self.0.iter().filter_map(|(label, raw)| {
+        self.entries.iter().filter_map(|(label, raw)| {
             let hash = unhex32(raw.key_sha256.as_deref()?)?;
             Some((label.as_str(), hash, raw.revoked))
         })
@@ -209,7 +226,7 @@ impl Policies {
     /// Defaults: the owner key holds `catalog` + `download`, other keys only `catalog`;
     /// one job in flight; no callback URLs.
     pub fn policy(&self, label: &str) -> KeyPolicy {
-        let raw = self.0.get(label);
+        let raw = self.entries.get(label);
         let service = raw.is_some_and(|raw| raw.key_sha256.is_some());
         let mut scopes = raw.and_then(|raw| raw.scopes.clone()).unwrap_or_else(|| {
             if label == OWNER {
@@ -218,10 +235,9 @@ impl Policies {
                 vec![Scope::Catalog]
             }
         });
-        // G2: besides the owner, only one service key may hold `download`. `API_KEYS` readers
-        // never do, and if configuration names more than one download service key, none of
-        // them gets it (fail closed; the owner key is unaffected).
-        if label != OWNER && (!service || self.download_services() > 1) {
+        // G2: readers never get download access. If the service limit is exceeded, none of
+        // the services gets it. The owner key is unaffected.
+        if label != OWNER && (!service || self.download_services() > self.download_service_limit) {
             scopes.retain(|scope| *scope != Scope::Download);
         }
         let job_cap = if service { 1 } else { MAX_JOBS_CAP };
@@ -431,6 +447,14 @@ mod tests {
         assert!(!two.policy("svc-b").allows(Scope::Download));
         assert!(two.policy("svc-a").allows(Scope::Catalog));
         assert!(two.policy(OWNER).allows(Scope::Download));
+        #[cfg(feature = "load-fixtures")]
+        {
+            let fixtures = Policies::parse_load_fixtures(Some(&raw(false))).unwrap();
+            for label in ["svc-a", "svc-b"] {
+                assert!(fixtures.policy(label).allows(Scope::Download));
+                assert_eq!(fixtures.policy(label).max_jobs_in_flight, 1);
+            }
+        }
         let one = Policies::parse(Some(&raw(true))).unwrap();
         assert!(one.policy("svc-a").allows(Scope::Download));
         assert_eq!(one.policy("svc-a").max_jobs_in_flight, 1);

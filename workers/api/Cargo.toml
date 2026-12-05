@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+load-fixtures = ["catalog-core/load-fixtures"]
+
 [lib]
 crate-type = ["cdylib"]
 
