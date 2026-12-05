@@ -36,8 +36,10 @@ pub(crate) struct TrackFile {
 
 enum Reply {
     File(TrackFile),
-    FormatRestricted,
-    Restricted,
+    /// The store refused this format; carries its symbolic reason.
+    FormatRestricted(String),
+    /// The store refused the track; carries its symbolic reason when it gave one.
+    Restricted(Option<String>),
     RejectedApp,
 }
 
@@ -103,15 +105,16 @@ async fn resolve_quality(
         .iter()
         .position(|&format| format == quality)
         .ok_or(ApiError::INVALID_QUALITY)?;
+    let mut restriction = None;
     for &format in &FORMATS[start..] {
         match send(format).await? {
             Reply::File(file) => return Ok(file),
-            Reply::FormatRestricted => {}
-            Reply::Restricted => return Err(ApiError::TRACK_RESTRICTED),
+            Reply::FormatRestricted(code) => restriction = Some(code),
+            Reply::Restricted(code) => return Err(ApiError::track_restricted(code.as_deref())),
             Reply::RejectedApp => return Err(ApiError::CREDENTIALS),
         }
     }
-    Err(ApiError::TRACK_RESTRICTED)
+    Err(ApiError::track_restricted(restriction.as_deref()))
 }
 
 fn secret(env: &Env, name: &str) -> Option<Redacted> {
@@ -284,10 +287,11 @@ fn interpret(
     }
 
     let restrictions = restriction_codes(body, sensitive);
-    if restrictions.iter().any(|code| !is_format_restriction(code))
-        || (status == 200 && body["sample"] == true)
-    {
-        return Ok(Reply::Restricted);
+    let refusal = restrictions
+        .iter()
+        .find(|code| !is_format_restriction(code));
+    if refusal.is_some() || (status == 200 && body["sample"] == true) {
+        return Ok(Reply::Restricted(refusal.cloned()));
     }
     if status == 200 {
         let format = body["format_id"]
@@ -307,8 +311,8 @@ fn interpret(
             }));
         }
     }
-    if !restrictions.is_empty() {
-        return Ok(Reply::FormatRestricted);
+    if let Some(code) = restrictions.into_iter().next() {
+        return Ok(Reply::FormatRestricted(code));
     }
     if status == 404 {
         return Err(ApiError::NOT_FOUND);
@@ -517,6 +521,7 @@ mod tests {
             panic!("expected a format restriction")
         };
         assert_eq!(error.code(), "track_restricted");
+        assert_eq!(error.restriction(), Some("TrackRestrictedByFormat"));
     }
 
     #[test]
@@ -539,6 +544,58 @@ mod tests {
         };
         assert_eq!(error.status(), 403);
         assert_eq!(error.code(), "track_restricted");
+        assert_eq!(
+            error.body("contract-request"),
+            json!({"error": {
+                "code": "track_restricted",
+                "message": ApiError::TRACK_RESTRICTED.body("")["error"]["message"],
+                "retryable": false,
+                "request_id": "contract-request",
+                "restriction": "TrackRestrictedByTerritory",
+            }})
+        );
+    }
+
+    #[test]
+    fn keeps_each_recognized_store_reason_on_a_rejected_track() {
+        for (status, body, expected) in [
+            (
+                403,
+                json!({"code": "TrackRestrictedByPurchaseCredentials"}),
+                Some("TrackRestrictedByPurchaseCredentials"),
+            ),
+            (
+                400,
+                json!({"message": "Track is not available for streaming"}),
+                Some("TrackNotStreamable"),
+            ),
+            (
+                200,
+                json!({"url": FILE_URL, "format_id": 5, "sample": true}),
+                None,
+            ),
+            (
+                200,
+                json!({"url": FILE_URL, "format_id": 5, "sample": true,
+                    "restrictions": [{"code": "TrackRestrictedByFormat"}, {"code": "TrackRestrictedByRightHolders"}]}),
+                Some("TrackRestrictedByRightHolders"),
+            ),
+        ] {
+            let result = ready(resolve_quality(27, async |format| {
+                interpret(status, &body, format, &[])
+            }));
+            let Err(error) = result else {
+                panic!("expected a restriction for {body}")
+            };
+            assert_eq!(error.code(), "track_restricted", "{body}");
+            assert_eq!(error.status(), 403, "{body}");
+            assert_eq!(error.restriction(), expected, "{body}");
+            let response = error.body("contract-request");
+            match expected {
+                Some(code) => assert_eq!(response["error"]["restriction"], code),
+                None => assert!(response["error"].get("restriction").is_none()),
+            }
+        }
     }
 
     #[test]
@@ -570,7 +627,10 @@ mod tests {
         let result = interpret(403, &json!({"code": "SessionRevoked"}), 6, &[]);
         assert_eq!(result.err().unwrap().code(), "session_expired");
         let result = interpret(403, &json!({"code": "TrackRestrictedByTerritory"}), 6, &[]);
-        assert!(matches!(result, Ok(Reply::Restricted)));
+        assert!(matches!(
+            result,
+            Ok(Reply::Restricted(Some(code))) if code == "TrackRestrictedByTerritory"
+        ));
     }
 
     #[test]
@@ -625,6 +685,9 @@ mod tests {
                 panic!("expected a redacted error")
             };
             assert_eq!(error.code(), expected);
+            if status == 403 {
+                assert_eq!(error.restriction(), Some("TrackRestrictedByTerritory"));
+            }
             let response = error.body("test-request-id");
             let log = RequestLog::default().entry(route, error.status(), Some(error.code()));
             let output = format!("{response} {log} {wrapped:?} {}", wrapped[1]);

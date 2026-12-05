@@ -102,6 +102,9 @@ pub struct TrackTask {
     pub retry_count: u32,
     #[serde(default)]
     pub last_error_code: Option<String>,
+    /// The recognized store reason behind the current `track_restricted` error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restriction: Option<String>,
     #[serde(default)]
     pub upload: Option<UploadCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +253,7 @@ impl Job {
                     error: None,
                     retry_count: 0,
                     last_error_code: None,
+                    restriction: None,
                     upload: None,
                     transfer: None,
                 }
@@ -412,6 +416,7 @@ impl Job {
                     "bytes": track.file.as_ref().map(|file| file.bytes),
                     "format_id": track.file.as_ref().and_then(|file| file.format_id),
                     "error": track.error,
+                    "restriction": track.restriction,
                 })
             })
             .collect();
@@ -578,6 +583,8 @@ pub enum Outcome {
         retryable: bool,
         #[serde(default)]
         retry_delay: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restriction: Option<String>,
     },
 }
 
@@ -709,6 +716,7 @@ impl Meta {
             track.retry_count = 0;
             track.last_error_code = None;
             track.error = None;
+            track.restriction = None;
             track.upload = None;
             track.transfer = None;
         }
@@ -920,6 +928,7 @@ impl Meta {
                 task.state = TaskState::Done;
                 task.file = Some(file);
                 task.error = None;
+                task.restriction = None;
                 task.upload = None;
                 task.transfer = None;
             }
@@ -927,6 +936,7 @@ impl Meta {
                 error,
                 retryable,
                 retry_delay,
+                restriction,
             } => {
                 let retry_at = now + u64::from(retry_delay.min(MAX_RETRY_AFTER_SECONDS)) * 1_000;
                 if error == SESSION_CONFLICT_CODE {
@@ -935,6 +945,7 @@ impl Meta {
                 }
                 task.last_error_code = Some(error.clone());
                 task.error = Some(error);
+                task.restriction = restriction;
                 let transfer_retry = can_attempt(task.attempts, job.retries_used, job.max_retries);
                 retry =
                     retryable && !lease.recover_only && (transfer_retry || task.upload.is_some());
@@ -1192,6 +1203,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restricted_tracks_keep_the_store_reason_until_retried() {
+        let mut job = job("restricted", 1, true);
+        let mut meta = Meta::default();
+        meta.admit(&job, 1, 0);
+        meta.complete_assets(&mut job, cover(), 0);
+        assert!(job.detail()["tracks"][0]["restriction"].is_null());
+        let token = go(&mut meta, &mut job, 0, 0);
+        let restricted = Outcome::Failed {
+            error: "track_restricted".into(),
+            retryable: false,
+            retry_delay: 0,
+            restriction: Some("TrackRestrictedByTerritory".into()),
+        };
+        assert!(!meta.complete(&mut job, 0, token, restricted, 1).retry);
+        let detail = job.detail();
+        assert_eq!(detail["tracks"][0]["error"], "track_restricted");
+        assert_eq!(detail["tracks"][0]["last_error_code"], "track_restricted");
+        assert_eq!(
+            detail["tracks"][0]["restriction"],
+            "TrackRestrictedByTerritory"
+        );
+
+        // Ledger records written before the field existed still load.
+        let mut stored = serde_json::to_value(&job.tracks[0]).unwrap();
+        stored.as_object_mut().unwrap().remove("restriction");
+        let legacy: TrackTask = serde_json::from_value(stored).unwrap();
+        assert_eq!(legacy.restriction, None);
+        let legacy: Outcome = serde_json::from_value(
+            json!({"result": "failed", "error": "track_restricted", "retryable": false}),
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            Outcome::Failed {
+                restriction: None,
+                ..
+            }
+        ));
+
+        let now = STALE_JOB_MS + 2;
+        assert_eq!(
+            meta.retry(&mut job, 1, "unused".into(), now),
+            Retry::Started(vec![0])
+        );
+        assert!(job.detail()["tracks"][0]["restriction"].is_null());
+    }
+
+    #[test]
     fn retry_reopens_only_failed_tracks_and_uses_one_key_slot() {
         let mut job = job("partial", 2, true);
         let mut meta = Meta::default();
@@ -1428,6 +1487,7 @@ mod tests {
             error: "upstream_error".into(),
             retryable,
             retry_delay: 8,
+            restriction: None,
         }
     }
 
@@ -1658,6 +1718,7 @@ mod tests {
                         error: (*error).to_owned(),
                         retryable: true,
                         retry_delay: delay,
+                        restriction: None,
                     },
                     now,
                 );
@@ -1789,6 +1850,7 @@ mod tests {
             error: SESSION_CONFLICT_CODE.into(),
             retryable: true,
             retry_delay: 25,
+            restriction: None,
         };
         assert!(
             !meta
@@ -1880,6 +1942,7 @@ mod tests {
             error: "storage_error".into(),
             retryable: true,
             retry_delay: 8,
+            restriction: None,
         };
         assert!(meta.complete(&mut track, 0, token, outcome, 2).retry);
         let Acquire::Recover { token } = meta.acquire(&mut track, 0, 1, 8_002) else {

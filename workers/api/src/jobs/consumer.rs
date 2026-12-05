@@ -138,6 +138,7 @@ async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
                     worker::js_sys::Math::random(),
                     error.retry_after,
                 ),
+                restriction: error.restriction,
             },
             0,
             Some(error.code),

@@ -50,6 +50,7 @@ export interface Job {
     attempts: number
     retry_count: number
     last_error_code: string | null
+    restriction: string | null
     bytes: number | null
     format_id: number | null
   })[]
