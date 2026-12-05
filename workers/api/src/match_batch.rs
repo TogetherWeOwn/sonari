@@ -81,7 +81,7 @@ impl Batch {
     }
 }
 
-fn item_error(error: ApiError, request_id: &str) -> Value {
+pub(crate) fn item_error(error: ApiError, request_id: &str) -> Value {
     let mut item = error.body(request_id);
     if error.retryable() {
         if let Some(seconds) = error.retry_after_header() {

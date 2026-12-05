@@ -2714,6 +2714,10 @@
             "minimum": 0,
             "maximum": 100,
             "description": "Heuristic confidence in the track match or, for UPC, in the release match with optional track preferences applied."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Comma-separated, human-readable explanation of the confidence score. Empty when no rule contributed a reason. For display only; branch on confidence."
           }
         },
         "required": [
@@ -2729,7 +2733,8 @@
           "album",
           "quality",
           "explicit",
-          "confidence"
+          "confidence",
+          "reason"
         ]
       },
       "NamedCredit": {

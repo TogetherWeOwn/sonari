@@ -15,7 +15,7 @@ mod transfer;
 
 use catalog_core::jobs::{
     link_signature, object_key, plan, valid_file_name, valid_job_id, verify_link, CreateRequest,
-    Job, JobKind, Policies, R2Inventory, R2Usage, LINK_TTL_SECONDS, OWNER,
+    Job, JobKind, Policies, R2Inventory, R2Usage, StoredFile, LINK_TTL_SECONDS, OWNER,
 };
 use catalog_core::resolve::Kind;
 use serde::Deserialize;
@@ -433,17 +433,33 @@ pub(crate) async fn files(
     }
     let url = req.url().map_err(|_| ApiError::INTERNAL)?;
     let expires = now_ms() / 1_000 + LINK_TTL_SECONDS;
+    let body = file_links(
+        &job,
+        &url,
+        expires,
+        |file| !keys.contains(&object_key(output_id, &file.name)),
+        |file| link_signature(caller.key(), &job.id, &file.name, expires),
+    );
+    Response::from_json(&body).map_err(|_| ApiError::INTERNAL)
+}
+
+pub(crate) fn file_links(
+    job: &Job,
+    url: &Url,
+    expires: u64,
+    present: impl Fn(&StoredFile) -> bool,
+    sign: impl Fn(&StoredFile) -> String,
+) -> Value {
     let files: Vec<Value> = job
         .files()
-        .filter(|file| !keys.contains(&object_key(output_id, &file.name)))
+        .filter(|file| present(file))
         .map(|file| {
-            let signature = link_signature(caller.key(), &job.id, &file.name, expires);
             let mut link = url.clone();
             link.set_path(&format!("/v1/jobs/{}/files/{}", job.id, file.name));
             link.query_pairs_mut()
                 .clear()
                 .append_pair("expires", &expires.to_string())
-                .append_pair("signature", &signature);
+                .append_pair("signature", &sign(file));
             json!({
                 "name": file.name,
                 "bytes": file.bytes,
@@ -452,13 +468,12 @@ pub(crate) async fn files(
             })
         })
         .collect();
-    Response::from_json(&json!({
+    json!({
         "job": job.id,
         "status": job.status(),
         "expires_at": expires,
         "files": files,
-    }))
-    .map_err(|_| ApiError::INTERNAL)
+    })
 }
 
 // One prefix listing checks a typical album without issuing a HEAD per track.

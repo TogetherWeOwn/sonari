@@ -422,6 +422,15 @@ mod tests {
             assert_eq!(result.items.len(), 1);
             assert_eq!(result.items[0].id, id);
         }
+        assert!(page(&jobs, "limit=2").next_cursor.is_some());
+        for query_text in ["", "limit=2", "status=running"] {
+            crate::openapi::contract::assert_response(
+                "get",
+                "/v1/jobs",
+                200,
+                &serde_json::to_value(page(&jobs, query_text)).unwrap(),
+            );
+        }
     }
 
     #[test]
