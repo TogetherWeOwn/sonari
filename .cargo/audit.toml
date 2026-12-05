@@ -1,0 +1,3 @@
+[advisories]
+# Informational: workers-rs 0.9.0 requires chrono. Remove when the SDK drops it.
+ignore = ["RUSTSEC-2026-0543"]
