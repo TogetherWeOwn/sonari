@@ -3,7 +3,7 @@
   "info": {
     "title": "Catalog API",
     "version": "1.0.0",
-    "description": "Private catalog and download API. Send a bearer key in Authorization. Operations marked any-key accept any active key. Catalog operations require catalog scope, download operations require download scope, and owner operations require the owner key. Each response carries X-Request-Id for troubleshooting. For JSON failures, branch on the stable error code and use request_id for support. The x-error-codes catalog lists HTTP status and meaning. The rate limit is 60 requests per key per minute at each Cloudflare location."
+    "description": "Private catalog and download API. Send a bearer key in Authorization. Operations marked any-key accept any active key. Catalog operations require catalog scope, download operations require download scope, and owner operations require the owner key. Each response carries X-Request-Id for troubleshooting. For JSON failures, branch on the stable error code and use request_id for support. The x-error-codes catalog lists the HTTP statuses and meaning for each code. The rate limit is 60 requests per key per minute at each Cloudflare location."
   },
   "servers": [{"url": "/"}],
   "security": [{"bearerAuth": []}],
@@ -379,6 +379,28 @@
           "403": {"$ref": "#/components/responses/Error403"},
           "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/jobs/{id}/callback/redeliver": {
+      "post": {
+        "operationId": "redeliverJobCallback",
+        "summary": "Retry a failed job callback",
+        "description": "Use the key that created the job. The original callback URL must still be allowed for that key. Acceptance starts a fresh delivery attempt budget and leaves the job itself in its terminal state.",
+        "x-access": "download",
+        "parameters": [{"$ref": "#/components/parameters/JobId"}],
+        "responses": {
+          "202": {
+            "description": "Callback redelivery accepted. The response has no body.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}}
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "409": {"$ref": "#/components/responses/Error409"},
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
@@ -1227,7 +1249,7 @@
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
       "Error403": {
-        "description": "This operation requires additional access, a valid signed link, or unrestricted upstream content.",
+        "description": "This operation requires additional access, a valid signed link, an allowed callback URL, or unrestricted upstream content.",
         "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
@@ -1245,6 +1267,11 @@
             "schema": {"type": "string", "enum": ["GET", "POST"]}
           }
         },
+        "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
+      },
+      "Error409": {
+        "description": "This job has no callback eligible for redelivery.",
+        "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
       "Error410": {
@@ -1372,6 +1399,7 @@
               "album_has_no_tracks",
               "album_too_large",
               "body_too_large",
+              "callback_not_redeliverable",
               "callback_url_not_allowed",
               "duplicate_query_parameter",
               "file_unavailable",
@@ -1771,11 +1799,16 @@
                   {
                     "type": "object",
                     "properties": {
-                      "status": {"type": "string", "enum": ["none", "pending", "delivered", "failed"]},
+                      "status": {"type": "string", "enum": ["none", "pending", "delivered", "failed", "dead_lettered"]},
                       "attempts": {"type": "integer", "minimum": 0},
-                      "last_status": {"type": ["integer", "null"]}
+                      "last_status": {"type": ["integer", "null"]},
+                      "next_retry_at": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "description": "Scheduled retry time in Unix milliseconds when a callback is pending and unclaimed."
+                      }
                     },
-                    "required": ["status", "attempts", "last_status"]
+                    "required": ["status", "attempts", "last_status", "next_retry_at"]
                   },
                   {"type": "null"}
                 ]
@@ -2338,113 +2371,117 @@
     }
   },
   "x-error-codes": {
-    "album_has_no_tracks": {"status": 422, "meaning": "The catalog album contains no usable tracks for a job."},
-    "album_too_large": {"status": 422, "meaning": "The album is over the 200-track limit or its track list is incomplete."},
-    "body_too_large": {"status": 413, "meaning": "The job request exceeds 4,096 bytes."},
-    "callback_url_not_allowed": {"status": 400, "meaning": "The callback URL is outside this key's configured allowlist."},
-    "duplicate_query_parameter": {"status": 400, "meaning": "A query parameter name appears more than once."},
-    "file_unavailable": {"status": 502, "meaning": "The upstream file host did not provide the requested audio."},
+    "album_has_no_tracks": {"statuses": [422], "meaning": "The catalog album contains no usable tracks for a job."},
+    "album_too_large": {"statuses": [422], "meaning": "The album is over the 200-track limit or its track list is incomplete."},
+    "body_too_large": {"statuses": [413], "meaning": "The job request exceeds 4,096 bytes."},
+    "callback_not_redeliverable": {"statuses": [409], "meaning": "The job has no callback URL or its callback is not in a failed state."},
+    "callback_url_not_allowed": {
+      "statuses": [400, 403],
+      "meaning": "The callback URL is outside the key's configured allowlist. Job creation returns 400 and redelivery returns 403."
+    },
+    "duplicate_query_parameter": {"statuses": [400], "meaning": "A query parameter name appears more than once."},
+    "file_unavailable": {"statuses": [502], "meaning": "The upstream file host did not provide the requested audio."},
     "files_expired": {
-      "status": 410,
+      "statuses": [410],
       "meaning": "At least one file recorded for this job is no longer in storage. Create a new job to download it again."
     },
     "forbidden": {
-      "status": 403,
+      "statuses": [403],
       "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation."
     },
-    "internal_error": {"status": 500, "meaning": "The Worker could not complete the request due to an internal failure."},
-    "invalid_callback_url": {"status": 400, "meaning": "The callback URL is neither a string nor null."},
+    "internal_error": {"statuses": [500], "meaning": "The Worker could not complete the request due to an internal failure."},
+    "invalid_callback_url": {"statuses": [400], "meaning": "The callback URL is neither a string nor null."},
     "invalid_catalog_url": {
-      "status": 400,
+      "statuses": [400],
       "meaning": "The URL does not identify a supported item on an accepted catalog host."
     },
-    "invalid_duration": {"status": 400, "meaning": "Match duration must be a positive integer in seconds."},
-    "invalid_explicit": {"status": 400, "meaning": "The match explicit preference must be true or false."},
-    "invalid_featured_type": {"status": 400, "meaning": "The featured collection type is unsupported for this route."},
+    "invalid_duration": {"statuses": [400], "meaning": "Match duration must be a positive integer in seconds."},
+    "invalid_explicit": {"statuses": [400], "meaning": "The match explicit preference must be true or false."},
+    "invalid_featured_type": {"statuses": [400], "meaning": "The featured collection type is unsupported for this route."},
     "invalid_identifier": {
-      "status": 400,
+      "statuses": [400],
       "meaning": "An identifier or identifier-like filter has an invalid value for this route."
     },
-    "invalid_isrc": {"status": 400, "meaning": "The value is not a valid ISRC."},
-    "invalid_job_type": {"status": 400, "meaning": "Job type must be track, album or playlist."},
-    "invalid_json": {"status": 400, "meaning": "The job request could not be read as a JSON object."},
-    "invalid_library_type": {"status": 400, "meaning": "The requested library filter is unsupported for this route."},
+    "invalid_isrc": {"statuses": [400], "meaning": "The value is not a valid ISRC."},
+    "invalid_job_type": {"statuses": [400], "meaning": "Job type must be track, album or playlist."},
+    "invalid_json": {"statuses": [400], "meaning": "The job request could not be read as a JSON object."},
+    "invalid_library_type": {"statuses": [400], "meaning": "The requested library filter is unsupported for this route."},
     "invalid_match_query": {
-      "status": 400,
+      "statuses": [400],
       "meaning": "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together."
     },
     "invalid_pagination": {
-      "status": 400,
+      "statuses": [400],
       "meaning": "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed."
     },
-    "invalid_quality": {"status": 400, "meaning": "The requested quality must be one of 27, 7, 6 or 5."},
-    "invalid_request_url": {"status": 400, "meaning": "The Worker could not parse the request URL."},
+    "invalid_quality": {"statuses": [400], "meaning": "The requested quality must be one of 27, 7, 6 or 5."},
+    "invalid_request_url": {"statuses": [400], "meaning": "The Worker could not parse the request URL."},
     "invalid_search_query": {
-      "status": 400,
+      "statuses": [400],
       "meaning": "A search term is missing, blank or exceeds the endpoint's length limit."
     },
-    "invalid_search_type": {"status": 400, "meaning": "The requested search result type is not supported."},
-    "invalid_upc": {"status": 400, "meaning": "The value is not a supported UPC, EAN or GTIN."},
-    "job_ledger_unavailable": {"status": 503, "meaning": "The Worker could not access the job ledger."},
-    "jobs_in_flight_limit": {"status": 429, "meaning": "This key already has its maximum number of active jobs."},
-    "length_required": {"status": 411, "meaning": "A valid Content-Length header is required for job creation."},
+    "invalid_search_type": {"statuses": [400], "meaning": "The requested search result type is not supported."},
+    "invalid_upc": {"statuses": [400], "meaning": "The value is not a supported UPC, EAN or GTIN."},
+    "job_ledger_unavailable": {"statuses": [503], "meaning": "The Worker could not access the job ledger."},
+    "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs."},
+    "length_required": {"statuses": [411], "meaning": "A valid Content-Length header is required for job creation."},
     "link_invalid_or_expired": {
-      "status": 403,
+      "statuses": [403],
       "meaning": "The signed file link is missing its proof, expired, or invalid for the current key and file."
     },
-    "method_not_allowed": {"status": 405, "meaning": "The method is unsupported for the route. Read the Allow header."},
+    "method_not_allowed": {"statuses": [405], "meaning": "The method is unsupported for the route. Read the Allow header."},
     "not_found": {
-      "status": 404,
+      "statuses": [404],
       "meaning": "The route, upstream resource or caller-owned job or file could not be found or is not visible to this key."
     },
-    "playlist_has_no_tracks": {"status": 422, "meaning": "The playlist has no usable tracks for a job."},
+    "playlist_has_no_tracks": {"statuses": [422], "meaning": "The playlist has no usable tracks for a job."},
     "playlist_pagination_invalid": {
-      "status": 502,
+      "statuses": [502],
       "meaning": "The upstream playlist pages were inconsistent and a complete playlist could not be built."
     },
-    "playlist_too_large": {"status": 422, "meaning": "The playlist exceeds the 200-track job limit."},
-    "playlist_track_unavailable": {"status": 422, "meaning": "At least one playlist entry lacks a usable track identifier."},
-    "query_too_long": {"status": 400, "meaning": "The encoded query string exceeds 4,096 bytes."},
-    "queue_unavailable": {"status": 503, "meaning": "The job could not be queued for processing."},
+    "playlist_too_large": {"statuses": [422], "meaning": "The playlist exceeds the 200-track job limit."},
+    "playlist_track_unavailable": {"statuses": [422], "meaning": "At least one playlist entry lacks a usable track identifier."},
+    "query_too_long": {"statuses": [400], "meaning": "The encoded query string exceeds 4,096 bytes."},
+    "queue_unavailable": {"statuses": [503], "meaning": "The job could not be queued for processing."},
     "rate_limit_exceeded": {
-      "status": 429,
+      "statuses": [429],
       "meaning": "This key has exhausted its Worker request budget. Read the Retry-After header."
     },
-    "rate_limit_unavailable": {"status": 503, "meaning": "The Worker could not check the request budget for the key."},
+    "rate_limit_unavailable": {"statuses": [503], "meaning": "The Worker could not check the request budget for the key."},
     "session_expired": {
-      "status": 503,
+      "statuses": [503],
       "meaning": "The upstream rejected the owner's session and the Worker could not renew it."
     },
-    "session_unavailable": {"status": 503, "meaning": "The owner session could not be established or read at this time."},
-    "session_unconfigured": {"status": 503, "meaning": "The Worker has no configured owner sign-in."},
-    "session_upstream_error": {"status": 502, "meaning": "An upstream error prevented the owner session request from completing."},
-    "session_upstream_rate_limited": {"status": 503, "meaning": "The upstream rate-limited the owner session request."},
-    "storage_unavailable": {"status": 503, "meaning": "The Worker could not read the stored job file."},
+    "session_unavailable": {"statuses": [503], "meaning": "The owner session could not be established or read at this time."},
+    "session_unconfigured": {"statuses": [503], "meaning": "The Worker has no configured owner sign-in."},
+    "session_upstream_error": {"statuses": [502], "meaning": "An upstream error prevented the owner session request from completing."},
+    "session_upstream_rate_limited": {"statuses": [503], "meaning": "The upstream rate-limited the owner session request."},
+    "storage_unavailable": {"statuses": [503], "meaning": "The Worker could not read the stored job file."},
     "track_restricted": {
-      "status": 403,
+      "statuses": [403],
       "meaning": "The upstream denied playback or download of the track. The restriction field may give its reason."
     },
-    "track_unavailable": {"status": 422, "meaning": "The track metadata cannot be used to create a download job."},
+    "track_unavailable": {"statuses": [422], "meaning": "The track metadata cannot be used to create a download job."},
     "transfers_busy": {
-      "status": 503,
+      "statuses": [503],
       "meaning": "There are no available transfer slots. Retry after an active transfer finishes."
     },
     "unauthorized": {
-      "status": 401,
+      "statuses": [401],
       "meaning": "The bearer key is missing, invalid, revoked or lacks catalog scope on a catalog operation."
     },
     "unknown_field": {
-      "status": 400,
+      "statuses": [400],
       "meaning": "The job request contains a field outside type, id, quality and callback_url."
     },
-    "unsupported_file": {"status": 502, "meaning": "The upstream audio cannot be tagged as FLAC or MP3."},
+    "unsupported_file": {"statuses": [502], "meaning": "The upstream audio cannot be tagged as FLAC or MP3."},
     "upstream_authentication_required": {
-      "status": 502,
+      "statuses": [502],
       "meaning": "The catalog request was rejected because upstream authentication was required."
     },
-    "upstream_credentials_unavailable": {"status": 503, "meaning": "Usable upstream application credentials were unavailable."},
-    "upstream_error": {"status": 502, "meaning": "The upstream request failed or its response could not be used."},
-    "upstream_rate_limited": {"status": 503, "meaning": "The upstream throttled the catalog or file request."},
-    "upstream_rejected_query": {"status": 400, "meaning": "The upstream rejected the catalog query."}
+    "upstream_credentials_unavailable": {"statuses": [503], "meaning": "Usable upstream application credentials were unavailable."},
+    "upstream_error": {"statuses": [502], "meaning": "The upstream request failed or its response could not be used."},
+    "upstream_rate_limited": {"statuses": [503], "meaning": "The upstream throttled the catalog or file request."},
+    "upstream_rejected_query": {"statuses": [400], "meaning": "The upstream rejected the catalog query."}
   }
 }

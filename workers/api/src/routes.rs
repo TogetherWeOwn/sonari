@@ -32,6 +32,7 @@ pub enum Route<'a> {
     KeyUsage,
     Jobs,
     Job(&'a str),
+    JobRedeliver(&'a str),
     JobFiles(&'a str),
     JobFile(&'a str, &'a str),
     Unknown,
@@ -81,6 +82,7 @@ routes! {
     ["tracks", id, "download"] => Self::TrackDownload(id),
     ["jobs"] => Self::Jobs,
     ["jobs", id] => Self::Job(id),
+    ["jobs", id, "callback", "redeliver"] => Self::JobRedeliver(id),
     ["jobs", id, "files"] => Self::JobFiles(id),
     ["jobs", id, "files", name] => Self::JobFile(id, name),
     ["discover"] => Self::Meta(Endpoint::Discover),
@@ -126,6 +128,7 @@ impl<'a> Route<'a> {
             Self::KeyUsage => "/v1/keys/usage",
             Self::Jobs => "/v1/jobs",
             Self::Job(_) => "/v1/jobs/:id",
+            Self::JobRedeliver(_) => "/v1/jobs/:id/callback/redeliver",
             Self::JobFiles(_) => "/v1/jobs/:id/files",
             Self::JobFile(..) => "/v1/jobs/:id/files/:name",
         }
@@ -140,6 +143,7 @@ impl<'a> Route<'a> {
             | Self::TrackDownload(_)
             | Self::Jobs
             | Self::Job(_)
+            | Self::JobRedeliver(_)
             | Self::JobFiles(_)
             | Self::JobFile(..) => Access::Download,
             _ => Access::Catalog,
@@ -148,7 +152,7 @@ impl<'a> Route<'a> {
 
     pub fn method(self) -> &'static str {
         match self {
-            Self::Jobs => "POST",
+            Self::Jobs | Self::JobRedeliver(_) => "POST",
             _ => "GET",
         }
     }
@@ -252,6 +256,7 @@ impl<'a> Route<'a> {
             | Self::KeyUsage
             | Self::Jobs
             | Self::Job(_)
+            | Self::JobRedeliver(_)
             | Self::JobFiles(_)
             | Self::JobFile(..)
             | Self::Unknown => return Err(ApiError::NOT_FOUND),
@@ -468,6 +473,7 @@ mod tests {
             "/health",
             "/v1/jobs",
             "/v1/jobs/job1",
+            "/v1/jobs/job1/callback/redeliver",
             "/v1/jobs/job1/files",
             "/v1/jobs/job1/files/01-01.flac",
             "/v1/tracks/1/file",
@@ -574,6 +580,11 @@ mod tests {
         let cases = [
             ("/v1/jobs", "/v1/jobs", "POST"),
             ("/v1/jobs/abc", "/v1/jobs/:id", "GET"),
+            (
+                "/v1/jobs/abc/callback/redeliver",
+                "/v1/jobs/:id/callback/redeliver",
+                "POST",
+            ),
             ("/v1/jobs/abc/files", "/v1/jobs/:id/files", "GET"),
             (
                 "/v1/jobs/abc/files/01-01.flac",

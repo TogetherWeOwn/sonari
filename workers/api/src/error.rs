@@ -29,6 +29,8 @@ errors! {
     ALBUM_HAS_NO_TRACKS => (422, "album_has_no_tracks"),
     ALBUM_TOO_LARGE => (422, "album_too_large"),
     BODY_TOO_LARGE => (413, "body_too_large"),
+    CALLBACK_NOT_REDELIVERABLE => (409, "callback_not_redeliverable"),
+    CALLBACK_REDELIVERY_FORBIDDEN => (403, "callback_url_not_allowed"),
     CALLBACK_URL_NOT_ALLOWED => (400, "callback_url_not_allowed"),
     DUPLICATE_QUERY_PARAMETER => (400, "duplicate_query_parameter"),
     FILE_UNAVAILABLE => (502, "file_unavailable"),

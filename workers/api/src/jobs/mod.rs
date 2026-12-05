@@ -181,6 +181,37 @@ pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Respo
     Response::from_json(&job.detail()).map_err(|_| ApiError::INTERNAL)
 }
 
+pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
+    let job = read(env, id, caller).await?;
+    let url = job
+        .callback_url
+        .as_deref()
+        .ok_or(ApiError::CALLBACK_NOT_REDELIVERABLE)?;
+    if policies(env)?
+        .policy(&caller.label)
+        .callback_key(url)
+        .is_none()
+    {
+        return Err(ApiError::CALLBACK_REDELIVERY_FORBIDDEN);
+    }
+    let accepted: Option<bool> = ledger::call(
+        env,
+        &Command::RedeliverCallback {
+            id: id.to_owned(),
+            key_sha256: caller.key_sha256(),
+        },
+    )
+    .await?;
+    if !accepted.ok_or(ApiError::NOT_FOUND)? {
+        return Err(ApiError::CALLBACK_NOT_REDELIVERABLE);
+    }
+    // The ledger has already armed reconciliation if the immediate queue send fails.
+    consumer::enqueue_callback(env, id).await;
+    Response::empty()
+        .map(|response| response.with_status(202))
+        .map_err(|_| ApiError::INTERNAL)
+}
+
 pub(crate) async fn files(
     req: &Request,
     env: &Env,

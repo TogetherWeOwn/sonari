@@ -18,7 +18,7 @@ pub(crate) fn response(title: &str) -> Result<Response, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use crate::routes::{Access, Route};
 
@@ -80,27 +80,28 @@ mod tests {
     #[test]
     fn openapi_error_codes_and_http_statuses_match_the_worker() {
         let spec = document("Example").unwrap();
-        let published: BTreeMap<_, _> = spec["x-error-codes"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(code, error)| {
-                let meaning = error["meaning"].as_str().unwrap();
-                assert!(!meaning.trim().is_empty(), "{code}");
-                let status = u16::try_from(error["status"].as_u64().unwrap()).unwrap();
-                (code.as_str(), status)
-            })
-            .collect();
-        let implemented: BTreeMap<_, _> = ApiError::CATALOG.iter().copied().collect();
+        let catalog = spec["x-error-codes"].as_object().unwrap();
+        let mut published = BTreeSet::new();
+        for (code, error) in catalog {
+            let meaning = error["meaning"].as_str().unwrap();
+            assert!(!meaning.trim().is_empty(), "{code}");
+            let statuses = error["statuses"].as_array().unwrap();
+            assert!(!statuses.is_empty(), "{code}");
+            for status in statuses {
+                let status = u16::try_from(status.as_u64().unwrap()).unwrap();
+                assert!(published.insert((code.as_str(), status)), "{code} {status}");
+            }
+        }
+        let implemented: BTreeSet<_> = ApiError::CATALOG.iter().copied().collect();
         assert_eq!(
             implemented.len(),
             ApiError::CATALOG.len(),
-            "duplicate error code"
+            "duplicate error code and status pair"
         );
         assert_eq!(published, implemented);
         assert_eq!(
             spec["components"]["schemas"]["ApiError"]["properties"]["error"]["enum"],
-            serde_json::json!(published.keys().collect::<Vec<_>>())
+            serde_json::json!(catalog.keys().collect::<Vec<_>>())
         );
     }
 }
