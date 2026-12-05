@@ -187,7 +187,7 @@ def verify_errors(api, owner):
                 error="duplicate_query_parameter")
     api.request("unknown job field", "/v1/jobs", owner, (400,), payload={"unexpected": True},
                 error="unknown_field")
-    api.request("oversized job", "/v1/jobs", owner, (413,), payload={"id": "0" * 4096},
+    api.request("oversized job", "/v1/jobs", owner, (413,), payload={"id": "0" * 16384},
                 error="body_too_large")
     for query, code in (("status=partial", "invalid_job_status"), ("since=yesterday", "invalid_since"),
                         ("limit=101", "invalid_pagination"), ("cursor=invalid", "invalid_cursor")):
@@ -236,7 +236,7 @@ def start(api, key, payload, *, send_headers=None):
     return job["id"]
 
 
-def poll(api, key, job_id, *, callback=False):
+def poll(api, key, job_id, *, callback=False, callback_attempts=None):
     deadline = time.monotonic() + 600
     rid = "missing"
     while time.monotonic() < deadline:
@@ -260,8 +260,9 @@ def poll(api, key, job_id, *, callback=False):
                     and all(obj(track).get("status") == "done" for track in tracks),
                     "job did not finish all tracks")
             if callback:
-                require(delivery.get("attempts") == 2 and delivery.get("last_status") == 204,
-                        "callback was not delivered on the second attempt")
+                require(delivery.get("last_status") == 204 and (
+                    callback_attempts is None or delivery.get("attempts") == callback_attempts
+                ), "callback delivery did not match the expected status and attempt count")
             return job
         time.sleep(POLL_SECONDS)
     raise ContractError(f"job completion timed out job={job_id} rid={rid}")
@@ -462,14 +463,35 @@ def verify_job_list(api, owner, key, album, cancelled_id, track):
     require(owner_page == {"items": [], "next_cursor": None}, "another key's jobs appeared in the list")
 
 
-def run(api, owner, key, receiver, receipt_key, revoke):
+def verify_rehearsal_receipt(receiver, receipt_key, job):
+    path = f"/receipts/{job['id']}"
+    deadline = time.monotonic() + 120
+    while True:
+        result, rid = receiver.request("rehearsal callback receipt", path, receipt_key, (200,), quiet=True)
+        receipts = result.get("receipts")
+        require(isinstance(receipts, list), "rehearsal receipt response is missing its receipt list")
+        for item in map(obj, receipts):
+            callback = obj(item.get("callback"))
+            summary = obj(callback.get("job"))
+            if (item.get("signature_verified") is True and callback.get("event") == "job.finished"
+                    and type(callback.get("sent_at")) is int
+                    and all(summary.get(field) == job[field] for field in ("id", "type", "status", "catalog_id"))):
+                print(f"Rehearsal receipt {receiver.base}{path} signature_verified=true "
+                      f"job_status={job['status']} rid={rid}", flush=True)
+                return
+        require(time.monotonic() < deadline, "verified rehearsal receipt did not propagate")
+        time.sleep(5)
+
+
+def run(api, owner, key, receiver, receipt_key, revoke, rehearsal):
     page, _ = api.request("new service key has no jobs", "/v1/jobs", key, (200,))
     require(page == {"items": [], "next_cursor": None}, "new service key has a nonempty job list")
     track = fixture(api, key, "isrc", ISRC)
     album = fixture(api, key, "upc", UPC)
     track_request = {"type": "track", "id": track["track_id"], "quality": 6,
                      "callback_url": f"{receiver.base}/callback"}
-    album_request = {"type": "album", "id": album["album"]["id"], "quality": 6}
+    album_request = {"type": "album", "id": album["album"]["id"], "quality": 6,
+                     "callback_url": f"{rehearsal.base}/callback"}
     cancelled_id = cancel_album(api, owner, key, album_request, receiver)
     # The replacement is admitted before waiting for R2 cleanup or the callback.
     replay = {"Idempotency-Key": "contract-album"}
@@ -485,16 +507,17 @@ def run(api, owner, key, receiver, receipt_key, revoke):
     api.request("second job while album runs", "/v1/jobs", key, (429,), payload=track_request,
                 error="jobs_in_flight_limit")
     verify_cancellation(api, key, receiver, receipt_key, cancelled_id)
-    album_job = poll(api, key, album_id)
+    album_job = poll(api, key, album_id, callback=True)
     require(len(album_job["tracks"]) > 1 and str(album_job.get("upc")).zfill(13) == UPC,
             "album job did not contain the matched release")
+    verify_rehearsal_receipt(rehearsal, receipt_key, album_job)
     signed_file(api, key, owner, album_job)
     require(start(api, key, album_request) == album_id, "stored album was admitted twice")
 
     api.request("completed job cannot be cancelled", f"/v1/jobs/{album_id}", key, (409,),
                 method="DELETE", error="job_not_cancellable")
     track_id = start(api, key, track_request)
-    track_job = poll(api, key, track_id, callback=True)
+    track_job = poll(api, key, track_id, callback=True, callback_attempts=2)
     require(len(track_job["tracks"]) == 1 and obj(track_job["tracks"][0]).get("isrc") == ISRC,
             "track job did not contain the matched recording")
     verify_job_list(api, owner, key, album_job, cancelled_id, track_job)

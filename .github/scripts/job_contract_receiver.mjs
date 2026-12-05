@@ -1,4 +1,4 @@
-// Fixture deployed only beside a keyed test site. Receipts contain no callback data beyond proof.
+// Shared callback verification for the disposable contract and rehearsal Workers.
 const jobId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const receiptPath = /^\/receipts\/([a-f0-9-]+)\/([12])$/;
 const signatureHeader = /^sha256=([a-f0-9]{64})$/;
@@ -49,9 +49,10 @@ async function receive(request, env) {
   if (!body) return new Response(null, { status: 413 });
   const signatures = next ? [signature, next] : [signature];
   const previous = env.CALLBACK_PREVIOUS_SIGNING_KEY;
-  if (!(await verifies(body, signatures, env.CALLBACK_SIGNING_KEY)) &&
+  if (!env.CALLBACK_SIGNING_KEY ||
+      (!(await verifies(body, signatures, env.CALLBACK_SIGNING_KEY)) &&
       !(previous && now < Number(env.CALLBACK_PREVIOUS_EXPIRES_AT_MS) &&
-        await verifies(body, signatures, previous))) {
+        await verifies(body, signatures, previous)))) {
     return new Response(null, { status: 401 });
   }
 
@@ -62,11 +63,24 @@ async function receive(request, env) {
     return new Response(null, { status: 422 });
   }
   const { event: kind, job, attempt, sent_at: sentAt } = event ?? {};
+  if (sentAt !== Number(timestamp)) return new Response(null, { status: 401 });
+  if (kind !== "job.finished" || typeof job?.id !== "string" || !jobId.test(job.id) ||
+      !Number.isSafeInteger(attempt) || attempt < 1) {
+    return new Response(null, { status: 422 });
+  }
+  if (env.REHEARSAL_RECEIPTS) {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
+    const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    await env.REHEARSAL_RECEIPTS.put(
+      `${job.id}/${hex}`,
+      JSON.stringify({ signature_verified: true, callback: event }),
+      { expirationTtl: 86400 },
+    );
+    return new Response(null, { status: 204 });
+  }
   const cancelled = job?.type === "album" && job.status === "cancelled";
   const completed = job?.type === "track" && job.status === "done";
-  if (kind !== "job.finished" || !(cancelled || completed) ||
-      typeof job.id !== "string" || !jobId.test(job.id) ||
-      !(cancelled ? attempt === 1 : [1, 2].includes(attempt)) || sentAt !== Number(timestamp)) {
+  if (!(cancelled ? attempt === 1 : completed && [1, 2].includes(attempt))) {
     return new Response(null, { status: 422 });
   }
   if (attempt === 2 && !(await env.RECEIPTS.head(proofKey(job.id, 1)))) {
@@ -79,15 +93,31 @@ async function receive(request, env) {
   return new Response(null, { status });
 }
 
+async function readRehearsalReceipts(url, kv) {
+  const id = url.pathname.slice("/receipts/".length);
+  if (!url.pathname.startsWith("/receipts/") || !jobId.test(id)) {
+    return new Response(null, { status: 404 });
+  }
+  const cursor = url.searchParams.get("cursor") || undefined;
+  const page = await kv.list({ prefix: `${id}/`, limit: 20, cursor });
+  const receipts = await Promise.all(page.keys.map(({ name }) => kv.get(name, "json")));
+  return Response.json({
+    receipts: receipts.filter((receipt) => receipt !== null),
+    cursor: page.list_complete ? null : page.cursor,
+  }, { headers: { "Cache-Control": "no-store" } });
+}
+
 export default {
   async fetch(request, env) {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
     if (request.method === "POST" && path === "/callback") return receive(request, env);
     if (request.method !== "GET") return new Response(null, { status: 404 });
-    if (request.headers.get("Authorization") !== `Bearer ${env.RECEIPT_KEY}`) {
+    if (!env.RECEIPT_KEY || request.headers.get("Authorization") !== `Bearer ${env.RECEIPT_KEY}`) {
       return new Response(null, { status: 401 });
     }
     if (path === "/ready") return new Response(null, { status: 204 });
+    if (env.REHEARSAL_RECEIPTS) return readRehearsalReceipts(url, env.REHEARSAL_RECEIPTS);
     const id = path.slice("/job-objects/".length);
     if (path.startsWith("/job-objects/") && jobId.test(id)) {
       const { objects } = await env.RECEIPTS.list({ prefix: `jobs/${id}/`, limit: 1 });

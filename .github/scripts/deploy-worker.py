@@ -18,12 +18,14 @@ import urllib.parse
 
 import job_contract
 import load_test
-from test_site_sweep import Cloudflare, PROPAGATION_DELAYS, queue_attachments, validate_key
+from release_key_policies import parse_policy
+from test_site_sweep import Cloudflare, PROPAGATION_DELAYS, delete_site, queue_attachments, validate_key
 
 MAX_RESPONSE_BYTES = 1 << 20
 API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
 HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 REQUEST_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+REHEARSAL_KEYS = {"staging": "rehearsalstaging", "production": "rehearsalprod"}
 
 
 def required(name):
@@ -85,9 +87,13 @@ def set_kv_id(config, kv_id):
 
 
 def provision_site_kv(config):
+    title = config["name"].removesuffix("-api") + "-credentials"
+    set_kv_id(config, provision_named_kv(title))
+
+
+def provision_named_kv(title):
     token = required("CLOUDFLARE_API_TOKEN")
     account = required("CLOUDFLARE_ACCOUNT_ID")
-    title = config["name"].removesuffix("-api") + "-credentials"
     namespaces = Cloudflare(token, account).get_all("storage/kv/namespaces")
     matches = [namespace for namespace in namespaces if namespace.get("title") == title]
     if len(matches) > 1:
@@ -95,7 +101,7 @@ def provision_site_kv(config):
     namespace = matches[0] if matches else cloudflare_write(
         "POST", f"/accounts/{account}/storage/kv/namespaces", {"title": title}
     )
-    set_kv_id(config, namespace.get("id"))
+    return namespace.get("id")
 
 
 class SmokeUnreachable(Exception):
@@ -631,6 +637,92 @@ def deploy(config, secrets, sha, *, quiet=False):
             raise SystemExit(f"Worker upload failed for {config['name']}") from None
 
 
+def rehearsal_endpoint(site, subdomain):
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", subdomain):
+        raise SystemExit("Invalid WORKERS_DEV_SUBDOMAIN")
+    name = f"{site}-rehearsal"
+    return name, f"https://{name}.{subdomain}.workers.dev"
+
+
+def deploy_rehearsal_receiver(site, subdomain, compatibility_date, secrets, sha):
+    name, base_url = rehearsal_endpoint(site, subdomain)
+    check_test_site_routing(name)
+    config = {
+        "name": name,
+        "main": str(Path(__file__).with_name("job_contract_receiver.mjs").resolve()),
+        "compatibility_date": compatibility_date,
+        "workers_dev": True,
+        "preview_urls": False,
+        "routes": [],
+        "observability": {"enabled": False},
+        "kv_namespaces": [{"binding": "REHEARSAL_RECEIPTS"}],
+    }
+    set_kv_id(config, provision_named_kv(f"{name}-receipts"))
+    deploy(config, secrets, sha, quiet=True)
+    check_test_site_routing(name, deployed=True)
+    receiver = job_contract.Client(base_url)
+    job_contract.wait_for_status(receiver, "rehearsal receiver ready", "/ready", secrets["RECEIPT_KEY"], 204)
+    print(f"Rehearsal callback URL {base_url}/callback", flush=True)
+    return receiver
+
+
+def rehearsal_policy(raw, label, callback_url, signing_key):
+    policies = parse_policy(raw)
+    if label not in policies and label != "owner":
+        raise ValueError("Rehearsal requires an existing credential policy")
+    policy = policies.setdefault(label, {})
+    if policy.get("revoked") or (label != "owner" and (
+            not policy.get("key_sha256") or "download" not in (policy.get("scopes") or []))):
+        raise ValueError("Rehearsal requires an active download credential")
+    if policy.get("callback_signing_key") not in (None, signing_key):
+        raise ValueError("Rehearsal signing key differs from the credential's configured key")
+    urls = policy.setdefault("callback_urls", [])
+    if callback_url not in urls:
+        urls.append(callback_url)
+    policy["callback_signing_key"] = signing_key
+    return json.dumps(policies, ensure_ascii=False).encode("utf-8")
+
+
+def manage_rehearsal(args):
+    command, stage, *rest = args
+    if stage not in REHEARSAL_KEYS or len(rest) != (2 if command == "rehearsal-policy" else 0):
+        raise SystemExit("Expected rehearsal-deploy|rehearsal-cleanup <staging|production> "
+                         "or rehearsal-policy <staging|production> <key-label> <output-file>")
+    config = tomllib.loads(Path("workers/api/wrangler.toml").read_text())
+    prefix = config["env"]["test-site"]["name"] + "-"
+    key = REHEARSAL_KEYS[stage]
+    if command == "rehearsal-cleanup":
+        cf = Cloudflare(required("CLOUDFLARE_API_TOKEN"), required("CLOUDFLARE_ACCOUNT_ID"))
+        raise SystemExit(delete_site(cf, prefix, key, include_databases=False))
+
+    site = prefix + key
+    subdomain = required("WORKERS_DEV_SUBDOMAIN")
+    signing_key = required("CALLBACK_SIGNING_KEY")
+    if not API_KEY.fullmatch(signing_key):
+        raise SystemExit("CALLBACK_SIGNING_KEY must be 32-256 URL-safe characters")
+    if command == "rehearsal-policy":
+        label, output = rest
+        _, base = rehearsal_endpoint(site, subdomain)
+        try:
+            policy = rehearsal_policy(required("KEY_POLICIES").encode(), label, f"{base}/callback", signing_key)
+            with os.fdopen(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+                file.write(policy)
+        except (ValueError, OSError):
+            raise SystemExit("Could not prepare the rehearsal allowlist from the supplied policy, key and output path") from None
+        print(f"Prepared {stage} allowlist entry for {base}/callback")
+        return
+
+    receipt_key = required("RECEIPT_KEY")
+    sha = required("GITHUB_SHA")
+    if not API_KEY.fullmatch(receipt_key) or receipt_key == signing_key:
+        raise SystemExit("RECEIPT_KEY must be a separate 32-256 character URL-safe key")
+    if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise SystemExit("Rehearsal receiver deploy requires a full commit SHA")
+    deploy_rehearsal_receiver(site, subdomain, config["compatibility_date"], {
+        "CALLBACK_SIGNING_KEY": signing_key, "RECEIPT_KEY": receipt_key,
+    }, sha)
+
+
 def test_site_contract(config, base_url, owner, sha):
     """Set policy only on an existing keyed test site with the requested build."""
     api = job_contract.Client(base_url)
@@ -655,6 +747,10 @@ def test_site_contract(config, base_url, owner, sha):
     }, {"CALLBACK_SIGNING_KEY": signing_key, "RECEIPT_KEY": receipt_key}, sha, quiet=True)
     check_test_site_routing(receiver_name, deployed=True)
     job_contract.wait_for_status(receiver, "callback receiver ready", "/ready", receipt_key, 204)
+    rehearsal = deploy_rehearsal_receiver(config["name"].removesuffix("-api"),
+        required("WORKERS_DEV_SUBDOMAIN"), config["compatibility_date"], {
+            "CALLBACK_SIGNING_KEY": signing_key, "RECEIPT_KEY": receipt_key,
+        }, sha)
 
     account = required("CLOUDFLARE_ACCOUNT_ID")
     secret_path = f"/accounts/{account}/workers/scripts/{config['name']}/secrets"
@@ -667,7 +763,7 @@ def test_site_contract(config, base_url, owner, sha):
                 "key_sha256": hashlib.sha256(service_key.encode()).hexdigest(),
                 "scopes": ["catalog", "download"],
                 "max_jobs_in_flight": 1,
-                "callback_urls": [f"{receiver.base}/callback"],
+                "callback_urls": [f"{receiver.base}/callback", f"{rehearsal.base}/callback"],
                 "callback_signing_key": signing_key,
                 "revoked": revoked,
             }}),
@@ -686,7 +782,7 @@ def test_site_contract(config, base_url, owner, sha):
         policy(False)
         job_contract.wait_for_status(api, "test key activated", f"/v1/match?isrc={job_contract.ISRC}",
                                      service_key, 200)
-        job_contract.run(api, owner, service_key, receiver, receipt_key, revoke)
+        job_contract.run(api, owner, service_key, receiver, receipt_key, revoke, rehearsal)
     finally:
         if not revoked:
             revoke()
@@ -765,6 +861,14 @@ def test_site_load(key):
 
 def main():
     args = sys.argv[1:]
+    if args and args[0] in ("rehearsal-deploy", "rehearsal-cleanup", "rehearsal-policy"):
+        if len(args) < 2:
+            raise SystemExit("Specify staging or production for the rehearsal receiver")
+        try:
+            manage_rehearsal(args)
+        except job_contract.ContractError as exc:
+            raise SystemExit(f"Rehearsal receiver check failed: {exc}") from None
+        return
     if len(args) == 2 and args[0] == "test-site-load":
         test_site_load(args[1])
         return
