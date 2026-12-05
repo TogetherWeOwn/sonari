@@ -127,6 +127,30 @@ def request_id(response):
     return value if isinstance(value, str) and REQUEST_ID.fullmatch(value) else None
 
 
+CANARY_CHECKS = {"health", "bad_key", "canary_key", "catalog_search", "job_status", "signed_object_head"}
+
+
+def smoke_canary(base_url, owner, sha):
+    status, report = request(base_url, "/v1/ops/smoke-canary", owner, method="POST")
+    checks = report.get("checks")
+    passed = set()
+    if isinstance(checks, list):
+        for check in checks:
+            if isinstance(check, dict) and check.get("ok") is True:
+                name = check.get("name")
+                if isinstance(name, str):
+                    passed.add(name)
+    if (
+        status != 200
+        or report.get("ok") is not True
+        or report.get("version") != sha
+        or passed != CANARY_CHECKS
+    ):
+        missing = ", ".join(sorted(CANARY_CHECKS - passed))
+        raise SystemExit(f"Smoke canary failed (HTTP {status}, checks missing or failed: {missing})")
+    print(f"Smoke canary passed on {sha}: {', '.join(sorted(passed))}")
+
+
 MISSING = object()
 
 
@@ -687,6 +711,7 @@ def main():
             print(f"{base_url} {sha} health=200 search=200 items={count} anonymous=401 unknown_key=401")
             return
         smoke(base_url, secrets["OWNER_API_KEY"], sha)
+        smoke_canary(base_url, secrets["OWNER_API_KEY"], sha)
     except SmokeUnreachable:
         raise SystemExit(f"Smoke request to {base_url} failed") from None
     # Post-quantum readiness is reported, not gated: Cloudflare owns both TLS stacks and

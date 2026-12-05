@@ -26,6 +26,7 @@ pub enum Route<'a> {
     Resolve,
     SessionStatus,
     TlsTrace,
+    Canary,
     Meta(Endpoint<'a>),
     Match,
     KeySelf,
@@ -74,6 +75,7 @@ routes! {
     ["keys", "self"] => Self::KeySelf,
     ["keys", "usage"] => Self::KeyUsage,
     ["session", "status"] => Self::SessionStatus,
+    ["ops", "smoke-canary"] => Self::Canary,
     ["ops", "tls"] => Self::TlsTrace,
     ["artists", id, "albums"] => Self::ArtistReleases(id),
     ["artists", id, "page"] => Self::Meta(Endpoint::ArtistPage(id)),
@@ -122,6 +124,7 @@ impl<'a> Route<'a> {
             Self::Resolve => "/v1/resolve",
             Self::SessionStatus => "/v1/session/status",
             Self::TlsTrace => "/v1/ops/tls",
+            Self::Canary => "/v1/ops/smoke-canary",
             Self::Meta(endpoint) => endpoint.name(),
             Self::Match => "/v1/match",
             Self::KeySelf => "/v1/keys/self",
@@ -136,7 +139,7 @@ impl<'a> Route<'a> {
 
     pub fn access(self) -> Access {
         match self {
-            Self::SessionStatus | Self::TlsTrace | Self::KeyUsage => Access::Owner,
+            Self::SessionStatus | Self::TlsTrace | Self::KeyUsage | Self::Canary => Access::Owner,
             Self::OpenApi | Self::KeySelf => Access::AnyKey,
             Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
             Self::TrackFile(_)
@@ -152,7 +155,7 @@ impl<'a> Route<'a> {
 
     pub fn method(self) -> &'static str {
         match self {
-            Self::Jobs | Self::JobRedeliver(_) => "POST",
+            Self::Jobs | Self::JobRedeliver(_) | Self::Canary => "POST",
             _ => "GET",
         }
     }
@@ -249,6 +252,7 @@ impl<'a> Route<'a> {
             | Self::OpenApi
             | Self::SessionStatus
             | Self::TlsTrace
+            | Self::Canary
             | Self::TrackFile(_)
             | Self::Match
             | Self::TrackDownload(_)
