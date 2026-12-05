@@ -37,6 +37,62 @@ so the older code is deployed with current secrets. A Cloudflare version rollbac
 old bindings. Include the active callback signing secret in the protected callback policy
 when reverting to code that reads the policy for signing.
 
+## Service-key revocation and replacement
+
+1. As the current owner, call `GET /v1/keys` and find the service label and its
+   credential `id`. Call `DELETE /v1/keys/{id}` with the owner key. Expect `204`.
+   Immediately try the revoked key on `GET /v1/keys/self`. Expect `401 unauthorized`
+   on the first request after deletion and `200` with the owner key. The registry
+   applies the revocation to subsequent authentication across locations before any
+   redeploy. Pending callbacks check the creating credential again before sending.
+2. Update the protected `KEY_POLICIES` candidate for the service label. Set
+   `"revoked": true` to retain the entry and its revoked status in usage readback,
+   or remove the entry to remove it from usage readback. Preserve unrelated
+   entries and callback settings. Use `{}` only when clearing the entire policy.
+3. Store the reviewed candidate and its matching hash as environment secrets in
+   `production`. GitHub CLI strips trailing CR and LF when reading a secret from
+   stdin. Normalize those bytes before hashing, then upload that exact file and
+   its lowercase SHA-256. Keep the candidate and temporary files private.
+
+   ```bash
+   (
+     set -euo pipefail
+     umask 077
+     policy_bytes=$(mktemp)
+     trap 'rm -f -- "$policy_bytes"' EXIT
+     python3 -c 'from pathlib import Path; import sys; sys.stdout.buffer.write(Path(sys.argv[1]).read_bytes().rstrip(b"\r\n"))' \
+       "$reviewed_policy_file" > "$policy_bytes"
+     policy_pin=$(sha256sum < "$policy_bytes")
+     gh secret set KEY_POLICIES -R TogetherWeOwn/sonari -e production < "$policy_bytes"
+     printf '%s' "${policy_pin%% *}" |
+       gh secret set REVIEWED_KEY_POLICIES_SHA256 -R TogetherWeOwn/sonari -e production
+   )
+   ```
+
+4. Follow the production release gate. Dispatch the protected `ci.yml` workflow
+   from `main` with the full `REVIEWED_DEPLOY_SHA` and the successful main push
+   or staging dispatch run ID that staged that exact SHA.
+
+   ```bash
+   gh workflow run ci.yml -R TogetherWeOwn/sonari --ref main \
+     -f staged_run_id="$staged_run_id" -f deploy_sha="$reviewed_deploy_sha"
+   ```
+
+5. In **Deploy reviewed Worker to production**, verify both `Production key policy
+   matches its reviewed pin.` and `Production key usage matches the reviewed policy.`
+   The workflow checks the pin before uploading and validates the effective labels,
+   scopes, job caps and revocation state against `GET /v1/keys/usage` afterward.
+   Confirm the old key still returns `401` and the owner still returns `200`. Record
+   the deploy run URL and request IDs, then remove the retired bearer from the
+   caller's secret stores.
+
+For replacement, generate a fresh random bearer and assign its SHA-256 to
+`key_sha256` under the same label. Set `revoked` to `false` for the new entry.
+Registry revocation is tied to the old credential ID. Preserve the intended scopes
+and job cap, confirm the callback signing settings with the receiver, and repeat
+the policy pin, protected deploy and readback. Verify the replacement returns `200`
+and the old key still returns `401` before switching the caller to the fresh bearer.
+
 ## Callback signing secrets
 
 Call `POST /v1/keys/callback/rotate` with a fresh `Idempotency-Key` as above and
