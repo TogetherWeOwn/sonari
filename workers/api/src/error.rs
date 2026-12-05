@@ -139,6 +139,10 @@ impl ApiError {
         self.status
     }
 
+    pub(crate) fn retryable(&self) -> bool {
+        self.retryable
+    }
+
     pub(crate) fn retry_after(&self) -> Option<u64> {
         self.retry_after
     }
@@ -173,7 +177,7 @@ impl ApiError {
             "error": {
                 "code": self.code,
                 "message": self.message,
-                "retryable": self.retryable,
+                "retryable": self.retryable(),
                 "request_id": request_id,
             }
         })
