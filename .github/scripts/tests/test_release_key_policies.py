@@ -63,6 +63,10 @@ class ReleaseKeyPoliciesTest(unittest.TestCase):
             "revoked": (("download",), 1, True),
             reader_label: (("catalog",), 0, False),
         })
+        for configured, effective in ((8, 8), (0, 0)):
+            policies["active"]["max_jobs_in_flight"] = configured
+            self.assertEqual(guard.expected_keys(policies, OWNER, "")["active"],
+                             (("catalog", "download"), effective, False))
         policies["revoked"]["revoked"] = False
         self.assertEqual(guard.expected_keys(policies, OWNER, "")["active"], (("catalog",), 0, False))
 
