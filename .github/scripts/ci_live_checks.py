@@ -53,7 +53,7 @@ def needs_live_checks(before, head):
     if changed and changed <= DEPENDENCY_PATHS:
         return False
     # This host monitor reads Cloudflare telemetry. It never ships in the Worker.
-    if changed & LAUNCH_ALERT_PATHS and changed <= LAUNCH_ALERT_PATHS | LIVE_CHECK_SUPPORT_PATHS:
+    if changed and changed <= LAUNCH_ALERT_PATHS:
         return False
 
     # Reviewed fixture, dependency, audit and release workflow changes can opt
@@ -62,6 +62,11 @@ def needs_live_checks(before, head):
         prefix = "ci: "
     elif ".github/scripts/load_test.py" in changed and changed <= FIXTURE_LOAD_PATHS:
         prefix = "test: "
+    elif (
+        changed & LAUNCH_ALERT_PATHS
+        and changed <= LAUNCH_ALERT_PATHS | LIVE_CHECK_SUPPORT_PATHS | {"AGENTS.md"}
+    ):
+        prefix = "feat(ops): "
     elif not changed.isdisjoint(DEPENDENCY_PATHS):
         prefix = "chore(deps): "
     elif (
