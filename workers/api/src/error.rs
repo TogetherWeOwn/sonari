@@ -77,6 +77,7 @@ errors! {
     INVALID_TRACK_IDS => (400, "invalid_track_ids", false, "Supply one to 200 distinct positive track IDs in an array on album jobs only."),
     INVALID_PAGINATION => (400, "invalid_pagination", false, "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed."),
     INVALID_QUALITY => (400, "invalid_quality", false, "The requested quality must be one of 27, 7, 6 or 5."),
+    INVALID_RELEASE_TYPE => (400, "invalid_release_type", false, "The release type filter is not a category the catalog lists for artist releases."),
     INVALID_REQUEST_URL => (400, "invalid_request_url", false, "The Worker could not parse the request URL."),
     INVALID_SEARCH_QUERY => (400, "invalid_search_query", false, "A search term is missing, blank or exceeds the endpoint's length limit."),
     INVALID_SEARCH_TYPE => (400, "invalid_search_type", false, "The requested search result type is not supported."),

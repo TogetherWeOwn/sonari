@@ -499,7 +499,7 @@ pub(crate) fn cache_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{Access, Route, Url};
+    use super::{Access, CatalogRequest, Route, Url};
 
     const CALLER: [u8; 32] = [1; 32];
 
@@ -550,6 +550,37 @@ mod tests {
             assert_eq!(
                 error.map(|e| (e.status(), e.code())),
                 Some((400, "invalid_featured_type")),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn artist_releases_keep_the_release_type_for_the_category_check() {
+        let request = |path: &str| {
+            let url = Url::parse(&format!("https://example.test{path}")).unwrap();
+            Route::from_path(url.path()).catalog_request(&url)
+        };
+        for kind in ["album", "epSingle", "bogus"] {
+            let Ok(CatalogRequest::Upstream(call, _)) =
+                request(&format!("/v1/artists/7/albums?release_type={kind}"))
+            else {
+                panic!("{kind}");
+            };
+            assert_eq!(
+                call.args.get("release_type").map(String::as_str),
+                Some(kind)
+            );
+        }
+        let Ok(CatalogRequest::Upstream(call, _)) = request("/v1/artists/7/albums") else {
+            panic!("no filter");
+        };
+        assert!(!call.args.contains_key("release_type"));
+        for kind in ["a%2Fb", "", "x%20y"] {
+            let error = request(&format!("/v1/artists/7/albums?release_type={kind}")).err();
+            assert_eq!(
+                error.map(|e| (e.status(), e.code())),
+                Some((400, "invalid_identifier")),
                 "{kind}"
             );
         }
