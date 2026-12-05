@@ -79,6 +79,15 @@ impl Rewriter {
         matches!(self.state, State::Audio)
     }
 
+    /// Like [`push`](Self::push) for an owned chunk. Audio frames pass through unchanged, so
+    /// the chunk itself is the output and nothing is copied.
+    pub(super) fn push_owned(&mut self, input: Vec<u8>) -> Result<Vec<u8>, TagError> {
+        if matches!(self.state, State::Audio) {
+            return Ok(input);
+        }
+        self.push(&input)
+    }
+
     pub(super) fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>, TagError> {
         let mut out = Vec::new();
         while !input.is_empty() {

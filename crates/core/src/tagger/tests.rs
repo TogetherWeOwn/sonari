@@ -547,3 +547,28 @@ fn skips_unusable_replaygain_and_blank_work() {
         }
     }
 }
+
+#[test]
+fn owned_chunks_tag_like_borrowed_chunks_and_audio_is_not_copied() {
+    for size in [1, 7, 4096, INPUT_FLAC.len()] {
+        for audio in [INPUT_FLAC, INPUT_MP3] {
+            let mut borrowed = Tagger::new(tags());
+            let mut owned = Tagger::new(tags());
+            let (mut expected, mut actual) = (Vec::new(), Vec::new());
+            for chunk in audio.chunks(size) {
+                expected.extend(borrowed.push(chunk).unwrap());
+                actual.extend(owned.push_owned(chunk.to_vec()).unwrap());
+            }
+            expected.extend(borrowed.finish().unwrap());
+            actual.extend(owned.finish().unwrap());
+            assert_eq!(actual, expected, "chunk size {size}");
+        }
+    }
+    let mut tagger = Tagger::new(tags());
+    tagger.push_owned(INPUT_FLAC.to_vec()).unwrap();
+    let chunk = vec![0x5A; 4096];
+    let address = chunk.as_ptr();
+    let out = tagger.push_owned(chunk).unwrap();
+    assert_eq!(out.as_ptr(), address);
+    assert_eq!(out.len(), 4096);
+}

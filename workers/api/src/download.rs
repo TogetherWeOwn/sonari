@@ -477,7 +477,7 @@ where
             break format;
         }
         match source.next().await {
-            Some(Ok(chunk)) => head.extend(tagger.push(&chunk).map_err(|_| unsupported())?),
+            Some(Ok(chunk)) => head.extend(tagger.push_owned(chunk).map_err(|_| unsupported())?),
             Some(Err(_)) => return Err(file_unavailable()),
             None => return Err(unsupported()),
         }
@@ -486,7 +486,7 @@ where
         let (mut source, mut tagger) = state?;
         loop {
             match source.next().await {
-                Some(Ok(chunk)) => match tagger.push(&chunk) {
+                Some(Ok(chunk)) => match tagger.push_owned(chunk) {
                     Ok(bytes) if bytes.is_empty() => continue,
                     Ok(bytes) => return Some((Ok(bytes), Some((source, tagger)))),
                     Err(error) => return Some((Err(stream_error(error)), None)),
