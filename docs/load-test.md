@@ -6,9 +6,9 @@ runs the load, and uploads a JSON report and inventory readback. The cleanup ste
 runs after success or failure. The daily test-site sweep also covers interrupted
 runs.
 
-The test-sites API token needs Workers Observability Read for the telemetry
-queries. A separate account-scoped token can be supplied as
-`LOAD_OBSERVABILITY_TOKEN` in the same GitHub environment.
+The telemetry queries use `LOAD_OBSERVABILITY_TOKEN`, an account-scoped Workers
+Observability Read token in the `test-sites` GitHub environment. The runner
+falls back to the deploy token when the deploy token has that permission.
 
 The fixture build generates synthetic catalog, session, and FLAC replies at
 the Worker fetch boundary. It uses three disposable API keys with job caps of
@@ -23,7 +23,15 @@ simultaneous search and match requests, and waits for the request-rate window
 to clear before submitting 20 concurrent albums in its first job wave.
 Across five waves it requires 20 successful albums and 60 stored tracks,
 checking per-key quota responses and job lifetimes. It fires concurrent status
-polls, lists the files, and issues 60 signed file HEADs. A separate hot-key burst
-checks request-rate 429s. The report distinguishes Cloudflare CPU from
-client-observed wall time and records queue retries, batch sizes, and session
-cache write errors. The test measures concurrent load with an active session.
+polls, lists the files, and issues 60 signed file HEADs. After a fresh rate
+window, the runner sends up to six batches of 24 hot-key requests two seconds
+apart, with one control request on a second key per batch. It requires a
+request-rate 429 with `Retry-After: 60` for the hot key and a 200 for each
+control request. Cloudflare updates its per-location counters asynchronously,
+so the probe checks for throttling across batches. The job quota checks still
+require exact admission caps and a distinct `jobs_in_flight_limit` 429.
+
+The telemetry report gives Cloudflare CPU for public HTTP requests and queue
+invocations. Client wall time includes network and queue waits. Queue telemetry
+records batch size and pacing retries, and session telemetry counts fixture
+logins and KV write errors. The synthetic session is warmed before the job load.

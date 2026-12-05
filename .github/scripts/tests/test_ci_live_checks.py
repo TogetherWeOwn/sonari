@@ -8,6 +8,25 @@ import ci_live_checks
 
 
 class LiveChecksTest(unittest.TestCase):
+    def test_fixture_load_skip_requires_marker_and_fixture_only_files(self):
+        paths = (
+            ".github/scripts/load_test.py\0.github/scripts/tests/test_load_test.py\0"
+            ".github/scripts/ci_live_checks.py\0.github/scripts/tests/test_ci_live_checks.py\0"
+            "docs/load-test.md\0"
+        )
+        marker = "test: verify fixture load [skip live qobuz]"
+        for changes, history, subject, expected in (
+            (paths, "head base", marker, False),
+            (paths, "head base", "test: verify fixture load", True),
+            (paths, "head parent", marker, True),
+            (paths + "workers/api/src/lib.rs\0", "head base", marker, True),
+            (paths + ".github/scripts/deploy-worker.py\0", "head base", marker, True),
+            ("docs/load-test.md\0", "head base", marker, True),
+        ):
+            with self.subTest(changes=changes, history=history, subject=subject):
+                with patch.object(ci_live_checks, "git", side_effect=[changes, history, subject]):
+                    self.assertEqual(ci_live_checks.needs_live_checks("base", "head"), expected)
+
     def test_dependency_files_skip_live_checks(self):
         for paths in ("Cargo.lock\0", "crates/core/Cargo.toml\0Cargo.lock\0"):
             with self.subTest(paths=paths), patch.object(ci_live_checks, "git", return_value=paths):

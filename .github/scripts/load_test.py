@@ -240,18 +240,31 @@ def files_burst(client, terminal):
 
 
 def rate_burst(client):
-    # This binding uses distributed, permissive counters. Check that the hot key
-    # sees real 429s, separate from the exact per-key job admission check.
+    # Cloudflare updates shared counts in the background. Give the counters
+    # time to converge between batches while staying within one rate window.
     nonce = secrets.token_hex(4)
     path = f"/v1/search?type=track&q=rate-{nonce}"
-    replies = simultaneous([(0, path)] * 72, client.request)
-    for reply in replies:
-        if reply.status == 429:
-            reply.check(429, "rate_limit_exceeded")
-        else:
-            reply.check(200)
-    require(any(reply.status == 429 for reply in replies), "Hot key never saw a request-rate 429")
-    return summarize(replies)
+    hot, control = [], []
+    started = time.monotonic()
+    for batch in range(6):
+        if batch:
+            time.sleep(2)
+        if time.monotonic() - started >= 45:
+            break
+        *replies, other_key = simultaneous([(0, path)] * 24 + [(1, path)], client.request)
+        other_key.check(200)
+        control.append(other_key)
+        hot.extend(replies)
+        for reply in replies:
+            if reply.status == 429:
+                reply.check(429, "rate_limit_exceeded")
+                require(reply.headers["retry"] == "60", "Wrong request-rate Retry-After")
+            else:
+                reply.check(200)
+        if any(reply.status == 429 for reply in replies):
+            break
+    return {"hot_key": summarize(hot), "control_key": summarize(control),
+            "batches": len(control), "wall_seconds": round(time.monotonic() - started, 2)}
 
 
 def run(client, sha, report):
@@ -291,7 +304,10 @@ def run(client, sha, report):
     # Give the file burst a fresh rate-limit window, independent of status polls.
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["files"] = files_burst(client, terminal)
+    time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["minute_rate_burst"] = rate_burst(client)
+    require(report["minute_rate_burst"]["hot_key"]["http"].get(429, 0) > 0,
+            "Hot key never saw a request-rate 429")
     report["wall_seconds"] = round(time.monotonic() - started, 2)
 
 
@@ -319,8 +335,13 @@ def telemetry(account, token, script, start, end, cpulimit, track_count):
 
     def cpu(handler):
         field = "cpu_time_ms"
-        rows = aggregate([where("cloudflare.handler_type", handler),
-                          {"key": field, "type": "number", "operation": "exists"}],
+        filters = [where("cloudflare.handler_type", handler),
+                   {"key": field, "type": "number", "operation": "exists"}]
+        if handler == "fetch":
+            # The ledger's internal /command fetch spans share this script name.
+            filters.append({"key": "url.path", "type": "string", "operation": "regex",
+                            "value": "^/(health$|v1/)"})
+        rows = aggregate(filters,
                          [{"operator": op, "key": field, "keyType": "number"}
                           for op in ("median", "p95")])
         p50, p95 = (rows.get(f"{op}({field})", {}) for op in ("median", "p95"))
