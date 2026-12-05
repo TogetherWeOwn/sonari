@@ -8,18 +8,17 @@ use futures_util::{future, stream, Stream, StreamExt};
 use worker::js_sys::Uint8Array;
 use worker::wasm_bindgen::JsCast;
 use worker::{
-    AbortSignal, Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody,
-    Url,
+    AbortController, AbortSignal, Delay, Env, Fetch, Headers, Request, RequestInit, Response,
+    ResponseBody, Url,
 };
 
 use crate::jobs::CoverCache;
 use crate::routes::{Call, Query};
-use crate::{now_ms, send_upstream, track_file, upstream_body, ApiError, RequestLog};
+use crate::{now_ms, track_file, upstream, upstream_body, ApiError, RequestLog};
 
-/// How long the file host may take to start answering.
+/// Bound the file fetch well within the account transfer lease, including its body.
 const FILE_HEADERS_TIMEOUT_MS: u64 = 30_000;
-/// Leave time for the queue consumer to record a timeout before the invocation deadline.
-const JOB_FILE_TIMEOUT_MS: u32 = 8 * 60 * 1_000;
+const FILE_TIMEOUT_MS: u32 = 600_000;
 
 pub(crate) async fn route(
     env: &Env,
@@ -70,6 +69,7 @@ pub(crate) struct TaggedFile<S> {
     pub track: Track,
     pub format: Format,
     pub format_id: u8,
+    pub tags_complete: bool,
     pub body: S,
 }
 
@@ -81,61 +81,70 @@ pub(crate) async fn tagged(
     quality: u8,
     query: &Query,
     request_id: Option<&str>,
-    mut cache: Option<&mut CoverCache<'_>>,
+    cache: Option<&mut CoverCache<'_>>,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
     let queued = cache.is_some();
-    let id = track_id.to_string();
-    let (file, metadata) = future::join(
-        track_file::resolve(env, track_id, quality, request_id),
-        metadata(env, &id, query),
-    )
-    .await;
-    let (file, (track, mut tags)) = (file?, metadata?);
-    for raw in cover_urls(&track, None) {
-        let Ok(url) = Url::parse(&raw) else { continue };
-        if url.scheme() != "https" {
-            continue;
-        }
-        tags.cover = match &mut cache {
-            Some(cache) => cache.picture(&url).await,
-            None => fetch_cover(&url).await,
-        };
-        if tags.cover.is_some() {
-            break;
-        }
-    }
-    let source = open_file(file.url.expose(), queued).await?;
+    let (track, tags, tags_complete) =
+        prepare_tags(env, &track_id.to_string(), query, cache).await?;
+    let file = track_file::resolve(env, track_id, quality, request_id).await?;
+    let source = open_file(env, file.url.expose(), queued).await?;
     let (format, body) = start(source, tags).await?;
     Ok(TaggedFile {
         track,
         format,
         format_id: file.format_id,
+        tags_complete,
         body,
     })
 }
 
-async fn metadata(env: &Env, id: &str, query: &Query) -> Result<(Track, Tags), ApiError> {
+/// Prepare tags independently of the audio so a job can repair them from its R2 copy.
+pub(crate) async fn prepare_tags(
+    env: &Env,
+    id: &str,
+    query: &Query,
+    mut cache: Option<&mut CoverCache<'_>>,
+) -> Result<(Track, Tags, bool), ApiError> {
     let body = upstream_body(env, &Call::entity(Kind::Track, id, query)?).await?;
     let track: Track = serde_json::from_str(&body).map_err(|_| ApiError::UPSTREAM)?;
     // The embedded album has no track list; fetch it only when per-disc totals need it.
-    let album = match track.album.as_deref() {
-        Some(album) if album.media_count.unwrap_or(1) > 1 => {
-            let call = Call::entity(Kind::Album, &album.id.to_string(), query)?;
-            upstream_body(env, &call)
-                .await
-                .ok()
-                .and_then(|body| serde_json::from_str::<Album>(&body).ok())
-        }
-        _ => None,
+    let needs_disc_total = track
+        .album
+        .as_deref()
+        .filter(|album| album.media_count.unwrap_or(1) > 1);
+    let album = if let Some(album) = needs_disc_total {
+        let call = Call::entity(Kind::Album, &album.id.to_string(), query)?;
+        upstream_body(env, &call)
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_str::<Album>(&body).ok())
+    } else {
+        None
     };
-    let tags = track_tags(&track, album.as_ref());
-    Ok((track, tags))
+    let mut tags = track_tags(&track, album.as_ref());
+    let mut cover_expected = false;
+    for raw in cover_urls(&track, album.as_ref()) {
+        let Ok(url) = Url::parse(&raw) else { continue };
+        if url.scheme() != "https" {
+            continue;
+        }
+        cover_expected = true;
+        tags.cover = match &mut cache {
+            Some(cache) => cache.picture(&url).await,
+            None => fetch_cover(env, &url).await,
+        };
+        if tags.cover.is_some() {
+            break;
+        }
+    }
+    let complete = (needs_disc_total.is_none() || tags.track_total.is_some())
+        && (!cover_expected || tags.cover.is_some());
+    Ok((track, tags, complete))
 }
 
 /// Fetch one cover candidate, keeping only a complete body small enough for a tag.
-pub(crate) async fn fetch_cover(url: &Url) -> Option<Picture> {
-    let request = Request::new(url.as_str(), Method::Get).ok()?;
-    let response = send_upstream(request).await.ok()?;
+pub(crate) async fn fetch_cover(env: &Env, url: &Url) -> Option<Picture> {
+    let response = upstream::get(env, url, Headers::new()).await.ok()?;
     if response.status_code() != 200
         || declared_length(&response).is_some_and(|length| length > MAX_PICTURE_BYTES as u64)
     {
@@ -153,6 +162,7 @@ pub(crate) async fn fetch_cover(url: &Url) -> Option<Picture> {
 }
 
 async fn open_file(
+    env: &Env,
     url: &str,
     queued: bool,
 ) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
@@ -165,15 +175,15 @@ async fn open_file(
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
     let fetch = Fetch::Request(request);
+    upstream::permit(env).await?;
+    let controller = AbortController::default();
+    let signals = worker::js_sys::Array::new();
+    signals.push(&*controller.signal());
+    signals.push(&web_sys::AbortSignal::timeout_with_u32(FILE_TIMEOUT_MS));
+    let signal = AbortSignal::from(web_sys::AbortSignal::any(&signals));
+    let guard = AbortFile(Some(controller));
     crate::cost::upstream();
-    let signal = queued
-        .then(|| AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(JOB_FILE_TIMEOUT_MS)));
-    let send = std::pin::pin!(async {
-        match &signal {
-            Some(signal) => fetch.send_with_signal(signal).await,
-            None => fetch.send().await,
-        }
-    });
+    let send = std::pin::pin!(fetch.send_with_signal(&signal));
     let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_millis(
         FILE_HEADERS_TIMEOUT_MS
     )));
@@ -182,16 +192,30 @@ async fn open_file(
         future::Either::Right(_) if queued => return Err(ApiError::new(502, "upstream_timeout")),
         _ => return Err(file_unavailable()),
     };
+    upstream::observe(env, &response).await?;
     match response.status_code() {
         200 => {}
         408 if queued => return Err(ApiError::new(502, "upstream_timeout")),
-        429 if queued => return Err(ApiError::new(503, "upstream_rate_limited")),
         404 | 410 if queued => return Err(ApiError::NOT_FOUND),
         _ => return Err(file_unavailable()),
     }
     let expected = declared_length(&response);
     let body = body_stream(&response).map_err(|_| file_unavailable())?;
-    Ok(Box::pin(checked(body, expected)))
+    Ok(Box::pin(checked(body, expected).map(move |chunk| {
+        // Keep the abort guard alive until the stream ends or the client drops it.
+        let _guard = &guard;
+        chunk
+    })))
+}
+
+struct AbortFile(Option<AbortController>);
+
+impl Drop for AbortFile {
+    fn drop(&mut self) {
+        if let Some(controller) = self.0.take() {
+            controller.abort();
+        }
+    }
 }
 
 /// Passes `source` through, releasing `slot` once it ends or fails.
@@ -311,7 +335,7 @@ fn file_unavailable() -> ApiError {
 
 /// Reads until the format is known, so a bad file fails with a status instead of a cut stream.
 /// Returns the format and the tagged body (header bytes first, then the rest of `source`).
-async fn start<S>(
+pub(crate) async fn start<S>(
     mut source: S,
     tags: Tags,
 ) -> Result<(Format, impl Stream<Item = worker::Result<Vec<u8>>>), ApiError>

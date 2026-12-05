@@ -1,8 +1,8 @@
 //! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
 
 use catalog_core::jobs::{
-    callback_signature, object_key, AssetKind, Outcome, Policies, R2Usage, StoredFile,
-    UploadCheckpoint,
+    callback_signature, object_key, track_retry_delay, AssetKind, Outcome, Policies, R2Usage,
+    StoredFile,
 };
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -13,10 +13,10 @@ use worker::{
     Method, QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
-use super::ledger::{self, Acquired, CallbackReply, Checkpointed, Claimed, Command, Notify};
-use super::source::{Chunks, SourceError, TaggedSource, TrackRequest, TrackSource};
-use super::{storage, CoverCache};
-use crate::now_ms;
+use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, Notify};
+use super::source::{Chunks, SourceError, TaggedSource, TrackSource};
+use super::{audio, storage, CoverCache};
+use crate::{now_ms, upstream};
 
 const ASSET_ATTEMPTS: u32 = 3;
 const PDF: &str = "application/pdf";
@@ -70,11 +70,18 @@ async fn handle(message: &Message<Task>, env: &Env) -> Next {
 }
 
 pub(crate) fn max_concurrency(env: &Env) -> u32 {
-    env.var("QOBUZ_MAX_CONCURRENCY")
+    let value = env
+        .var("QOBUZ_MAX_CONCURRENCY")
         .ok()
-        .and_then(|value| value.to_string().trim().parse().ok())
-        .unwrap_or(4u32)
-        .clamp(1, 16)
+        .map(|value| value.to_string());
+    concurrency(value.as_deref())
+}
+
+fn concurrency(value: Option<&str>) -> u32 {
+    value
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 2)
 }
 
 async fn run_track(
@@ -97,6 +104,9 @@ async fn run_track(
         Ok(acquired) => acquired,
         Err(_) => return Next::Retry(30),
     };
+    if acquired.notify {
+        enqueue_callback(env, id).await;
+    }
     if acquired.skip {
         return Next::Ack;
     }
@@ -104,98 +114,43 @@ async fn run_track(
         return Next::Retry(delay);
     }
     let (Some(token), Some(job)) = (acquired.token, acquired.job) else {
-        // Wait for a slot, backing off as the wait grows.
-        return Next::Retry(attempts.saturating_mul(10).clamp(10, 300));
+        // Queue redelivery exhaustion is handled by the transport DLQ and the job sweep.
+        return Next::Retry(attempts.saturating_mul(2).clamp(2, 60));
     };
     let Some(task) = job.tracks.get(index) else {
         return Next::Ack;
     };
     let started = now_ms();
     let mut usage = R2Usage::default();
-    let mut resumed = false;
-    let result = async {
-        let bucket = env
-            .bucket("DOWNLOADS")
-            .map_err(|_| SourceError::retryable("storage_unavailable"))?;
-        if let Some(upload) = &task.upload {
-            usage.class_b += 1;
-            let object = bucket
-                .head(object_key(&job.id, &upload.file.name))
-                .await
-                .map_err(|_| SourceError::retryable("storage_error"))?;
-            if object.is_some_and(|object| upload.matches(object.size(), &object.etag())) {
-                resumed = true;
-                return Ok(upload.file.clone());
-            }
-        }
-        let track = source
-            .open(
-                env,
-                TrackRequest {
-                    track_id: &task.track_id,
-                    quality: job.quality,
-                },
-                &mut CoverCache::new(env, &bucket, &job.id, Some(index), &mut usage),
-            )
-            .await?;
-        // A previous upload may still complete after losing its lease. A replacement gets
-        // a different key, so late completion cannot overwrite the replacement's bytes.
-        let stem = match task.upload {
-            Some(_) => format!("{}-{token}", task.stem),
-            None => task.stem.clone(),
-        };
-        let name = format!("{stem}.{}", track.format.extension());
-        let content_type = track.format.mime();
-        let mut file = StoredFile {
-            name,
-            bytes: 0,
-            content_type: content_type.to_owned(),
-            format_id: Some(track.format_id),
-        };
-        let key = object_key(&job.id, &file.name);
-        file.bytes = storage::upload_with_checkpoint(
-            &bucket,
-            &key,
-            content_type,
-            track.body,
-            &mut usage,
-            async |bytes, etag| {
-                let mut file = file.clone();
-                file.bytes = bytes;
-                let result = ledger::call::<Checkpointed>(
-                    env,
-                    &Command::Checkpoint {
-                        id: id.to_owned(),
-                        track: index,
-                        token,
-                        upload: UploadCheckpoint { file, etag },
-                    },
-                )
-                .await
-                .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
-                if !result.saved {
-                    return Err(SourceError::retryable("transfer_lease_lost"));
-                }
-                Ok(())
-            },
-        )
-        .await?;
-        Ok::<_, SourceError>(file)
-    }
+    let result = audio::store_track(
+        env,
+        source,
+        &job,
+        index,
+        token,
+        acquired.recover_only,
+        &mut usage,
+    )
     .await;
     crate::cost::r2(usage);
-    let (outcome, bytes, error) = match result {
-        Ok(file) => {
+    let (outcome, bytes, error, resumed) = match result {
+        Ok((file, resumed)) => {
             let bytes = file.bytes;
-            (Outcome::Stored(file), bytes, None)
+            (Outcome::Stored(file), bytes, None, resumed)
         }
         Err(error) => (
             Outcome::Failed {
                 error: error.code.to_owned(),
                 retryable: error.retryable,
+                retry_delay: track_retry_delay(
+                    task.attempts,
+                    worker::js_sys::Math::random(),
+                    error.retry_after,
+                ),
             },
             0,
             Some(error.code),
+            false,
         ),
     };
     console_log!(
@@ -222,6 +177,10 @@ async fn finish_track(
     outcome: Outcome,
     usage: R2Usage,
 ) -> Next {
+    let retry_delay = match &outcome {
+        Outcome::Failed { retry_delay, .. } => *retry_delay,
+        Outcome::Stored(_) => 0,
+    };
     let completion: catalog_core::jobs::Completion = match ledger::call(
         env,
         &Command::Complete {
@@ -241,10 +200,14 @@ async fn finish_track(
     if completion.notify {
         enqueue_callback(env, id).await;
     }
-    completion.retry_after.map_or(Next::Ack, Next::Retry)
+    if completion.retry {
+        Next::Retry(retry_delay)
+    } else {
+        Next::Ack
+    }
 }
 
-async fn enqueue_callback(env: &Env, id: &str) {
+pub(super) async fn enqueue_callback(env: &Env, id: &str) {
     let sent = match env.queue("JOBS") {
         Ok(queue) => queue
             .send(Task::Callback { job: id.to_owned() })
@@ -284,7 +247,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
     };
     let mut usage = R2Usage::default();
     let mut results = Vec::with_capacity(job.assets.len());
-    let mut retry = false;
+    let mut retry = None;
     for asset in &job.assets {
         if asset.state.terminal() {
             results.push(Err("already_recorded".to_owned()));
@@ -295,6 +258,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
             AssetKind::Cover => {
                 let content_type = "image/jpeg";
                 let body = fetch_job_cover(
+                    env,
                     &asset.source,
                     &mut CoverCache::new(env, &bucket, id, None, &mut usage),
                     id,
@@ -309,11 +273,15 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
                 (result, content_type)
             }
             AssetKind::Booklet => (
-                store_booklet(&bucket, &key, &asset.source, &mut usage).await,
+                store_booklet(env, &bucket, &key, &asset.source, &mut usage).await,
                 PDF,
             ),
         };
-        retry |= matches!(&result, Err(error) if error.retryable);
+        if let Err(error) = &result {
+            if error.retryable {
+                retry = Some(retry.unwrap_or(0u32).max(error.retry_after));
+            }
+        }
         results.push(
             result
                 .map(|bytes| StoredFile {
@@ -326,10 +294,14 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
         );
     }
     crate::cost::r2(usage);
-    if retry && attempts < ASSET_ATTEMPTS {
+    if let Some(retry_after) = retry.filter(|_| attempts < ASSET_ATTEMPTS) {
         // Stored objects are overwritten on the next attempt; nothing is recorded yet.
         let _ = ledger::call::<serde_json::Value>(env, &Command::Usage { usage }).await;
-        return Next::Retry(30);
+        return Next::Retry(track_retry_delay(
+            attempts,
+            worker::js_sys::Math::random(),
+            retry_after,
+        ));
     }
     match ledger::call::<Notify>(
         env,
@@ -352,6 +324,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
 }
 
 async fn store_booklet(
+    env: &Env,
     bucket: &Bucket,
     job_key: &str,
     url: &str,
@@ -362,7 +335,7 @@ async fn store_booklet(
         return storage::upload(bucket, job_key, PDF, body, usage).await;
     }
 
-    let bytes = storage::upload(bucket, job_key, PDF, fetch_public(url).await?, usage).await?;
+    let bytes = storage::upload(bucket, job_key, PDF, fetch_public(env, url).await?, usage).await?;
     // Keep the downloadable job output at its original key. A cache copy is best effort.
     if let Some(body) = read_booklet(bucket, job_key, usage).await {
         let _ = storage::upload(bucket, &cache_key, PDF, body, usage).await;
@@ -381,6 +354,7 @@ async fn read_booklet(bucket: &Bucket, key: &str, usage: &mut R2Usage) -> Option
 }
 
 async fn fetch_job_cover(
+    env: &Env,
     raw: &str,
     cache: &mut CoverCache<'_>,
     job: &str,
@@ -399,11 +373,11 @@ async fn fetch_job_cover(
             );
         }
     }
-    fetch_public(raw).await
+    fetch_public(env, raw).await
 }
 
 /// Stream a public cover or booklet from the store's image CDN.
-async fn fetch_public(url: &str) -> Result<super::source::Chunks, SourceError> {
+async fn fetch_public(env: &Env, url: &str) -> Result<super::source::Chunks, SourceError> {
     if !url.starts_with("https://") {
         return Err(SourceError::fatal("asset_url_invalid"));
     }
@@ -412,11 +386,17 @@ async fn fetch_public(url: &str) -> Result<super::source::Chunks, SourceError> {
     let request =
         Request::new_with_init(url, &init).map_err(|_| SourceError::fatal("asset_url_invalid"))?;
     let signal = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(120_000));
+    upstream::permit(env)
+        .await
+        .map_err(SourceError::from_upstream)?;
     crate::cost::upstream();
     let response = Fetch::Request(request)
         .send_with_signal(&signal)
         .await
         .map_err(|_| SourceError::retryable("asset_fetch_failed"))?;
+    upstream::observe(env, &response)
+        .await
+        .map_err(SourceError::from_upstream)?;
     match response.status_code() {
         200 => {}
         404 | 410 => return Err(SourceError::fatal("asset_not_found")),
@@ -521,7 +501,17 @@ async fn post_callback(url: &str, signing_key: &str, body: &str, sent_at: u64) -
 
 #[cfg(test)]
 mod tests {
-    use super::Task;
+    use super::{concurrency, Task};
+
+    #[test]
+    fn account_concurrency_defaults_to_one_and_is_clamped_to_two() {
+        assert_eq!(concurrency(None), 1);
+        assert_eq!(concurrency(Some("invalid")), 1);
+        assert_eq!(concurrency(Some("0")), 1);
+        assert_eq!(concurrency(Some("1")), 1);
+        assert_eq!(concurrency(Some(" 2 ")), 2);
+        assert_eq!(concurrency(Some("16")), 2);
+    }
 
     #[test]
     fn queue_messages_have_a_stable_shape() {

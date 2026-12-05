@@ -1,6 +1,8 @@
 //! Streams bytes of unknown length into the private bucket: one `put` for small files,
 //! equal-size multipart parts otherwise. Counts every billable R2 operation it makes.
 
+use std::collections::HashMap;
+
 use catalog_core::jobs::{multipart_etag, object_checksum, PartBuffer, R2Usage, PART_BYTES};
 use futures_util::StreamExt;
 use worker::{Bucket, HttpMetadata};
@@ -17,13 +19,34 @@ pub(crate) async fn upload(
     body: Chunks,
     usage: &mut R2Usage,
 ) -> Result<u64, SourceError> {
-    upload_with_checkpoint(bucket, key, content_type, body, usage, async |_, _| Ok(())).await
+    upload_with_metadata(bucket, key, content_type, HashMap::new(), body, usage).await
 }
 
-pub(crate) async fn upload_with_checkpoint(
+pub(super) async fn upload_with_metadata(
     bucket: &Bucket,
     key: &str,
     content_type: &str,
+    custom: HashMap<String, String>,
+    body: Chunks,
+    usage: &mut R2Usage,
+) -> Result<u64, SourceError> {
+    upload_with_checkpoint(
+        bucket,
+        key,
+        content_type,
+        custom,
+        body,
+        usage,
+        async |_, _| Ok(()),
+    )
+    .await
+}
+
+pub(super) async fn upload_with_checkpoint(
+    bucket: &Bucket,
+    key: &str,
+    content_type: &str,
+    custom: HashMap<String, String>,
     mut body: Chunks,
     usage: &mut R2Usage,
     checkpoint: impl AsyncFnOnce(u64, String) -> Result<(), SourceError>,
@@ -51,6 +74,7 @@ pub(crate) async fn upload_with_checkpoint(
                         bucket
                             .create_multipart_upload(key)
                             .http_metadata(metadata())
+                            .custom_metadata(custom.clone())
                             .execute()
                             .await
                             .map_err(|_| storage())?,
@@ -92,6 +116,7 @@ pub(crate) async fn upload_with_checkpoint(
             let object = bucket
                 .put(key, tail)
                 .http_metadata(metadata())
+                .custom_metadata(custom)
                 .md5(checksum)
                 .execute()
                 .await

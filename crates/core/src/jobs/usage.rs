@@ -44,7 +44,7 @@ struct ObjectTotals {
     stored_bytes: u64,
 }
 
-/// Object counts and bytes grouped by the bucket's lifecycle prefixes.
+/// Object counts and bytes grouped by storage prefix.
 #[derive(Default, Serialize)]
 pub struct R2Inventory {
     #[serde(rename = "tmp/")]
@@ -53,6 +53,8 @@ pub struct R2Inventory {
     cache: ObjectTotals,
     #[serde(rename = "jobs/")]
     jobs: ObjectTotals,
+    #[serde(rename = "audio/")]
+    audio: ObjectTotals,
     other: ObjectTotals,
 }
 
@@ -62,6 +64,7 @@ impl R2Inventory {
             Some("tmp") => &mut self.tmp,
             Some("cache") => &mut self.cache,
             Some("jobs") => &mut self.jobs,
+            Some("audio") => &mut self.audio,
             _ => &mut self.other,
         };
         totals.objects += 1;
@@ -71,7 +74,7 @@ impl R2Inventory {
     /// Return the object count and stored bytes across all prefixes.
     pub fn totals(&self) -> (u64, u64) {
         let (mut objects, mut stored_bytes) = (0, 0);
-        for prefix in [&self.tmp, &self.cache, &self.jobs, &self.other] {
+        for prefix in [&self.tmp, &self.cache, &self.jobs, &self.audio, &self.other] {
             objects += prefix.objects;
             stored_bytes += prefix.stored_bytes;
         }
@@ -126,13 +129,18 @@ mod tests {
             bytes_written: 5,
         });
         let mut inventory = R2Inventory::default();
-        for (key, bytes) in [("jobs/track", 70), ("cache/covers/art", 20), ("cache", 9)] {
+        for (key, bytes) in [
+            ("jobs/track", 70),
+            ("cache/covers/art", 20),
+            ("audio/v1/42/6", 70),
+            ("cache", 9),
+        ] {
             inventory.record(key, bytes);
         }
         let entry = daily_usage_entry("2026-12-02", Some(inventory), Some(usage));
         assert_eq!(entry["inventory_complete"], true);
-        assert_eq!(entry["objects"], 3);
-        assert_eq!(entry["stored_bytes"], 99);
+        assert_eq!(entry["objects"], 4);
+        assert_eq!(entry["stored_bytes"], 169);
         assert_eq!(
             entry["prefixes"]["jobs/"],
             json!({"objects": 1, "stored_bytes": 70})
@@ -140,6 +148,10 @@ mod tests {
         assert_eq!(
             entry["prefixes"]["cache/"],
             json!({"objects": 1, "stored_bytes": 20})
+        );
+        assert_eq!(
+            entry["prefixes"]["audio/"],
+            json!({"objects": 1, "stored_bytes": 70})
         );
         assert_eq!(
             entry["prefixes"]["tmp/"],

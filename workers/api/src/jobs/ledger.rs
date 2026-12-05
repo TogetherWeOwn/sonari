@@ -23,6 +23,7 @@ use super::{consumer::Task, cover};
 use crate::{now_ms, ApiError};
 
 const META: &str = "meta";
+const UPSTREAM_NEXT: &str = "upstream-next";
 const OBJECT: &str = "ledger";
 /// Job records stay readable as long as their R2 objects live.
 const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -78,6 +79,9 @@ pub(crate) enum Command {
         token: u64,
         upload: UploadCheckpoint,
     },
+    UpstreamPace {
+        cooldown: Option<u32>,
+    },
     Complete {
         id: String,
         track: usize,
@@ -101,6 +105,10 @@ pub(crate) enum Command {
         id: String,
         token: u64,
         status: Option<u16>,
+    },
+    RedeliverCallback {
+        id: String,
+        key_sha256: String,
     },
     Usage {
         usage: R2Usage,
@@ -137,8 +145,11 @@ pub(crate) struct Acquired {
     /// Present when this delivery holds the slot.
     pub token: Option<u64>,
     pub skip: bool,
-    pub retry_after: Option<u32>,
+    #[serde(default)]
+    pub recover_only: bool,
     pub job: Option<Job>,
+    pub retry_after: Option<u32>,
+    pub notify: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -244,12 +255,18 @@ impl DurableObject for JobLedger {
                 Response::from_json(&created)
             }
             Command::Get { id, key_sha256 } => {
-                let job = load(&storage, &id).await?.filter(|job| {
-                    key_sha256
-                        .as_ref()
-                        .is_none_or(|key| !job.key_sha256.is_empty() && &job.key_sha256 == key)
-                });
+                let job = load(&storage, &id)
+                    .await?
+                    .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
                 Response::from_json(&job)
+            }
+            Command::UpstreamPace { cooldown } => {
+                let mut next = storage.get(UPSTREAM_NEXT).await?.unwrap_or_default();
+                let wait = crate::upstream::pace(&mut next, now_ms(), cooldown);
+                if wait == 0 {
+                    storage.put(UPSTREAM_NEXT, next).await?;
+                }
+                Response::from_json(&wait)
             }
             Command::Acquire {
                 id,
@@ -260,27 +277,37 @@ impl DurableObject for JobLedger {
                     return Response::from_json(&Acquired {
                         token: None,
                         skip: true,
-                        retry_after: None,
+                        recover_only: false,
                         job: None,
+                        retry_after: None,
+                        notify: false,
                     });
                 };
                 let mut meta = meta(&storage).await?;
                 let acquired = meta.acquire(&mut job, track, max_concurrency, now);
+                let mut notify = false;
                 let token = match acquired {
-                    Acquire::Go { token } => {
+                    Acquire::Go { token } | Acquire::Recover { token } => {
                         save(&storage, &job, &meta, None).await?;
                         Some(token)
                     }
-                    Acquire::Wait | Acquire::Backoff(_) | Acquire::Skip => None,
+                    Acquire::Exhausted => {
+                        notify = meta.exhaust_track(&mut job, track, now);
+                        save(&storage, &job, &meta, None).await?;
+                        None
+                    }
+                    Acquire::Wait | Acquire::Later(_) | Acquire::Skip => None,
                 };
                 Response::from_json(&Acquired {
                     token,
-                    skip: acquired == Acquire::Skip,
+                    skip: matches!(acquired, Acquire::Skip | Acquire::Exhausted),
+                    recover_only: matches!(acquired, Acquire::Recover { .. }),
+                    job: token.map(|_| job),
                     retry_after: match acquired {
-                        Acquire::Backoff(delay) => Some(delay),
+                        Acquire::Later(seconds) => Some(seconds),
                         _ => None,
                     },
-                    job: token.map(|_| job),
+                    notify,
                 })
             }
             Command::Checkpoint {
@@ -363,6 +390,14 @@ impl DurableObject for JobLedger {
                         CallbackNext::Stop => None,
                     },
                 })
+            }
+            Command::RedeliverCallback { id, key_sha256 } => {
+                let accepted = update(&storage, &id, None, |meta, job| {
+                    job.owned_by(&key_sha256)
+                        .then(|| meta.redeliver_callback(job, now))
+                })
+                .await?;
+                Response::from_json(&accepted)
             }
             Command::Slot { max_concurrency } => {
                 let mut meta = meta(&storage).await?;

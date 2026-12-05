@@ -16,6 +16,7 @@ pub(crate) type Chunks = LocalBoxStream<'static, Result<Vec<u8>, SourceError>>;
 pub(crate) struct SourceError {
     pub code: &'static str,
     pub retryable: bool,
+    pub retry_after: u32,
 }
 
 impl SourceError {
@@ -23,6 +24,7 @@ impl SourceError {
         Self {
             code,
             retryable: true,
+            retry_after: 0,
         }
     }
 
@@ -30,18 +32,22 @@ impl SourceError {
         Self {
             code,
             retryable: false,
+            retry_after: 0,
         }
     }
-}
 
-impl From<ApiError> for SourceError {
-    fn from(error: ApiError) -> Self {
+    pub fn from_upstream(error: ApiError) -> Self {
         // The API's static code is the only value that crosses into the job ledger.
         // Restrictions, missing tracks and an expired sign-in cannot recover by retry.
         Self {
             code: error.code,
             retryable: matches!(error.status, 408 | 429 | 500..=599)
                 && !matches!(error.code, "session_expired" | "unsupported_file"),
+            retry_after: error
+                .retry_after
+                .unwrap_or_default()
+                .min(u64::from(catalog_core::jobs::MAX_RETRY_AFTER_SECONDS))
+                as u32,
         }
     }
 }
@@ -56,6 +62,7 @@ pub(crate) struct TaggedTrack {
     pub body: Chunks,
     pub format: Format,
     pub format_id: u8,
+    pub tags_complete: bool,
 }
 
 pub(crate) trait TrackSource {
@@ -82,12 +89,11 @@ impl TrackSource for TaggedSource {
             .track_id
             .parse()
             .map_err(|_| SourceError::fatal("invalid_identifier"))?;
-        let lookup = Url::parse("https://jobs.internal/")
-            .map_err(|_| SourceError::fatal("internal_error"))?;
-        let query = Query::parse(&lookup).map_err(|_| SourceError::fatal("internal_error"))?;
+        let query = job_query()?;
         // G1: errors carry codes only; the signed file URL never leaves the download module.
-        let tagged =
-            download::tagged(env, track_id, request.quality, &query, None, Some(cache)).await?;
+        let tagged = download::tagged(env, track_id, request.quality, &query, None, Some(cache))
+            .await
+            .map_err(SourceError::from_upstream)?;
         let body = tagged
             .body
             .map(|chunk| chunk.map_err(|_| SourceError::retryable("file_fetch_failed")))
@@ -96,8 +102,15 @@ impl TrackSource for TaggedSource {
             body,
             format: tagged.format,
             format_id: tagged.format_id,
+            tags_complete: tagged.tags_complete,
         })
     }
+}
+
+pub(super) fn job_query() -> Result<Query, SourceError> {
+    let lookup =
+        Url::parse("https://jobs.internal/").map_err(|_| SourceError::fatal("internal_error"))?;
+    Query::parse(&lookup).map_err(|_| SourceError::fatal("internal_error"))
 }
 
 #[cfg(test)]
@@ -105,7 +118,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_failures_keep_only_safe_codes_and_classify_transient_statuses() {
+    fn source_failures_keep_safe_codes_and_bounded_retry_hints() {
         for (status, code, retryable) in [
             (502, "upstream_error", true),
             (502, "upstream_timeout", true),
@@ -116,12 +129,14 @@ mod tests {
             (503, "session_expired", false),
         ] {
             let secret = "https://file.example/audio?signature=secret";
-            let error = SourceError::from(ApiError {
+            let error = SourceError::from_upstream(ApiError {
                 restriction: Some(secret.to_owned()),
+                retry_after: Some(999),
                 ..ApiError::new(status, code)
             });
             assert_eq!(error.code, code);
             assert_eq!(error.retryable, retryable);
+            assert_eq!(error.retry_after, 300);
             assert!(!format!("{error:?}").contains(secret));
         }
     }

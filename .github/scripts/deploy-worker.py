@@ -17,7 +17,7 @@ import tomllib
 import urllib.parse
 
 import job_contract
-from test_site_sweep import Cloudflare, validate_key
+from test_site_sweep import Cloudflare, queue_attachments, validate_key
 
 MAX_RESPONSE_BYTES = 1 << 20
 API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
@@ -334,6 +334,38 @@ def verify_production_routing(name, hostname):
     print(f"{hostname} is the only route to {name}; workers.dev=off previews=off")
 
 
+def verify_transfer_concurrency(config):
+    """Read the actual Worker binding and queue consumer after deployment."""
+    cf = Cloudflare(required("CLOUDFLARE_API_TOKEN"), required("CLOUDFLARE_ACCOUNT_ID"))
+    worker = config["name"]
+    binding = "QOBUZ_MAX_CONCURRENCY"
+    settings = cf.read(f"workers/scripts/{worker}/settings") or {}
+    matches = [
+        entry.get("text") for entry in settings.get("bindings", [])
+        if entry.get("name") == binding and entry.get("type") == "plain_text"
+    ]
+    if matches != [config["vars"][binding]]:
+        raise SystemExit("Worker transfer concurrency readback differs from configuration")
+
+    for consumer in config["queues"]["consumers"]:
+        name = consumer["queue"]
+        queues = [q for q in cf.get_all("queues") if q.get("queue_name") == name]
+        if len(queues) != 1:
+            raise SystemExit(f"Could not identify deployed queue {name}")
+        readers, _ = queue_attachments(cf, {"name": name, "id": queues[0]["queue_id"]})
+        if len(readers) != 1:
+            raise SystemExit(f"Expected exactly one consumer on {name}")
+        reader = readers[0]
+        script = reader.get("script_name") or reader.get("script")
+        if not script and reader.get("environment") in (None, "production"):
+            script = reader.get("service")
+        maximum = consumer["max_concurrency"]
+        if (reader.get("type") != "worker" or script != worker
+                or (reader.get("settings") or {}).get("max_concurrency") != maximum):
+            raise SystemExit(f"Queue concurrency readback differs from configuration for {name}")
+        print(f"{worker} {binding}={matches[0]} {name} max_concurrency={maximum}")
+
+
 def check_test_site_routing(name, deployed=False):
     account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
     script = f"{account}/workers/scripts/{name}"
@@ -648,6 +680,8 @@ def main():
     deploy(config, secrets, sha)
     if hostname:
         verify_production_routing(config["name"], hostname)
+    if key is None:
+        verify_transfer_concurrency(config)
     try:
         if key is not None:
             check_test_site_routing(config["name"], deployed=True)

@@ -1,6 +1,7 @@
 //! Owner download jobs: `POST /v1/jobs`, `GET /v1/jobs/:id`, `GET /v1/jobs/:id/files` and the
 //! signed file links they hand out. Every route needs a key with the `download` scope.
 
+mod audio;
 mod consumer;
 mod cover;
 mod file_range;
@@ -190,6 +191,35 @@ async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
 pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
     let job = read(env, id, caller).await?;
     Response::from_json(&job.detail()).map_err(|_| ApiError::INTERNAL)
+}
+
+pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
+    let job = read(env, id, caller).await?;
+    let unavailable = || ApiError::new(409, "callback_not_redeliverable");
+    let url = job.callback_url.as_deref().ok_or_else(unavailable)?;
+    if policies(env)?
+        .policy(&caller.label)
+        .callback_key(url)
+        .is_none()
+    {
+        return Err(ApiError::new(403, "callback_url_not_allowed"));
+    }
+    let accepted: Option<bool> = ledger::call(
+        env,
+        &Command::RedeliverCallback {
+            id: id.to_owned(),
+            key_sha256: caller.key_sha256(),
+        },
+    )
+    .await?;
+    if !accepted.ok_or(ApiError::NOT_FOUND)? {
+        return Err(unavailable());
+    }
+    // The ledger has already armed reconciliation if the immediate queue send fails.
+    consumer::enqueue_callback(env, id).await;
+    Response::empty()
+        .map(|response| response.with_status(202))
+        .map_err(|_| ApiError::INTERNAL)
 }
 
 pub(crate) async fn files(
