@@ -31,6 +31,12 @@ A private Rust Worker API over a music store's catalog: search, album/track/arti
 - Follow `/home/ubuntu/t3-handoff/T3-WORKING-MODEL.md` for task execution, reviews and the release gate.
 - Run `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` and the wasm32 build locally before pushing. Keep PR checks lean by cancelling superseded runs.
 
+## Production key policy
+
+Set `REVIEWED_KEY_POLICIES_SHA256` as a secret in the `production` environment to the lowercase SHA-256 of the exact UTF-8 bytes delivered to the runner as `KEY_POLICIES`. The guard hashes those bytes as supplied. `gh secret set` with redirected stdin removes trailing CR and LF bytes before storing the value. Preserve every other byte when computing the pin. An intentional revocation with `{}` also requires a matching pin.
+
+The production workflow checks the pin before running deployment code. After deployment, it uses the owner-only `/v1/keys/usage` endpoint to check the effective principals, scopes, job caps and revocation state.
+
 ## Test sites
 
 Dispatch `test-site-sweep.yml` on `main` with the full PR head SHA as `sha` and a

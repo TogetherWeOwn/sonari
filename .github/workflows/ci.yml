@@ -220,9 +220,12 @@ jobs:
           QOBUZ_APP_ID: ${{ secrets.QOBUZ_APP_ID }}
           QOBUZ_APP_SECRET: ${{ secrets.QOBUZ_APP_SECRET }}
           KEY_POLICIES: ${{ secrets.KEY_POLICIES }}
+          REVIEWED_KEY_POLICIES_SHA256: ${{ secrets.REVIEWED_KEY_POLICIES_SHA256 }}
           CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
           PRODUCTION_HOSTNAME: ${{ vars.PRODUCTION_HOSTNAME }}
         run: |
           [[ "$(git rev-parse HEAD)" == "$DEPLOY_SHA" ]]
+          git show "$GITHUB_SHA:.github/scripts/release_key_policies.py" | python3 - preflight
           GITHUB_SHA="$DEPLOY_SHA" python3 .github/scripts/deploy-worker.py production
+          git show "$GITHUB_SHA:.github/scripts/release_key_policies.py" | python3 - readback
