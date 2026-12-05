@@ -3,11 +3,10 @@ use std::future::Future;
 
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
-use worker::{Env, Request, Response, Url};
+use worker::{Context, Env, Request, Response, Url};
 
-use crate::live_catalog::Client;
-use crate::matching::{self, Lookup};
-use crate::{now_ms, upstream, ApiError, RequestLog};
+use crate::matching::Lookup;
+use crate::{catalog_cache, now_ms, upstream, ApiError, RequestLog};
 
 const MAX_ITEMS: usize = 50;
 // Allow 50 pairs of 128-byte terms even if ASCII characters are JSON-escaped.
@@ -83,6 +82,7 @@ fn item_error(error: ApiError) -> Value {
 pub(crate) async fn respond(
     req: &mut Request,
     env: &Env,
+    ctx: &Context,
     url: &Url,
     caller_hash: &[u8; 32],
     log: &mut RequestLog,
@@ -103,11 +103,7 @@ pub(crate) async fn respond(
         .resolve(
             upstream::max_concurrency(env) as usize,
             |key, lookup| async move {
-                // A degraded lookup must never suppress caching for a different item.
-                let client = Client::new(env, request_id);
-                matching::load(&lookup, &key, env, &client)
-                    .await
-                    .map(|(entry, _)| entry.value)
+                catalog_cache::load_batch_item(ctx, env, request_id, key, &lookup).await
             },
         )
         .await;

@@ -13,6 +13,7 @@ pub(crate) use report::daily;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Activity {
     pub(crate) traffic: Traffic,
+    match_kv_reads: u64,
     r2: R2Usage,
 }
 
@@ -53,6 +54,7 @@ pub(crate) async fn measure<F: Future>(future: F) -> (F::Output, Activity) {
     // preserving the totals of the enclosing invocation.
     record(|parent| {
         parent.traffic.add(activity.traffic);
+        parent.match_kv_reads += activity.match_kv_reads;
         parent.r2.add(activity.r2);
     });
     (output, activity)
@@ -80,6 +82,10 @@ pub(crate) fn cache(hit: bool) {
     });
 }
 
+pub(crate) fn match_kv_read() {
+    record(|activity| activity.match_kv_reads += 1);
+}
+
 pub(crate) fn file_bytes(bytes: u64) {
     record(|activity| activity.traffic.r2_bytes_served += bytes);
 }
@@ -94,6 +100,7 @@ impl Activity {
             "upstream_calls": self.traffic.upstream_calls,
             "cache_lookups": self.traffic.cache_hits + self.traffic.cache_misses,
             "cache_hits": self.traffic.cache_hits,
+            "match_kv_reads": self.match_kv_reads,
             "r2_class_a_ops": self.r2.class_a,
             "r2_class_b_ops": self.r2.class_b,
             "r2_bytes_written": self.r2.bytes_written,
@@ -152,6 +159,7 @@ mod tests {
         })));
         let mut second = pin!(measure(async {
             cache(false);
+            match_kv_read();
             upstream_calls(4);
         }));
         let mut cx = Context::from_waker(Waker::noop());
@@ -165,8 +173,10 @@ mod tests {
         };
         assert_eq!(first.fields()["upstream_calls"], 2);
         assert_eq!(first.fields()["cache_hits"], 1);
+        assert_eq!(first.fields()["match_kv_reads"], 0);
         assert_eq!(second.fields()["upstream_calls"], 4);
         assert_eq!(second.fields()["cache_lookups"], 1);
         assert_eq!(second.fields()["cache_hits"], 0);
+        assert_eq!(second.fields()["match_kv_reads"], 1);
     }
 }

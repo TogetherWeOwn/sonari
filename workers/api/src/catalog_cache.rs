@@ -6,9 +6,10 @@ use catalog_core::resolve::{CatalogRef, Kind};
 use serde_json::{json, Value};
 use worker::{console_log, Cache, Context, Env, Response, ResponseBody};
 
+use crate::live_catalog::Client;
+use crate::matching::{self, Lookup};
 use crate::routes::CatalogRequest;
 use crate::{cost, now_ms, ApiError, RequestLog};
-use crate::{live_catalog::Client, matching};
 
 const STALE_SECONDS: u32 = 3_600;
 const FRESH_UNTIL: &str = "X-Catalog-Fresh-Until";
@@ -47,28 +48,25 @@ pub(crate) async fn respond(
         CatalogRequest::Upstream(_, reference) => reference.as_ref(),
         CatalogRequest::Match(_) => None,
     };
-    if let Ok(Some(response)) = cache.get(&key, false).await {
-        let fresh_until = response.headers().get(FRESH_UNTIL).ok().flatten();
-        if let Some(stale) = cache_age(fresh_until.as_deref(), now_ms(), stale_seconds) {
-            if let Some(mut response) = cached_reply(response, reference).await? {
-                log.cache_hit = true;
-                log.cache_stale = stale;
-                cost::cache(true);
-                if stale {
-                    response
-                        .headers_mut()
-                        .set("X-Catalog-Cache", "stale")
-                        .map_err(|_| ApiError::INTERNAL)?;
-                    if let Some(refresh) = Refresh::claim(&key) {
-                        let env = env.clone();
-                        let request_id = log.request_id.clone();
-                        ctx.wait_until(async move {
-                            revalidate(cache, refresh, request, &env, &request_id, ttl).await;
-                        });
-                    }
+    if let Some((entry, stale)) = read_entry(&cache, &key, stale_seconds).await {
+        if let Some(mut response) = cached_reply(entry, reference).await? {
+            log.cache_hit = true;
+            log.cache_stale = stale;
+            cost::cache(true);
+            if stale {
+                response
+                    .headers_mut()
+                    .set("X-Catalog-Cache", "stale")
+                    .map_err(|_| ApiError::INTERNAL)?;
+                if let Some(refresh) = Refresh::claim(&key) {
+                    let env = env.clone();
+                    let request_id = log.request_id.clone();
+                    ctx.wait_until(async move {
+                        revalidate(cache, refresh, request, &env, &request_id, ttl).await;
+                    });
                 }
-                return Ok(response);
             }
+            return Ok(response);
         }
     }
 
@@ -79,13 +77,68 @@ pub(crate) async fn respond(
     let (value, fresh_until, cache_hit) = result?;
     log.cache_hit = cache_hit;
     if client.cacheable() {
-        if let Some(entry) = cache_entry(&value, fresh_until, stale_seconds) {
-            ctx.wait_until(async move {
-                let _ = cache.put(&key, entry).await;
-            });
-        }
+        store_entry(ctx, cache, key, &value, fresh_until, stale_seconds);
     }
     reply(value, reference)
+}
+
+pub(crate) async fn load_batch_item(
+    ctx: &Context,
+    env: &Env,
+    request_id: &str,
+    key: String,
+    lookup: &Lookup,
+) -> Result<Value, ApiError> {
+    let cache = Cache::default();
+    // Batch lookups need fresh data, even when GET can serve a stale entry.
+    if let Some((mut entry, _)) = read_entry(&cache, &key, 0).await {
+        if let Ok(value) = entry.json::<Value>().await {
+            if value["items"].is_array() {
+                cost::cache(true);
+                return Ok(value);
+            }
+        }
+    }
+
+    // Keep each item's cacheability independent of other lookups in the batch.
+    let client = Client::new(env, request_id);
+    let (entry, _) = matching::load(lookup, &key, env, &client).await?;
+    if client.cacheable() {
+        store_entry(
+            ctx,
+            cache,
+            key,
+            &entry.value,
+            entry.fresh_until,
+            STALE_SECONDS,
+        );
+    }
+    Ok(entry.value)
+}
+
+async fn read_entry(cache: &Cache, key: &str, stale_seconds: u32) -> Option<(Response, bool)> {
+    let entry = cache.get(key, false).await.ok()??;
+    if entry.status_code() != 200 {
+        return None;
+    }
+    let fresh_until = entry.headers().get(FRESH_UNTIL).ok().flatten();
+    let stale = cache_age(fresh_until.as_deref(), now_ms(), stale_seconds)?;
+    Some((entry, stale))
+}
+
+fn store_entry(
+    ctx: &Context,
+    cache: Cache,
+    key: String,
+    value: &Value,
+    fresh_until: u64,
+    stale_seconds: u32,
+) {
+    if let Some(entry) = cache_entry(value, fresh_until, stale_seconds) {
+        ctx.wait_until(async move {
+            let _ = cache.put(&key, entry).await;
+        });
+    }
 }
 
 fn stale_window(request: &CatalogRequest) -> u32 {
@@ -192,9 +245,6 @@ async fn cached_reply(
     mut entry: Response,
     reference: Option<&CatalogRef>,
 ) -> Result<Option<Response>, ApiError> {
-    if entry.status_code() != 200 {
-        return Ok(None);
-    }
     if reference.is_none()
         && entry
             .headers()
@@ -243,7 +293,13 @@ mod tests {
         assert_eq!(cache_age(Some("1000"), 1_000, 1), Some(true));
         assert_eq!(cache_age(Some("1000"), 1_999, 1), Some(true));
         assert_eq!(cache_age(Some("1000"), 2_000, 1), None);
+    }
+
+    #[test]
+    fn fresh_only_reads_reject_entries_at_the_freshness_deadline() {
+        assert_eq!(cache_age(Some("1000"), 999, 0), Some(false));
         assert_eq!(cache_age(Some("1000"), 1_000, 0), None);
+        assert_eq!(cache_age(Some("1000"), 1_001, 0), None);
     }
 
     #[test]

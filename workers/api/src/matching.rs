@@ -186,6 +186,7 @@ pub(crate) async fn load(
     let kv = env.kv("CREDENTIALS").ok();
     let key = format!("match:v1:{}", key.rsplit('/').next().unwrap_or(key));
     if let Some(kv) = &kv {
+        cost::match_kv_read();
         if let Ok(Some(entry)) = kv.get(&key).json::<CachedMatch>().await {
             if entry.fresh_until > now_ms() {
                 cost::cache(true);
