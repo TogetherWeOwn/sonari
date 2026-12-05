@@ -31,7 +31,11 @@ jobs:
   rust:
     if: github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && inputs.stage_only)
     name: Rust checks
-    runs-on: ubuntu-latest
+    # Main packages the staged Worker on GitHub-hosted runners.
+    runs-on: >-
+      ${{ github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && vars.CI_HEAVY_RUNNER || 'ubuntu-latest' }}
     concurrency:
       group: ${{ github.workflow }}-rust-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
