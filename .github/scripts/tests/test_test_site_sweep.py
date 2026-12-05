@@ -139,7 +139,7 @@ class ImmediateDelete(unittest.TestCase):
         self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true",
                                       "storage/kv/namespaces/k1"])
         self.assertEqual(cf.kv_marks, {})
-        self.assertEqual(sleep.call_args_list, [call(delay) for delay in (1, 2, 4, 8, 16)])
+        self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)])
 
         cf.data["workers/scripts"].pop(0)
         cf.data["storage/kv/namespaces"].pop(0)
@@ -155,7 +155,7 @@ class ImmediateDelete(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("ts-sonari-pr1: 0 resources remaining", out)
         self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
-        sleep.assert_called_once_with(1)
+        sleep.assert_called_once_with(2)
 
     def test_rejects_resource_names_in_place_of_key(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api"}])

@@ -78,7 +78,7 @@ class TestSiteDeploy(unittest.TestCase):
         binding["text"] = "4"
         with self.assertRaisesRegex(SystemExit, "Worker transfer concurrency readback differs"):
             deploy.verify_transfer_concurrency(config)
-        self.assertEqual(sleep.call_args_list, [call(delay) for delay in (1, 2, 4, 8, 16)] * 2)
+        self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)] * 2)
 
     @patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account"})
     @patch.object(deploy.time, "sleep")
@@ -91,16 +91,18 @@ class TestSiteDeploy(unittest.TestCase):
         ]
         deploy.verify_transfer_concurrency({})
         self.assertEqual(read.call_count, 3)
-        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+        self.assertEqual(sleep.call_args_list, [call(2), call(4)])
 
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "request")
-    def test_smoke_retries_platform_404_but_never_repeats_owner_search(self, request, sleep):
+    def test_smoke_retries_platform_404_and_522_but_never_repeats_owner_search(self, request, sleep):
         sha = "a" * 40
         url = "https://example.workers.dev"
         request.side_effect = [
+            (522, {}),
             (200, {"ok": True, "commit": sha}),
             (404, {}),
+            (522, {}),
             (401, {"error": "unauthorized", "request_id": "test1"}),
             (200, {"items": [{"id": "test", "title": "Test", "quality": {}}]}),
         ]
@@ -108,11 +110,25 @@ class TestSiteDeploy(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(request.call_args_list, [
             call(url, "/health"),
+            call(url, "/health"),
+            call(url, path, "deploy-smoke-unknown-key"),
             call(url, path, "deploy-smoke-unknown-key"),
             call(url, path, "deploy-smoke-unknown-key"),
             call(url, path, "owner"),
         ])
-        sleep.assert_called_once_with(1)
+        self.assertEqual(sleep.call_args_list, [call(10), call(2), call(4)])
+
+    @patch.object(deploy.time, "sleep")
+    @patch.object(deploy, "request")
+    def test_smoke_fails_on_persistent_platform_error_without_owner_search(self, request, sleep):
+        sha = "a" * 40
+        url = "https://example.workers.dev"
+        request.side_effect = [(200, {"ok": True, "commit": sha})] + [(522, {})] * 7
+        with self.assertRaisesRegex(SystemExit, r"Unknown key smoke failed .*\(HTTP 522\)"):
+            deploy.smoke_search(url, "owner", sha)
+        self.assertEqual(len(request.call_args_list), 8)
+        self.assertTrue(all(probe.args[-1] == "deploy-smoke-unknown-key" for probe in request.call_args_list[1:]))
+        self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)])
 
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "request")

@@ -17,13 +17,12 @@ import tomllib
 import urllib.parse
 
 import job_contract
-from test_site_sweep import Cloudflare, queue_attachments, validate_key
+from test_site_sweep import Cloudflare, PROPAGATION_DELAYS, queue_attachments, validate_key
 
 MAX_RESPONSE_BYTES = 1 << 20
 API_KEY = re.compile(r"[A-Za-z0-9_-]{32,256}")
 HOSTNAME = re.compile(r"(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 REQUEST_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
-PROPAGATION_DELAYS = (0, 1, 2, 4, 8, 16)
 
 
 def required(name):
@@ -338,14 +337,12 @@ def verify_transfer_concurrency(config):
     """Wait for Worker and Queue settings to propagate, then require an exact match."""
     cf = Cloudflare(required("CLOUDFLARE_API_TOKEN"), required("CLOUDFLARE_ACCOUNT_ID"))
     for delay in PROPAGATION_DELAYS:
-        if delay:
-            time.sleep(delay)
         try:
             read_transfer_concurrency(cf, config)
             return
         except ConcurrencyMismatch:
-            if delay == PROPAGATION_DELAYS[-1]:
-                raise
+            time.sleep(delay)
+    read_transfer_concurrency(cf, config)
 
 
 def read_transfer_concurrency(cf, config):
@@ -464,14 +461,14 @@ def smoke_search(base_url, owner, sha):
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
-    # A different edge can briefly return a platform 404 after /health has seen the Worker.
+    # A different edge can briefly return a platform error after /health has seen the Worker.
     # Repeat only this rejected-key probe, which neither authenticates nor calls Qobuz.
+    status, denied = request(base_url, path, "deploy-smoke-unknown-key")
     for delay in PROPAGATION_DELAYS:
-        if delay:
-            time.sleep(delay)
-        status, denied = request(base_url, path, "deploy-smoke-unknown-key")
-        if status != 404 or request_id(denied):
+        if status not in (404, 522) or request_id(denied):
             break
+        time.sleep(delay)
+        status, denied = request(base_url, path, "deploy-smoke-unknown-key")
     if status != 401 or not request_id(denied) or denied.get("error") != "unauthorized":
         raise SystemExit(f"Unknown key smoke failed for {base_url} (HTTP {status})")
     status, catalog = request(base_url, path, owner)
