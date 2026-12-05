@@ -1,8 +1,8 @@
 //! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
 
 use catalog_core::jobs::{
-    callback_signature, hex, object_key, track_retry_delay, AssetKind, Outcome, Policies, R2Usage,
-    StoredFile,
+    callback_signature, hex, object_key, track_retry_delay, AssetKind, Job, Outcome, Policies,
+    R2Usage, StoredFile,
 };
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -290,12 +290,12 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
                 results.push(Err("already_recorded".to_owned()));
                 continue;
             }
-            let key = object_key(&job.id, &asset.name);
+            let key = object_key(job.output_id(), &asset.name);
             let content_type = match asset.kind {
                 AssetKind::Cover => "image/jpeg",
                 AssetKind::Booklet => PDF,
             };
-            let result = match (storage::ensure_job_can_write(env, id).await, asset.kind) {
+            let result = match (storage::ensure_job_can_write(env, &job).await, asset.kind) {
                 (Err(error), _) => Err(error),
                 (Ok(()), AssetKind::Cover) => {
                     let body = fetch_job_cover(
@@ -309,7 +309,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
                         Ok(body) => {
                             storage::upload_asset(
                                 env,
-                                id,
+                                &job,
                                 &bucket,
                                 &key,
                                 content_type,
@@ -322,7 +322,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
                     }
                 }
                 (Ok(()), AssetKind::Booklet) => {
-                    store_booklet(env, id, &bucket, &key, &asset.source, &mut usage).await
+                    store_booklet(env, &job, &bucket, &key, &asset.source, &mut usage).await
                 }
             };
             if let Err(error) = &result {
@@ -384,7 +384,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
 
 async fn store_booklet(
     env: &Env,
-    id: &str,
+    job: &Job,
     bucket: &Bucket,
     job_key: &str,
     url: &str,
@@ -393,13 +393,13 @@ async fn store_booklet(
     let cache_key = format!("cache/booklets/v1/{}", hex(&Sha256::digest(url.as_bytes())));
     if let Some(body) = read_booklet(bucket, &cache_key, usage).await {
         cost::cache(true);
-        return storage::upload_asset(env, id, bucket, job_key, PDF, body, usage).await;
+        return storage::upload_asset(env, job, bucket, job_key, PDF, body, usage).await;
     }
 
     cost::cache(false);
     let bytes = storage::upload_asset(
         env,
-        id,
+        job,
         bucket,
         job_key,
         PDF,
@@ -409,7 +409,7 @@ async fn store_booklet(
     .await?;
     // Keep the downloadable job output at its original key. A cache copy is best effort.
     if let Some(body) = read_booklet(bucket, job_key, usage).await {
-        let _ = storage::upload_asset(env, id, bucket, &cache_key, PDF, body, usage).await;
+        let _ = storage::upload_asset(env, job, bucket, &cache_key, PDF, body, usage).await;
     }
     Ok(bytes)
 }

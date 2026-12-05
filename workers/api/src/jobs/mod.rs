@@ -31,9 +31,9 @@ use crate::download::{attachment_disposition, safe_file_stem};
 use crate::routes::{Query, Route};
 use crate::{now_ms, ApiError, Caller};
 use file_range::{modified_time, FileRange, FileResponse};
-use ledger::{Cancelled, Command, Created, Notify};
+use ledger::{Cancelled, Command, Created, Notify, Retried};
 
-const MAX_BODY_BYTES: usize = 4 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024;
 
 fn can_access_kind(label: &str, kind: JobKind) -> bool {
     kind != JobKind::Playlist || label == OWNER
@@ -119,7 +119,7 @@ pub(crate) async fn create(
         result?
     } else {
         let metadata = crate::catalog(env, &call).await?;
-        plan(request.kind, &metadata).map_err(ApiError::from)?
+        plan(request.kind, &metadata, request.track_ids.as_ref())?
     };
     let id = crate::random_id().map_err(|_| ApiError::INTERNAL)?;
     log.job = Some(id.clone());
@@ -236,8 +236,9 @@ pub(crate) async fn cancel(
     if changed {
         let env = env.clone();
         let id = id.to_owned();
+        let output_id = job.output_id().to_owned();
         ctx.wait_until(async move {
-            let mut tasks = vec![Task::Cleanup { job: id.clone() }];
+            let mut tasks = vec![Task::Cleanup { job: output_id }];
             if notify {
                 tasks.push(Task::Callback { job: id.clone() });
             }
@@ -254,6 +255,47 @@ pub(crate) async fn cancel(
 
 pub(super) fn status_response(job: &Job) -> Result<Response, ApiError> {
     Response::from_json(&job.detail()).map_err(|_| ApiError::INTERNAL)
+}
+
+pub(crate) async fn retry(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
+    use catalog_core::jobs::Retry;
+
+    if !valid_job_id(id) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let response: Option<Retried> = ledger::call(
+        env,
+        &Command::Retry {
+            id: id.to_owned(),
+            key_sha256: caller.key_sha256(),
+            label: caller.label.clone(),
+            max_jobs_in_flight: policies(env)?.policy(&caller.label).max_jobs_in_flight,
+        },
+    )
+    .await?;
+    let Retried { job, result } = response.ok_or(ApiError::NOT_FOUND)?;
+    match result {
+        Retry::Started(tracks) => {
+            let tasks: Vec<_> = tracks
+                .into_iter()
+                .map(|track| Task::Track {
+                    job: id.to_owned(),
+                    track,
+                })
+                .collect();
+            // The ledger has armed reconciliation if any message fails to enqueue.
+            if send(env, &tasks).await.is_err() {
+                console_log!(
+                    "{}",
+                    json!({"event": "job_retry_enqueue_failed", "job": id})
+                );
+            }
+        }
+        Retry::InProgress => {}
+        Retry::Busy => return Err(ApiError::JOBS_IN_FLIGHT_LIMIT),
+        Retry::NotRetryable => return Err(ApiError::JOB_NOT_RETRYABLE),
+    }
+    Ok(status_response(&job)?.with_status(202))
 }
 
 pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
@@ -295,14 +337,19 @@ pub(crate) async fn files(
     caller: &Caller,
 ) -> Result<Response, ApiError> {
     let job = read(env, id, caller).await?;
-    let mut keys: HashSet<_> = job.files().map(|file| object_key(id, &file.name)).collect();
+    let output_id = job.output_id();
+    let mut keys: HashSet<_> = job
+        .files()
+        .map(|file| object_key(output_id, &file.name))
+        .collect();
     if !keys.is_empty() {
+        let expected = keys.len();
         let bucket = env
             .bucket("DOWNLOADS")
             .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-        let prefix = format!("jobs/{id}/");
+        let prefix = format!("jobs/{output_id}/");
         let mut usage = R2Usage::default();
-        let result = check_job_files(&mut keys, async |cursor| {
+        let result = find_missing_job_files(&mut keys, async |cursor| {
             let mut list = bucket.list().prefix(&prefix).limit(1_000);
             if let Some(cursor) = cursor {
                 list = list.cursor(cursor);
@@ -324,11 +371,15 @@ pub(crate) async fn files(
         crate::cost::r2(usage);
         record_usage(env, ctx, usage);
         result?;
+        if !keys.is_empty() && (job.retry_started_at.is_none() || keys.len() == expected) {
+            return Err(ApiError::FILES_EXPIRED);
+        }
     }
     let url = req.url().map_err(|_| ApiError::INTERNAL)?;
     let expires = now_ms() / 1_000 + LINK_TTL_SECONDS;
     let files: Vec<Value> = job
         .files()
+        .filter(|file| !keys.contains(&object_key(output_id, &file.name)))
         .map(|file| {
             let signature = link_signature(caller.key(), &job.id, &file.name, expires);
             let mut link = url.clone();
@@ -355,7 +406,7 @@ pub(crate) async fn files(
 }
 
 // One prefix listing checks a typical album without issuing a HEAD per track.
-async fn check_job_files(
+async fn find_missing_job_files(
     keys: &mut HashSet<String>,
     mut list_page: impl AsyncFnMut(Option<&str>) -> Result<(Vec<String>, Option<String>), ApiError>,
 ) -> Result<(), ApiError> {
@@ -365,10 +416,10 @@ async fn check_job_files(
         for key in found {
             keys.remove(&key);
         }
-        if keys.is_empty() {
+        if keys.is_empty() || next.is_none() {
             return Ok(());
         }
-        cursor = Some(next.ok_or(ApiError::FILES_EXPIRED)?);
+        cursor = next;
     }
 }
 
@@ -399,7 +450,7 @@ pub(crate) async fn file(
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-    let key = object_key(id, name);
+    let key = object_key(job.output_id(), name);
     let head = req.inner().method() == "HEAD";
     let header = |name| req.headers().get(name).map_err(|_| ApiError::INTERNAL);
     let if_none_match = header("If-None-Match")?;
@@ -745,7 +796,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn job_records_with_expired_objects_return_gone() {
+    fn file_listing_tracks_missing_objects_across_pages() {
         let track = "jobs/test/track.flac".to_owned();
         let booklet = "jobs/test/booklet.pdf".to_owned();
         let found = |last_page: Vec<String>| {
@@ -755,20 +806,20 @@ mod tests {
                 (Some("second-page"), (last_page, None)),
             ]
             .into_iter();
-            check_job_files(&mut keys, async |cursor| {
+            let result = find_missing_job_files(&mut keys, async |cursor| {
                 let (expected, page) = pages.next().unwrap();
                 assert_eq!(cursor, expected);
                 Ok(page)
             })
             .now_or_never()
-            .unwrap()
+            .unwrap();
+            assert!(result.is_ok());
+            keys
         };
-        assert!(found(vec![booklet.clone()]).is_ok());
-        let expired = found(vec!["jobs/test/another.pdf".into()]).err().unwrap();
-        assert_eq!(expired.status(), 410);
+        assert!(found(vec![booklet.clone()]).is_empty());
         assert_eq!(
-            expired.body("test-request")["error"]["code"],
-            "files_expired"
+            found(vec!["jobs/test/another.pdf".into()]),
+            HashSet::from([booklet])
         );
     }
 

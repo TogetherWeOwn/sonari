@@ -309,13 +309,14 @@ mod tests {
             quality: 6,
             callback_url: Some("https://callback.example/done?key=private".to_owned()),
             max_retries: None,
+            track_ids: None,
         };
         let album = json!({"tracks": {"items": [{"id": "1"}, {"id": "2"}]}});
         let mut job = Job::new(
             format!("00000000-0000-4000-8000-0000000000{suffix:02}"),
             "service".to_owned(),
             &request,
-            plan(request.kind, &album).unwrap(),
+            plan(request.kind, &album, None).unwrap(),
             created_at,
         );
         job.key_sha256 = hash.to_owned();

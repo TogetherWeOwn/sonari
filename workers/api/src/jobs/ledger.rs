@@ -6,7 +6,7 @@
 
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
-    R2Usage, StoredFile, UploadCheckpoint,
+    R2Usage, Retry, StoredFile, UploadCheckpoint,
 };
 use std::time::Duration;
 
@@ -110,8 +110,16 @@ pub(crate) enum Command {
         key_sha256: String,
         label: String,
     },
+    Retry {
+        id: String,
+        key_sha256: String,
+        label: String,
+        max_jobs_in_flight: u32,
+    },
     CanWrite {
         id: String,
+        #[serde(default)]
+        retry_started_at: Option<u64>,
     },
     CleanupPending {
         id: String,
@@ -210,6 +218,12 @@ pub(crate) struct Cancelled {
     pub job: Job,
     pub changed: bool,
     pub notify: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Retried {
+    pub job: Job,
+    pub result: Retry,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -371,8 +385,36 @@ impl DurableObject for JobLedger {
                     notify,
                 }))
             }
-            Command::CanWrite { id } => {
-                let can_write = load(&storage, &id).await?.is_some_and(|job| !job.cancelled);
+            Command::Retry {
+                id,
+                key_sha256,
+                label,
+                max_jobs_in_flight,
+            } => {
+                let job = load(&storage, &id).await?.filter(|job| {
+                    job.owned_by(&key_sha256) && super::can_access_kind(&label, job.kind())
+                });
+                let Some(mut job) = job else {
+                    return Response::from_json(&Option::<Retried>::None);
+                };
+                let mut meta = meta(&storage).await?;
+                let result = meta.retry(&mut job, max_jobs_in_flight, crate::random_id()?, now);
+                if matches!(result, Retry::Started(_)) {
+                    arm(&storage, now).await?;
+                    let key = key_usage_key(&utc_day(now), &job.key_sha256);
+                    let mut counts = key_counts(&storage, &key).await?;
+                    counts.jobs_today += 1;
+                    save(&storage, &job, &meta, Some((key, counts))).await?;
+                }
+                Response::from_json(&Some(Retried { job, result }))
+            }
+            Command::CanWrite {
+                id,
+                retry_started_at,
+            } => {
+                let can_write = load(&storage, &id)
+                    .await?
+                    .is_some_and(|job| !job.cancelled && job.retry_started_at == retry_started_at);
                 Response::from_json(&can_write)
             }
             Command::CleanupPending { id } => {
@@ -816,7 +858,7 @@ async fn prune(storage: &Storage, now: u64) -> Result<()> {
     let cutoff = now.saturating_sub(RETENTION_MS);
     for key in keys(storage, JOB_PREFIX).await? {
         let job: Option<Job> = storage.get(&key).await?;
-        if job.is_none_or(|job| job.created_at < cutoff) {
+        if job.is_none_or(|job| job.started_at() < cutoff) {
             storage.delete(&key).await?;
         }
     }

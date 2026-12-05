@@ -306,6 +306,7 @@ pub(super) fn fixture_job(now: u64) -> Job {
         quality: 5,
         callback_url: None,
         max_retries: None,
+        track_ids: None,
     };
     let plan = Plan {
         title: Some("Canary fixture".into()),

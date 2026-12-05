@@ -31,7 +31,7 @@ async fn load_pages(
         items.extend(take_items(&mut page, offset, total)?);
     }
     metadata["tracks"]["items"] = Value::Array(items);
-    plan(JobKind::Playlist, &metadata).map_err(ApiError::from)
+    plan(JobKind::Playlist, &metadata, None).map_err(ApiError::from)
 }
 
 fn reported_total(page: &Value) -> Option<u64> {

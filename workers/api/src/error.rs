@@ -72,6 +72,7 @@ errors! {
     INVALID_MATCH_BATCH_SIZE => (400, "invalid_match_batch_size", false, "A match batch must contain between 1 and 50 items."),
     INVALID_MATCH_QUERY => (400, "invalid_match_query", false, "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together."),
     INVALID_MAX_RETRIES => (400, "invalid_max_retries", false, "The job retry ceiling must be an integer from zero through six."),
+    INVALID_TRACK_IDS => (400, "invalid_track_ids", false, "Supply one to 200 distinct positive track IDs in an array on album jobs only."),
     INVALID_PAGINATION => (400, "invalid_pagination", false, "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed."),
     INVALID_QUALITY => (400, "invalid_quality", false, "The requested quality must be one of 27, 7, 6 or 5."),
     INVALID_REQUEST_URL => (400, "invalid_request_url", false, "The Worker could not parse the request URL."),
@@ -93,6 +94,8 @@ errors! {
     KEY_ROTATION_IN_PROGRESS => (409, "key_rotation_in_progress", false, "The previous credential is still in its overlap window."),
     JOB_LEDGER_UNAVAILABLE => (503, "job_ledger_unavailable", true, "The Worker could not access the job ledger."),
     JOB_NOT_CANCELLABLE => (409, "job_not_cancellable", false, "The job has already finished."),
+    JOB_NOT_RETRYABLE => (409, "job_not_retryable", false, "Only a finished job with failed or cancelled tracks can start a retry."),
+    TRACK_NOT_IN_ALBUM => (422, "track_not_in_album", false, "At least one requested track does not belong to this album."),
     JOBS_IN_FLIGHT_LIMIT => (429, "jobs_in_flight_limit", true, "This key already has its maximum number of active jobs."),
     LENGTH_REQUIRED => (411, "length_required", false, "A valid Content-Length header is required for this request."),
     LINK_INVALID_OR_EXPIRED => (403, "link_invalid_or_expired", false, "The proof for a stored-file GET or HEAD is missing, expired, or invalid for the current key and file. GET provides this code in its error body. HEAD returns status 403 and provides this code in X-Error-Code."),
@@ -219,6 +222,7 @@ impl From<CreateError> for ApiError {
             CreateError::InvalidJson => Self::INVALID_JSON,
             CreateError::InvalidMaxRetries => Self::INVALID_MAX_RETRIES,
             CreateError::InvalidQuality => Self::INVALID_QUALITY,
+            CreateError::InvalidTrackIds => Self::INVALID_TRACK_IDS,
             CreateError::UnknownField => Self::UNKNOWN_FIELD,
         }
     }
@@ -232,6 +236,7 @@ impl From<PlanError> for ApiError {
             PlanError::PlaylistHasNoTracks => Self::PLAYLIST_HAS_NO_TRACKS,
             PlanError::PlaylistTooLarge => Self::PLAYLIST_TOO_LARGE,
             PlanError::PlaylistTrackUnavailable => Self::PLAYLIST_TRACK_UNAVAILABLE,
+            PlanError::TrackNotInAlbum => Self::TRACK_NOT_IN_ALBUM,
             PlanError::TrackUnavailable => Self::TRACK_UNAVAILABLE,
         }
     }

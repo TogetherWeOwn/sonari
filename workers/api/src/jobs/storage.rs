@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use catalog_core::jobs::{multipart_etag, object_checksum, PartBuffer, R2Usage, PART_BYTES};
+use catalog_core::jobs::{multipart_etag, object_checksum, Job, PartBuffer, R2Usage, PART_BYTES};
 use futures_util::{stream, stream::LocalBoxStream, StreamExt};
 use worker::{Bucket, Env, Error, HttpMetadata};
 
@@ -14,10 +14,16 @@ use super::source::{Chunks, SourceError};
 const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
-pub(super) async fn ensure_job_can_write(env: &Env, id: &str) -> Result<(), SourceError> {
-    let active = ledger::call::<bool>(env, &Command::CanWrite { id: id.to_owned() })
-        .await
-        .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
+pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), SourceError> {
+    let active = ledger::call::<bool>(
+        env,
+        &Command::CanWrite {
+            id: job.id.clone(),
+            retry_started_at: job.retry_started_at,
+        },
+    )
+    .await
+    .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
     if active {
         Ok(())
     } else {
@@ -29,12 +35,12 @@ pub(super) async fn ensure_job_can_write(env: &Env, id: &str) -> Result<(), Sour
 /// multipart uploads through the normal upload error path.
 pub(super) fn job_body<'a>(
     env: &'a Env,
-    id: &'a str,
+    job: &'a Job,
     body: Chunks,
 ) -> LocalBoxStream<'a, Result<Vec<u8>, SourceError>> {
     stream::try_unfold((body, 0), move |(mut body, remaining)| async move {
         let remaining = if remaining == 0 {
-            ensure_job_can_write(env, id).await?;
+            ensure_job_can_write(env, job).await?;
             CANCELLATION_CHECK_BYTES
         } else {
             remaining
@@ -49,7 +55,7 @@ pub(super) fn job_body<'a>(
 
 pub(super) async fn upload_asset(
     env: &Env,
-    job: &str,
+    job: &Job,
     bucket: &Bucket,
     key: &str,
     content_type: &str,
