@@ -2372,11 +2372,15 @@
                     "title": {"type": ["string", "null"]},
                     "isrc": {"type": ["string", "null"]},
                     "status": {"type": "string", "enum": ["queued", "running", "done", "failed"]},
-                    "attempts": {"type": "integer", "minimum": 0},
+                    "attempts": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "Transfer attempts counted against the retry limits. An attempt that failed only because the service's job ledger was briefly unreachable is not counted, up to 8 times per track."
+                    },
                     "retry_count": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Number of transfer attempts after the first."
+                      "description": "Number of counted transfer attempts after the first."
                     },
                     "last_error_code": {
                       "type": ["string", "null"],
@@ -2520,7 +2524,7 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 6,
-            "description": "Optional shared ceiling per job run on extra track transfer attempts and automatic callback retries. Manual callback redelivery resets callback attempts while earlier track retries still count. When this value is set, asset errors are recorded after one processing pass."
+            "description": "Optional shared ceiling per job run on extra counted track transfer attempts and automatic callback retries. Attempts lost to a brief job ledger outage are not counted, up to 8 times per track. Manual callback redelivery resets callback attempts while earlier track retries still count. When this value is set, asset errors are recorded after one processing pass."
           }
         },
         "additionalProperties": false,
