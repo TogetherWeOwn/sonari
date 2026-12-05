@@ -108,7 +108,7 @@ async fn run(
         check("health", probe_health(env, version.as_deref())).await,
         check("bad_key", async {
             let bad_key = random_id().map_err(|_| ApiError::INTERNAL)?;
-            expect_denied(env, &bad_key, Route::Search.access(), 401)
+            expect_denied(env, &bad_key, Route::Search.access(), 401).await
         })
         .await,
     ];
@@ -121,7 +121,7 @@ async fn run(
                 ok: true,
                 error: None,
             });
-            checks.push(check("catalog_search", async { probe_search(&caller, env) }).await);
+            checks.push(check("catalog_search", probe_search(&caller, env)).await);
             checks.push(check("job_status", probe_job(env)).await);
             checks.push(check("signed_object_head", probe_object(env, &caller)).await);
         }
@@ -199,25 +199,25 @@ async fn probe_health(env: &Env, version: Option<&str>) -> Result<(), ApiError> 
         .ok_or(ApiError::CANARY_RESPONSE_MISMATCH)
 }
 
-fn expect_denied(env: &Env, key: &str, access: Access, status: u16) -> Result<(), ApiError> {
+async fn expect_denied(env: &Env, key: &str, access: Access, status: u16) -> Result<(), ApiError> {
     let init = RequestInit::new();
     init.headers
         .set("Authorization", &format!("Bearer {key}"))
         .map_err(|_| ApiError::INTERNAL)?;
     let request =
         Request::new_with_init("https://canary.invalid/", &init).map_err(|_| ApiError::INTERNAL)?;
-    match authenticate(&request, env, access) {
+    match authenticate(&request, env, access).await {
         Err(error) if error.status() == status => Ok(()),
         _ => Err(ApiError::CANARY_RESPONSE_MISMATCH),
     }
 }
 
-fn probe_search(caller: &Caller, env: &Env) -> Result<(), ApiError> {
+async fn probe_search(caller: &Caller, env: &Env) -> Result<(), ApiError> {
     // The fixture credential must never be accepted by the public catalog or
     // download handlers, including if it was added to the regular key policy.
-    expect_denied(env, caller.key(), Access::Catalog, 401)?;
-    expect_denied(env, caller.key(), Access::Download, 403)?;
-    expect_denied(env, caller.key(), Access::Owner, 403)?;
+    expect_denied(env, caller.key(), Access::Catalog, 401).await?;
+    expect_denied(env, caller.key(), Access::Download, 403).await?;
+    expect_denied(env, caller.key(), Access::Owner, 403).await?;
     fixture_search()
 }
 
