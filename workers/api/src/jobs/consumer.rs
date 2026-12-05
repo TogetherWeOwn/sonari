@@ -1,7 +1,7 @@
 //! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
 
 use catalog_core::jobs::{
-    callback_signature, object_key, track_retry_delay, AssetKind, Outcome, Policies, R2Usage,
+    callback_signature, hex, object_key, track_retry_delay, AssetKind, Outcome, Policies, R2Usage,
     StoredFile,
 };
 use futures_util::{stream, StreamExt};
@@ -338,7 +338,7 @@ async fn store_booklet(
     url: &str,
     usage: &mut R2Usage,
 ) -> Result<u64, SourceError> {
-    let cache_key = format!("cache/booklets/v1/{:x}", Sha256::digest(url.as_bytes()));
+    let cache_key = format!("cache/booklets/v1/{}", hex(&Sha256::digest(url.as_bytes())));
     if let Some(body) = read_booklet(bucket, &cache_key, usage).await {
         return storage::upload(bucket, job_key, PDF, body, usage).await;
     }
