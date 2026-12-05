@@ -61,7 +61,7 @@ try:
         raise SystemExit(f"{url} still answers after delete")
     print(f"{now()} {url} no longer answers ({last})")
 finally:
-    c, b = S.http("DELETE", f"{base}/workers/scripts/{name}", tok)  # never leave the throwaway behind
+    c, b = S.http("DELETE", f"{base}/workers/scripts/{name}?force=true", tok)  # never leave the throwaway behind
     if c not in (200, 404):  # 404 = the sweep already deleted it
         print(f"::error::{now()} cleanup DELETE of {name} failed: {c}; the daily sweep retries once it expires")
         raise SystemExit(1)

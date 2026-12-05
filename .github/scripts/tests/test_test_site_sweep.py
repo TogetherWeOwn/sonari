@@ -46,7 +46,7 @@ class FakeCF:
                                       ("storage/kv/namespaces", "id"), ("hyperdrive/configs", "id")):
                 if path.startswith(collection + "/"):
                     self.data[collection] = [entry for entry in self.data[collection]
-                                             if entry[field] != path.split("/")[-1]]
+                                             if entry[field] != path.split("/")[-1].split("?")[0]]
                     break
         return True, 200, {}
 
@@ -63,7 +63,7 @@ class T(unittest.TestCase):
                     r2=[{"name": "ts-sonari-pr42-files", "creation_date": iso(1)}])
         rc, out = run(cf, "--apply", prs={42: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr42-api", "d1/database/u1", "r2/buckets/ts-sonari-pr42-files"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr42-api?force=true", "d1/database/u1", "r2/buckets/ts-sonari-pr42-files"])
     def test_merged_pr_deletes_every_resource_type_in_order(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr6-api", "created_on": iso(1), "modified_on": iso(1)}],
                     d1=[{"name": "ts-sonari-pr6-db", "uuid": "u6", "created_at": iso(1)}],
@@ -75,7 +75,7 @@ class T(unittest.TestCase):
                                 {"name": "sonari-pg", "id": "hreal", "created_on": iso(900)}])
         rc, out = run(cf, "--apply", prs={6: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr6-api", "queues/q6", "hyperdrive/configs/h6",
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr6-api?force=true", "queues/q6", "hyperdrive/configs/h6",
                                       "storage/kv/namespaces/k6", "d1/database/u6", "r2/buckets/ts-sonari-pr6-files"])
     def test_queue_and_hyperdrive_only_site_deleted_when_old(self):
         cf = FakeCF(queues=[{"queue_name": "ts-sonari-load-jobs", "queue_id": "q1", "created_on": iso(80), "modified_on": iso(80)}],
@@ -90,7 +90,7 @@ class T(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "ts-sonari-invite-api", "created_on": iso(30), "modified_on": iso(25)},
                              {"id": "ts-sonari-pr9-api", "created_on": iso(25), "modified_on": iso(1)}])
         run(cf, "--apply")
-        self.assertEqual(sorted(cf.deleted), ["workers/scripts/ts-sonari-invite-api", "workers/scripts/ts-sonari-pr9-api"])
+        self.assertEqual(sorted(cf.deleted), ["workers/scripts/ts-sonari-invite-api?force=true", "workers/scripts/ts-sonari-pr9-api?force=true"])
     def test_dry_run_deletes_nothing(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)}],
                     kv=[{"title": "ts-sonari-orphan-credentials", "id": "k1"}])
@@ -117,6 +117,16 @@ class T(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "protected kv"):
             run(cf, "--apply", prs={5: "merged"})
         self.assertEqual(cf.deleted, [])
+    def test_protected_worker_references_prevent_forced_delete(self):
+        worker = "ts-sonari-pr5-api"
+        for binding in ({"type": "service", "service": worker},
+                        {"type": "durable_object_namespace", "script_name": worker}):
+            with self.subTest(binding=binding):
+                cf = FakeCF(scripts=[{"id": worker, "created_on": iso(25)}])
+                cf.bindings["catalog-api"] = [binding]
+                with self.assertRaisesRegex(RuntimeError, "protected worker"):
+                    run(cf, "--apply")
+                self.assertEqual(cf.deleted, [])
     def test_worker_with_an_ordinary_route_blocks_cleanup(self):
         worker = "ts-sonari-pr5-api"
         cf = FakeCF(scripts=[{"id": worker, "created_on": iso(25)}])
@@ -141,7 +151,7 @@ class T(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr1-api", "created_on": iso(1), "modified_on": iso(1)},
                              {"id": "ts-sonari-pr2-api", "created_on": iso(1), "modified_on": iso(1)}])
         run(cf, "--apply", "--only", "ts-sonari-pr1", prs={1: "closed", 2: "closed"})
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
 
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
@@ -155,7 +165,7 @@ class KV(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr4-api", "created_on": iso(1), "modified_on": iso(1)}],
                     kv=[{"title": "ts-sonari-pr4-kv", "id": "k4"}])
         run(cf, "--apply", prs={4: "merged"})
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr4-api", "storage/kv/namespaces/k4"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr4-api?force=true", "storage/kv/namespaces/k4"])
     def test_kv_of_other_project_untouched(self):
         cf = FakeCF(kv=[{"title": "sonari-credentials", "id": "k9"}, {"title": "ts-nntunev2-pr1-kv", "id": "k8"}])
         run(cf, "--apply"); self.assertEqual(cf.deleted, []); self.assertEqual(cf.kv_marks, {})
@@ -178,7 +188,7 @@ class ImmediateDelete(unittest.TestCase):
         rc, out = run(cf, "--apply", "--delete-key", "pr1")
         self.assertEqual(rc, 1)  # FakeCF does not remove deleted entries from inventory.
         self.assertIn("ts-sonari-pr1: 2 resources remaining", out)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api",
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true",
                                       "storage/kv/namespaces/k1"])
         self.assertEqual(cf.kv_marks, {})
         self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)])
@@ -196,7 +206,7 @@ class ImmediateDelete(unittest.TestCase):
         rc, out = run(cf, "--apply", "--delete-key", "pr1")
         self.assertEqual(rc, 0)
         self.assertIn("ts-sonari-pr1: 0 resources remaining", out)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true"])
         sleep.assert_called_once_with(2)
 
     def test_rejects_resource_names_in_place_of_key(self):
@@ -209,7 +219,7 @@ class QueueCleanup(unittest.TestCase):
     worker = "ts-sonari-pr1-api"
     queue = "ts-sonari-pr1-jobs"
     consumer_path = "queues/q1/consumers/c1"
-    worker_path = f"workers/scripts/{worker}"
+    worker_path = f"workers/scripts/{worker}?force=true"
 
     def site(self):
         cf = FakeCF(scripts=[{"id": self.worker, "created_on": iso(1)}],
@@ -301,6 +311,15 @@ class KVErr(unittest.TestCase):
         self.assertEqual(S.Cloudflare("t", "a", http=http2).kv_seen("n", NOW, mark=True), NOW)
 
 class P(unittest.TestCase):
+    def test_r2_object_paging_honors_explicit_final_page(self):
+        http = Mock(side_effect=[
+            (200, {"result": [{"key": "first"}], "result_info": {"is_truncated": True, "cursor": "next"}}),
+            (200, {"result": [{"key": "last"}], "result_info": {"is_truncated": False, "cursor": "end"}}),
+        ])
+        cf = S.Cloudflare("t", "a", http=http)
+        self.assertEqual(cf.get_all("r2/buckets/test/objects"), [{"key": "first"}, {"key": "last"}])
+        self.assertEqual(http.call_count, 2)
+
     def test_confirms_repository_access_before_treating_pr_as_missing(self):
         http = Mock(side_effect=[(404, {}), (200, [])])
         self.assertEqual(S.pr_state("org/repo", 123, "fixture", http), "missing")

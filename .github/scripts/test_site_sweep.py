@@ -82,6 +82,12 @@ class Cloudflare:
                 raise RuntimeError(f"Invalid list response for {path}")
             info = body.get("result_info") or {}
             next_cursor = info.get("cursor") or result_cursor
+            if path.endswith("/objects"):
+                truncated = info.get("is_truncated")
+                if truncated is False:
+                    next_cursor = None
+                elif truncated is True and not next_cursor:
+                    raise RuntimeError(f"Missing continuation cursor for {path}")
             first = json.dumps(res[0], sort_keys=True) if res else None
             if not res or first in seen:  # empty, or an endpoint that ignores paging
                 if next_cursor or (cursor and res) or (info.get("total_count") or 0) > len(out):
@@ -280,7 +286,7 @@ def detach_queues(cf, items):
 def remove(cf, item):
     k = item["kind"]
     if k == "worker":
-        return cf.delete(f"workers/scripts/{item['id']}")
+        return cf.delete(f"workers/scripts/{item['id']}?force=true")
     if k == "d1":
         return cf.delete(f"d1/database/{item['id']}")
     if k == "queue":
@@ -313,7 +319,8 @@ def check_scope(cf, prefix, items):
         raise RuntimeError("Sweep prefix does not match the configured test-site deployment")
 
     kinds = {"kv_namespace": ("kv", "namespace_id"), "r2_bucket": ("r2", "bucket_name"),
-             "queue": ("queue", "queue_name")}
+             "queue": ("queue", "queue_name"), "service": ("worker", "service"),
+             "durable_object_namespace": ("worker", "script_name")}
     protected = set()
     for env in (config, config["env"]["staging"]):
         worker = env["name"]
@@ -324,10 +331,19 @@ def check_scope(cf, prefix, items):
         settings = cf.read(f"workers/scripts/{worker}/settings")
         if settings is None:
             continue
-        for binding in settings["bindings"]:
+        bindings = settings.get("bindings")
+        if not isinstance(bindings, list):
+            raise RuntimeError(f"Invalid bindings for protected Worker {worker}")
+        for binding in bindings:
             if binding["type"] in kinds:
                 kind, field = kinds[binding["type"]]
-                protected.add((kind, binding[field]))
+                # With no script_name, a Durable Object lives in the binding Worker.
+                destination = binding.get(field)
+                if destination is None and field == "script_name":
+                    destination = worker
+                if not isinstance(destination, str) or not destination:
+                    raise RuntimeError(f"Invalid {binding['type']} binding for protected Worker {worker}")
+                protected.add((kind, destination))
 
     names = {item["name"] for item in items if item["kind"] == "worker"}
     for domain in cf.get_all("workers/domains"):

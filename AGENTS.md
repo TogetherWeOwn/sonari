@@ -60,7 +60,8 @@ After recording proof, dispatch the same workflow with the same `key` and
 sweep removes abandoned sites after 24 hours, or sooner if their keyed PR
 closes or disappears. A dispatch with no inputs inventories test resources
 and lists Worker secret names. Use `apply=true` to run a live sweep after the
-dry run.
+dry run. If a test Worker has a custom domain or route, the sweep stops before
+making changes. Resolve the routing violation before retrying.
 
 The `test-sites` Actions environment accepts deployments from `main`. It holds
 the staging Worker secret values and an account token for Workers Scripts,
