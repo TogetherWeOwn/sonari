@@ -5,8 +5,11 @@ export type MatchLookup =
   | { artist: string; title: string; isrc?: never; upc?: never };
 
 export type MatchQuery = MatchLookup & {
+  /** Maximum candidates, from 1 to 50. Defaults to 10. */
   limit?: number;
+  /** Expected duration in seconds, from 1 to 4294967295. */
   duration?: number;
+  /** Prefer explicit (true) or clean (false) versions. */
   explicit?: boolean;
 };
 
@@ -39,9 +42,12 @@ export interface MatchResult {
 
 export type MatchBatchItemErrorCode =
   | "internal_error"
+  | "invalid_duration"
+  | "invalid_explicit"
   | "invalid_identifier"
   | "invalid_isrc"
   | "invalid_match_query"
+  | "invalid_pagination"
   | "invalid_search_query"
   | "invalid_upc"
   | "job_ledger_unavailable"
@@ -71,7 +77,7 @@ export type MatchBatchRequestErrorCode =
 
 export interface MatchBatchRequest {
   /** 1 to 50 lookups. */
-  items: MatchLookup[];
+  items: MatchQuery[];
 }
 
 export type MatchBatchItem = MatchResult | {

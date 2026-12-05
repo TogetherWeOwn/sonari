@@ -124,6 +124,26 @@ mod tests {
         let inputs = &schemas["MatchBatchRequest"]["properties"]["items"];
         assert_eq!(inputs["minItems"], 1);
         assert_eq!(inputs["maxItems"], 50);
+        assert_eq!(
+            inputs["items"]["$ref"],
+            "#/components/schemas/MatchBatchLookup"
+        );
+
+        let properties = &schemas["MatchBatchLookup"]["properties"];
+        let parameters = paths["/v1/match"]["get"]["parameters"].as_array().unwrap();
+        for option in ["limit", "duration", "explicit"] {
+            let single = parameters
+                .iter()
+                .find(|parameter| parameter["name"] == option)
+                .unwrap();
+            let mut batch = properties[option].as_object().unwrap().clone();
+            batch.remove("description");
+            assert_eq!(
+                serde_json::Value::Object(batch),
+                single["schema"],
+                "{option}"
+            );
+        }
 
         let typescript = include_str!("../match-contract.ts");
         let (_, error_types) = typescript

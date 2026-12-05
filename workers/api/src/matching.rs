@@ -37,21 +37,11 @@ impl Lookup {
     pub(crate) fn parse(url: &Url) -> Result<Self, ApiError> {
         let query = Query::parse(url)?;
         let text = |key| query.get(key).and_then(nonblank);
-        let limit = query.number("limit", DEFAULT_LIMIT)?;
-        if !(1..=50).contains(&limit) {
-            return Err(ApiError::INVALID_PAGINATION);
-        }
+        let limit = match_limit(Some(query.number("limit", DEFAULT_LIMIT)?))?;
         let mode = Mode::parse(text("isrc"), text("upc"), text("artist"), text("title"))?;
         let duration = query
             .get("duration")
-            .map(|value| {
-                value
-                    .trim()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|&value| value > 0)
-                    .ok_or(ApiError::INVALID_DURATION)
-            })
+            .map(|value| match_duration(value.trim().parse().ok()))
             .transpose()?;
         let explicit = query
             .get("explicit")
@@ -66,14 +56,29 @@ impl Lookup {
 
     pub(crate) fn from_item(item: Value) -> Result<Self, ApiError> {
         let invalid = ApiError::INVALID_MATCH_QUERY;
-        let object = item.as_object().ok_or(invalid.clone())?;
+        let Value::Object(mut object) = item else {
+            return Err(invalid);
+        };
+        let limit = object
+            .remove("limit")
+            .map(|value| match_limit(item_integer(value)))
+            .transpose()?
+            .unwrap_or(DEFAULT_LIMIT);
+        let duration = object.remove("duration");
+        let explicit = object.remove("explicit");
         let text = |key| object.get(key).and_then(Value::as_str);
         let mode = match object.len() {
             1 => Mode::parse(text("isrc"), text("upc"), None, None)?,
             2 => Mode::parse(None, None, text("artist"), text("title"))?,
             _ => return Err(invalid),
         };
-        Ok(Self::new(mode, DEFAULT_LIMIT, None, None))
+        let duration = duration
+            .map(|value| match_duration(item_integer(value)))
+            .transpose()?;
+        let explicit = explicit
+            .map(|value| value.as_bool().ok_or(ApiError::INVALID_EXPLICIT))
+            .transpose()?;
+        Ok(Self::new(mode, limit, duration, explicit))
     }
 
     fn new(mode: Mode, limit: u32, duration: Option<u32>, explicit: Option<bool>) -> Self {
@@ -167,6 +172,22 @@ impl Mode {
 fn nonblank(value: &str) -> Option<&str> {
     let value = value.trim();
     (!value.is_empty()).then_some(value)
+}
+
+fn item_integer(value: Value) -> Option<u32> {
+    value.as_u64().and_then(|value| u32::try_from(value).ok())
+}
+
+fn match_limit(limit: Option<u32>) -> Result<u32, ApiError> {
+    limit
+        .filter(|limit| (1..=50).contains(limit))
+        .ok_or(ApiError::INVALID_PAGINATION)
+}
+
+fn match_duration(duration: Option<u32>) -> Result<u32, ApiError> {
+    duration
+        .filter(|&seconds| seconds > 0)
+        .ok_or(ApiError::INVALID_DURATION)
 }
 
 #[derive(Deserialize, Serialize)]
