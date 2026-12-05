@@ -7,6 +7,7 @@ use catalog_core::track_file::{signature, Redacted, FORMATS, INTENT};
 use serde_json::{json, Value};
 use worker::{Env, Headers, Response, Url};
 
+use crate::session_rejection::SessionRejection;
 use crate::{credentials, now_ms, routes::Query, session, upstream, ApiError};
 
 thread_local! {
@@ -167,12 +168,12 @@ impl FileRequest<'_> {
             .map_err(|_| ApiError::UPSTREAM)?;
         let mut response = upstream::get(self.env, &url, headers).await?;
         let status = response.status_code();
-        let body = if matches!(status, 200 | 400 | 401 | 403 | 404) {
+        let body = if matches!(status, 200 | 400 | 401 | 403 | 404 | 409) {
             response.json::<Value>().await.unwrap_or(Value::Null)
         } else {
             Value::Null
         };
-        interpret(
+        let result = interpret(
             status,
             &body,
             format_id,
@@ -182,7 +183,13 @@ impl FileRequest<'_> {
                 self.token.expose(),
                 sig.expose(),
             ],
-        )
+        );
+        match result {
+            Err(error) if error.code() == ApiError::SESSION_CONFLICT.code() => {
+                Err(SessionRejection::retry_later(response.headers()))
+            }
+            result => result,
+        }
     }
 }
 
@@ -253,6 +260,13 @@ fn interpret(
     requested: u8,
     sensitive: &[&str],
 ) -> Result<Reply, ApiError> {
+    if matches!(status, 200 | 400 | 401 | 403 | 409) {
+        match SessionRejection::from_json(body) {
+            Some(SessionRejection::Conflict) => return Err(ApiError::SESSION_CONFLICT),
+            Some(SessionRejection::Revoked) => return Err(ApiError::SESSION_EXPIRED),
+            None => {}
+        }
+    }
     let message = body["message"].as_str().unwrap_or_default();
     if matches!(status, 400 | 401 | 403)
         && (rejects_app(message) || body["code"].as_str().is_some_and(rejects_app))
@@ -536,6 +550,30 @@ mod tests {
     }
 
     #[test]
+    fn signing_conflicts_stop_format_and_credential_fallbacks() {
+        let mut requested = Vec::new();
+        let result = ready(resolve_quality(27, async |format| {
+            requested.push(format);
+            interpret(
+                401,
+                &json!({"code": "SessionConflict", "message": "Invalid request signature"}),
+                format,
+                &[],
+            )
+        }));
+        assert_eq!(requested, [27]);
+        assert_eq!(result.err().unwrap().code(), "session_conflict");
+    }
+
+    #[test]
+    fn signing_token_revocation_uses_the_existing_session_recovery_path() {
+        let result = interpret(403, &json!({"code": "SessionRevoked"}), 6, &[]);
+        assert_eq!(result.err().unwrap().code(), "session_expired");
+        let result = interpret(403, &json!({"code": "TrackRestrictedByTerritory"}), 6, &[]);
+        assert!(matches!(result, Ok(Reply::Restricted)));
+    }
+
+    #[test]
     fn signed_file_errors_and_logs_exclude_upstream_secrets_and_urls() {
         let values = [
             "123456789",
@@ -550,6 +588,7 @@ mod tests {
         let route = Route::from_path("/v1/tracks/123/file");
         for (status, message, expected) in [
             (401, "Expired login", "session_expired"),
+            (409, "Concurrent playback", "session_conflict"),
             (
                 400,
                 "Invalid request signature",
@@ -575,6 +614,9 @@ mod tests {
             });
             if status != 403 {
                 body["restrictions"] = json!([]);
+            }
+            if status == 409 {
+                body["error"] = json!({"code": "SessionConflict", "detail": diagnostic});
             }
             let result = ready(resolve_quality(27, async |format| {
                 interpret(status, &body, format, sensitive)

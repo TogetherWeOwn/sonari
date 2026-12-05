@@ -1,26 +1,30 @@
 use serde_json::{json, Value};
-use worker::{Response, Result, Url};
+use worker::{Request, Response, Result, Url};
 
 const API: &str = "/api.json/0.2/";
 const FLAC_URL: &str = "https://audio.example.invalid/fixture.flac";
 const FLAC: &[u8] = include_bytes!("../../../../crates/core/src/tagger/testdata/input.flac");
 const FIRST_TRACK: u64 = 700_000;
 
-pub(super) fn respond(url: &Url) -> Result<Response> {
+const COEXIST_USER: &str = "fixture-coexist-user";
+const COEXIST_SESSION_PREFIX: &str = "fixture-coexist-session-";
+const RETRY_AFTER: &str = "25";
+
+pub(super) fn respond(request: &Request) -> Result<Response> {
+    let url = request.url()?;
+    let token = request.headers().get("X-User-Auth-Token")?;
+    let track = match url.host_str() {
+        Some("www.qobuz.com") => coexist_track(&url, &["track/get", "track/getFileUrl"]),
+        Some("audio.example.invalid") => coexist_track(&url, &["/fixture.flac"]),
+        _ => None,
+    };
+    if let Some(track) = track {
+        return coexist_response(&url, track, token.as_deref());
+    }
+
     let response = match url.host_str() {
-        Some("www.qobuz.com") => api_response(url),
-        Some("audio.example.invalid") if url.path() == "/fixture.flac" => {
-            worker::console_log!(r#"{{"event":"load_fixture_audio_fetch"}}"#);
-            let chunks = FLAC
-                .chunks(4096)
-                .map(|chunk| Ok::<_, worker::Error>(chunk.to_vec()));
-            let mut response = Response::from_stream(futures_util::stream::iter(chunks))?;
-            response.headers_mut().set("Content-Type", "audio/flac")?;
-            response
-                .headers_mut()
-                .set("Content-Length", &FLAC.len().to_string())?;
-            return Ok(response);
-        }
+        Some("www.qobuz.com") => api_response(&url, token.as_deref()),
+        Some("audio.example.invalid") if url.path() == "/fixture.flac" => return audio(),
         _ => None,
     };
     match response {
@@ -29,7 +33,78 @@ pub(super) fn respond(url: &Url) -> Result<Response> {
     }
 }
 
-fn api_response(url: &Url) -> Option<Value> {
+fn audio() -> Result<Response> {
+    worker::console_log!(r#"{{"event":"load_fixture_audio_fetch"}}"#);
+    let chunks = FLAC
+        .chunks(4096)
+        .map(|chunk| Ok::<_, worker::Error>(chunk.to_vec()));
+    let mut response = Response::from_stream(futures_util::stream::iter(chunks))?;
+    response.headers_mut().set("Content-Type", "audio/flac")?;
+    response
+        .headers_mut()
+        .set("Content-Length", &FLAC.len().to_string())?;
+    Ok(response)
+}
+
+fn coexist_track(url: &Url, endpoints: &[&str]) -> Option<u64> {
+    if !endpoints.contains(&url.path().strip_prefix(API).unwrap_or(url.path())) {
+        return None;
+    }
+    let (_, value) = url.query_pairs().find(|(key, _)| key == "track_id")?;
+    let id = value.parse::<u64>().ok()?;
+    (id >= 10_000_000_000_000 && (1..=4).contains(&(id % 10))).then_some(id)
+}
+
+fn coexist_response(url: &Url, id: u64, token: Option<&str>) -> Result<Response> {
+    let mode = id % 10;
+    let until = id / 10;
+    let active = crate::now_ms() < until;
+    match url.path().strip_prefix(API).unwrap_or(url.path()) {
+        "track/get" => {
+            let mut info = track(1, 1, true);
+            info["id"] = json!(id);
+            info["isrc"] = json!(format!("ZZCOX26{:05}", id % 100_000));
+            Response::from_json(&info)
+        }
+        "track/getFileUrl" if mode == 1 && active => {
+            let mut response =
+                Response::from_json(&json!({"code": "SessionConflict"}))?.with_status(409);
+            response.headers_mut().set("Retry-After", RETRY_AFTER)?;
+            Ok(response)
+        }
+        "track/getFileUrl" => {
+            // Both the player and Worker represent the same simulated account.
+            // The account stays signed in when the Worker renews its stale token.
+            let issued = token
+                .and_then(|token| token.strip_prefix(COEXIST_SESSION_PREFIX))
+                .and_then(|stamp| stamp.parse::<u64>().ok())
+                .unwrap_or_default();
+            if issued == 0 || mode == 4 || (mode == 2 && !active && issued < until) {
+                return Ok(
+                    Response::from_json(&json!({"code": "SessionRevoked"}))?.with_status(401)
+                );
+            }
+            Response::from_json(
+                &json!({"url": format!("{FLAC_URL}?track_id={id}"), "format_id": 6}),
+            )
+        }
+        "/fixture.flac" if (mode == 2 && active) || mode == 3 => {
+            let body =
+                br#"{"error":{"code":"SessionTerminated","detail":"fixture-private-diagnostic"}}"#;
+            let chunks = futures_util::stream::iter([Ok::<_, worker::Error>(body.to_vec())]);
+            let mut response = Response::from_stream(chunks)?.with_status(403);
+            response
+                .headers_mut()
+                .set("Content-Type", "application/json")?;
+            response.headers_mut().set("Retry-After", RETRY_AFTER)?;
+            Ok(response)
+        }
+        "/fixture.flac" => audio(),
+        _ => Response::error("No fixture for request", 404),
+    }
+}
+
+fn api_response(url: &Url, token: Option<&str>) -> Option<Value> {
     let param = |name| {
         url.query_pairs()
             .find(|(key, _)| key == name)
@@ -73,7 +148,14 @@ fn api_response(url: &Url) -> Option<Value> {
         }
         "user/login" => {
             worker::console_log!(r#"{{"event":"load_fixture_login"}}"#);
-            json!({"user_auth_token": "fixture-user", "user": {"id": 1}})
+            let token = if token.is_some_and(|token| {
+                token == COEXIST_USER || token.starts_with(COEXIST_SESSION_PREFIX)
+            }) {
+                format!("{COEXIST_SESSION_PREFIX}{}", crate::now_ms())
+            } else {
+                "fixture-user".into()
+            };
+            json!({"user_auth_token": token, "user": {"id": 1}})
         }
         "user/get" => json!({"id": 1}),
         _ => return None,

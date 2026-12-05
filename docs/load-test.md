@@ -41,6 +41,26 @@ is warmed before the job load.
 The overall runner duration includes the rate probe and three 61-second waits
 for rate windows to clear.
 
+## Playback session rehearsal
+
+Qobuz documents that two devices using the same login can block streaming.
+The response codes for the file-URL API and CDN used by download jobs still
+need live confirmation. The rehearsal uses explicit synthetic conflict and
+revocation replies at both boundaries. Plain CDN authorization failures retain
+their ordinary file-error handling. A CDN revocation triggers a delayed retry
+with a new signed URL. Only a token rejection on the signing API can trigger
+session renewal. An explicit playback conflict also defers other transfers on
+the account for the retry interval.
+[Qobuz support](https://help.qobuz.com/en/articles/10187-can-duo-family-members-listen-to-music-at-the-same-time)
+
+In `workers/api`, build the artifact with
+`RUSTUP_TOOLCHAIN=stable worker-build --release . -- --features load-fixtures --locked`.
+Set `TEST_SITE_SHA` to its full commit SHA and use the test-site Cloudflare
+credentials and `WORKERS_DEV_SUBDOMAIN`. From the repository root, run
+`python3 .github/scripts/deploy-worker.py test-site-coexistence coexist1` with
+a fresh `coexist` key. The script deploys with generated credentials, exercises
+the queue and private R2, and verifies cleanup after the rehearsal.
+
 ## December 5, 2026 measurements
 
 The original Actions run and its unchanged retry both completed the album

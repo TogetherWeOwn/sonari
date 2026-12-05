@@ -13,6 +13,7 @@ pub const MAX_ATTEMPTS: u32 = 3;
 pub const MAX_JOB_RETRIES: u32 = 6;
 const TRANSFER_INTERVAL_MS: u64 = 2_000;
 pub const MAX_RETRY_AFTER_SECONDS: u32 = 300;
+pub const SESSION_CONFLICT_CODE: &str = "session_conflict";
 
 /// Delay before retrying a failed transfer. A server hint can extend the backoff up to the cap.
 pub fn track_retry_delay(attempt: u32, jitter: f64, retry_after: u32) -> u32 {
@@ -856,13 +857,18 @@ impl Meta {
                 retryable,
                 retry_delay,
             } => {
+                let retry_at = now + u64::from(retry_delay.min(MAX_RETRY_AFTER_SECONDS)) * 1_000;
+                if error == SESSION_CONFLICT_CODE {
+                    // Other tracks and direct downloads use the same upstream account.
+                    self.next_transfer_at = self.next_transfer_at.max(retry_at);
+                }
                 task.last_error_code = Some(error.clone());
                 task.error = Some(error);
                 let transfer_retry = can_attempt(task.attempts, job.retries_used, job.max_retries);
                 retry =
                     retryable && !lease.recover_only && (transfer_retry || task.upload.is_some());
                 task.state = if retry {
-                    task.retry_at = now + u64::from(retry_delay) * 1_000;
+                    task.retry_at = retry_at;
                     TaskState::Queued
                 } else {
                     task.upload = None;
@@ -1615,6 +1621,38 @@ mod tests {
         assert_eq!(track_retry_delay(2, 1.0, 0), 24);
         assert_eq!(track_retry_delay(2, 1.0, 60), 60);
         assert_eq!(track_retry_delay(2, 1.0, 999), 300);
+    }
+
+    #[test]
+    fn playback_conflict_pauses_other_transfers_even_when_the_job_cannot_retry() {
+        let mut meta = Meta::default();
+        let mut track = job("track", 1, false);
+        let mut other = job("other", 1, false);
+        track.max_retries = Some(0);
+
+        let token = go(&mut meta, &mut track, 0, 0);
+        let conflict = Outcome::Failed {
+            error: SESSION_CONFLICT_CODE.into(),
+            retryable: true,
+            retry_delay: 25,
+        };
+        assert!(
+            !meta
+                .complete(&mut track, 0, token, conflict.clone(), 100)
+                .retry
+        );
+        assert_eq!(
+            track.tracks[0].error.as_deref(),
+            Some(SESSION_CONFLICT_CODE)
+        );
+        assert_eq!(meta.acquire(&mut other, 0, 1, 2_100), Acquire::Later(23));
+        assert_eq!(meta.acquire_direct(1, 2_100), None);
+
+        meta.complete(&mut track, 0, token, conflict, 10_000);
+        assert_eq!(
+            meta.acquire(&mut other, 0, 1, 25_100),
+            Acquire::Go { token: token + 1 }
+        );
     }
 
     #[test]

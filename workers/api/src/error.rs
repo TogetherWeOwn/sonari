@@ -1,5 +1,5 @@
 use catalog_core::{
-    jobs::{CreateError, PlanError},
+    jobs::{CreateError, PlanError, SESSION_CONFLICT_CODE},
     session::SessionError,
 };
 use serde_json::{json, Value};
@@ -25,7 +25,7 @@ struct UnsatisfiedRange {
 // New HTTP errors must be declared here. The contract test compares this
 // inventory with the error codes and statuses in the published document.
 macro_rules! errors {
-    ($($name:ident => ($status:literal, $code:literal, $retryable:literal, $message:literal)),+ $(,)?) => {
+    ($($name:ident => ($status:literal, $code:expr, $retryable:literal, $message:literal)),+ $(,)?) => {
         impl ApiError {
             $(pub(crate) const $name: Self = Self {
                 status: $status,
@@ -111,6 +111,7 @@ errors! {
     RANGE_NOT_SATISFIABLE => (416, "range_not_satisfiable", false, "The requested byte range does not overlap the file. Content-Range contains the file size."),
     RATE_LIMIT_EXCEEDED => (429, "rate_limit_exceeded", true, "This key has exhausted its Worker request budget. Read the Retry-After header."),
     RATE_LIMIT_UNAVAILABLE => (503, "rate_limit_unavailable", true, "The Worker could not check the request budget for the key."),
+    SESSION_CONFLICT => (503, SESSION_CONFLICT_CODE, true, "The upstream reported another playback session or interrupted the transfer session."),
     SESSION_EXPIRED => (503, "session_expired", false, "The upstream rejected the owner's session and the Worker could not renew it."),
     SESSION_UNAVAILABLE => (503, "session_unavailable", true, "The owner session could not be established or read at this time."),
     SESSION_UNCONFIGURED => (503, "session_unconfigured", false, "The Worker has no configured owner sign-in."),

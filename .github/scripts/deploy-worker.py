@@ -18,6 +18,7 @@ import urllib.parse
 
 import job_contract
 import load_test
+import session_coexistence
 from release_key_policies import parse_policy
 from test_site_sweep import Cloudflare, PROPAGATION_DELAYS, delete_site, queue_attachments, validate_key
 
@@ -810,6 +811,44 @@ def fixture_keys():
     }
 
 
+def test_site_coexistence(key):
+    if not re.fullmatch(r"coexist[a-z0-9]+", key):
+        raise SystemExit("Coexistence site key must start with coexist and identify a fresh run")
+    config = worker_config(True, key)
+    sha, script = config["vars"]["DEPLOY_COMMIT"], config["name"]
+    subdomain = required("WORKERS_DEV_SUBDOMAIN")
+    if not re.fullmatch(r"[a-z0-9-]+", subdomain):
+        raise SystemExit("Invalid WORKERS_DEV_SUBDOMAIN")
+    cf = Cloudflare(required("CLOUDFLARE_API_TOKEN"), required("CLOUDFLARE_ACCOUNT_ID"))
+    keys, secrets = fixture_keys()
+    owner, reader = keys[:2]
+    secrets["QOBUZ_USER_AUTH_TOKEN"] = "fixture-coexist-user"
+    secrets["KEY_POLICIES"] = json.dumps({"reader": {
+        "key_sha256": hashlib.sha256(reader.encode()).hexdigest(),
+        "scopes": ["catalog"],
+    }})
+    base_url = f"https://{script}.{subdomain}.workers.dev"
+    prefix = script.removesuffix(f"{key}-api")
+    check_test_site_routing(script)
+    if cf.read(f"workers/scripts/{script}/settings") is not None:
+        raise SystemExit("Coexistence rehearsal requires a fresh Worker")
+    try:
+        provision_site_kv(config)
+        provision(config, SITE_LIFECYCLE)
+        deploy(config, secrets, sha)
+        check_test_site_routing(script, deployed=True)
+        # Wait for the new version before giving the rehearsal its owner key.
+        status, health = health_check(base_url, sha)
+        if status != 200 or health.get("upstream") != "load-fixtures":
+            raise SystemExit("Coexistence rehearsal requires the fixture-only artifact")
+        verify_transfer_concurrency(config)
+        print(f"Coexistence rehearsal at {base_url} for {sha}", flush=True)
+        session_coexistence.exercise(base_url, sha, (owner, reader))
+    finally:
+        if delete_site(cf, prefix, key, include_databases=False):
+            raise SystemExit("Coexistence site cleanup did not pass")
+
+
 def test_site_load(key):
     if not re.fullmatch(r"load[0-9]+x[0-9]+", key):
         raise SystemExit("Load site key must identify a single run and attempt")
@@ -872,12 +911,19 @@ def main():
     if len(args) == 2 and args[0] == "test-site-load":
         test_site_load(args[1])
         return
+    if len(args) == 2 and args[0] == "test-site-coexistence":
+        try:
+            test_site_coexistence(args[1])
+        except job_contract.ContractError as exc:
+            raise SystemExit(f"Coexistence rehearsal failed: {exc}") from None
+        return
     if args in (["staging"], ["production"]):
         environment, key = args[0], None
     elif len(args) == 2 and args[0] in ("test-site", "test-site-contract"):
         environment, key = args
     else:
-        raise SystemExit("Expected staging, production, test-site <key>, test-site-contract <key>, or test-site-load <key>")
+        raise SystemExit("Expected staging, production, test-site <key>, test-site-contract <key>, "
+                         "test-site-load <key>, or test-site-coexistence <key>")
     config = worker_config(environment != "production", key)
     subdomain = required("WORKERS_DEV_SUBDOMAIN")
     if not re.fullmatch(r"[a-z0-9-]+", subdomain):

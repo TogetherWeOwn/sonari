@@ -14,6 +14,7 @@ mod openapi;
 mod outbound;
 mod routes;
 mod session;
+mod session_rejection;
 mod track_file;
 mod upstream;
 

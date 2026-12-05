@@ -14,6 +14,7 @@ use worker::{
 
 use crate::jobs::CoverCache;
 use crate::routes::{Call, Query};
+use crate::session_rejection::SessionRejection;
 use crate::{now_ms, track_file, upstream, upstream_body, ApiError, RequestLog};
 
 /// Bound the file fetch well within the account transfer lease, including its body.
@@ -192,6 +193,9 @@ async fn open_file(
         _ => return Err(file_unavailable()),
     };
     upstream::observe(env, &response).await?;
+    if let Some(error) = cdn_session_rejection(&response).await {
+        return Err(error);
+    }
     match response.status_code() {
         200 => {}
         408 if queued => return Err(ApiError::UPSTREAM_TIMEOUT),
@@ -205,6 +209,31 @@ async fn open_file(
         let _guard = &guard;
         chunk
     })))
+}
+
+async fn cdn_session_rejection(response: &Response) -> Option<ApiError> {
+    const MAX_ERROR_BYTES: usize = 4096;
+    if !matches!(response.status_code(), 401 | 403 | 409)
+        || declared_length(response).is_some_and(|length| length > MAX_ERROR_BYTES as u64)
+    {
+        return None;
+    }
+    let content_type = response.headers().get("Content-Type").ok().flatten()?;
+    let mime = content_type.split(';').next()?.trim();
+    if !mime.eq_ignore_ascii_case("application/json") {
+        return None;
+    }
+    let read = std::pin::pin!(read_capped(whole_body(response)?, MAX_ERROR_BYTES));
+    let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_secs(2)));
+    let future::Either::Left((body, _)) = future::select(read, timeout).await else {
+        return None;
+    };
+    let body = body?;
+    let body = serde_json::from_slice(&body).ok()?;
+    SessionRejection::from_json(&body)?;
+    // The CDN sees a signed URL. Only a token rejection from the signing API
+    // should trigger a login. Retry at the queue boundary with a fresh URL.
+    Some(SessionRejection::retry_later(response.headers()))
 }
 
 struct AbortFile(Option<AbortController>);
