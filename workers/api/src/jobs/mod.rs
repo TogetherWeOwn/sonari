@@ -59,12 +59,7 @@ pub(crate) fn policies(env: &Env) -> Result<Policies, ApiError> {
     Policies::parse(raw.as_deref()).map_err(|_| ApiError::INTERNAL)
 }
 
-pub(crate) async fn create(
-    req: &Request,
-    env: &Env,
-    caller: &Caller,
-    log: &mut crate::RequestLog,
-) -> Result<Response, ApiError> {
+pub(crate) async fn bounded_body(req: &Request, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
     // Refuse oversized or unsized bodies before buffering anything.
     let length = req
         .headers()
@@ -73,7 +68,7 @@ pub(crate) async fn create(
         .flatten()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .ok_or(ApiError::LENGTH_REQUIRED)?;
-    if length > MAX_BODY_BYTES {
+    if length > max_bytes {
         return Err(ApiError::BODY_TOO_LARGE);
     }
     let body = req
@@ -82,9 +77,19 @@ pub(crate) async fn create(
         .bytes()
         .await
         .map_err(|_| ApiError::INVALID_JSON)?;
-    if body.len() > MAX_BODY_BYTES {
+    if body.len() > max_bytes {
         return Err(ApiError::BODY_TOO_LARGE);
     }
+    Ok(body)
+}
+
+pub(crate) async fn create(
+    req: &Request,
+    env: &Env,
+    caller: &Caller,
+    log: &mut crate::RequestLog,
+) -> Result<Response, ApiError> {
+    let body = bounded_body(req, MAX_BODY_BYTES).await?;
     let request = CreateRequest::parse(&body)?;
     if !can_access_kind(caller, request.kind) {
         return Err(ApiError::FORBIDDEN);

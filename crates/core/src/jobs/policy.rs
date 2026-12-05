@@ -93,8 +93,14 @@ impl KeyPolicy {
     /// The signing key for a callback URL, when the URL is on this key's allowlist.
     pub fn callback_key(&self, raw: &str) -> Option<&str> {
         let url = callback_url(raw)?;
-        let key = self.callback_signing_key.as_deref()?;
+        let key = self.configured_callback_secret()?;
         self.callback_urls.contains(&url).then_some(key)
+    }
+
+    pub fn configured_callback_secret(&self) -> Option<&str> {
+        self.callback_signing_key
+            .as_deref()
+            .filter(|_| !self.callback_urls.is_empty())
     }
 }
 

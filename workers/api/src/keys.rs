@@ -1,9 +1,11 @@
-//! Private usage readouts for active credentials and for the owner.
+//! Private credential administration and usage readouts.
+
+pub(crate) mod registry;
 
 use std::collections::BTreeSet;
 
 use catalog_core::jobs::{hex, reader_label, utc_day, Policies, Scope, OWNER};
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use worker::{console_log, Context, Env, Request, Response};
 
@@ -12,8 +14,108 @@ use crate::jobs::{
     policies,
 };
 use crate::{
-    cost::Traffic, now_ms, reader_hashes, reader_keys, routes::Query, ApiError, Caller, RequestLog,
+    cost::Traffic,
+    now_ms, reader_hashes, reader_keys,
+    routes::{Query, Route},
+    ApiError, Caller, RequestLog,
 };
+
+const MAX_OVERLAP_SECONDS: u32 = 86_400;
+const DEFAULT_OVERLAP_SECONDS: u32 = 900;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerRotation {
+    #[serde(default = "default_overlap")]
+    overlap_seconds: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallbackRotation {
+    label: String,
+    #[serde(default = "default_overlap")]
+    overlap_seconds: u32,
+}
+
+const fn default_overlap() -> u32 {
+    DEFAULT_OVERLAP_SECONDS
+}
+
+async fn rotation_body<T: DeserializeOwned>(request: &Request) -> Result<(T, String), ApiError> {
+    let token = request
+        .headers()
+        .get("Idempotency-Key")
+        .ok()
+        .flatten()
+        .filter(|value| registry::valid_id(value))
+        .ok_or(ApiError::INVALID_IDEMPOTENCY_KEY)?;
+    let body = crate::jobs::bounded_body(request, 1024).await?;
+    let input = serde_json::from_slice(&body).map_err(|_| ApiError::INVALID_JSON)?;
+    Ok((input, token))
+}
+
+pub(crate) async fn admin(
+    req: &Request,
+    env: &Env,
+    caller: &Caller,
+    route: Route<'_>,
+) -> Result<Response, ApiError> {
+    use registry::{Command, Reply};
+
+    let actor = registry::caller_id(caller);
+    let command = match route {
+        Route::KeyList => Command::List { actor },
+        Route::KeyRotate => {
+            let (input, token) = rotation_body::<OwnerRotation>(req).await?;
+            if !(60..=MAX_OVERLAP_SECONDS).contains(&input.overlap_seconds) {
+                return Err(ApiError::INVALID_OVERLAP);
+            }
+            Command::RotateOwner {
+                actor,
+                token,
+                overlap_seconds: input.overlap_seconds,
+            }
+        }
+        Route::KeyRevoke(id) => {
+            if !registry::valid_id(id) {
+                return Err(ApiError::INVALID_KEY_ID);
+            }
+            Command::Revoke {
+                actor,
+                id: id.to_owned(),
+            }
+        }
+        Route::CallbackRotate => {
+            let (input, token) = rotation_body::<CallbackRotation>(req).await?;
+            if input.overlap_seconds > MAX_OVERLAP_SECONDS {
+                return Err(ApiError::INVALID_OVERLAP);
+            }
+            if input.label.is_empty() || input.label.len() > 64 {
+                return Err(ApiError::INVALID_KEY_LABEL);
+            }
+            Command::RotateCallback {
+                actor,
+                token,
+                label: input.label,
+                overlap_seconds: input.overlap_seconds,
+            }
+        }
+        _ => return Err(ApiError::INTERNAL),
+    };
+    match registry::request(env, command).await? {
+        Reply::Listed(keys) => Response::from_json(&json!({"keys": keys})),
+        Reply::OwnerRotated(key) => Response::from_json(&key),
+        Reply::Revoked => {
+            return Ok(Response::empty()
+                .map_err(|_| ApiError::INTERNAL)?
+                .with_status(204))
+        }
+        Reply::CallbackRotated(key) => Response::from_json(&key),
+        _ => return Err(ApiError::INTERNAL),
+    }
+    .map_err(|_| ApiError::INTERNAL)
+}
 
 #[derive(Serialize)]
 struct KeyUsage {
@@ -124,6 +226,7 @@ pub(crate) async fn self_usage(env: &Env, caller: &Caller) -> Result<Response, A
 
 pub(crate) async fn summary(env: &Env, caller: &Caller) -> Result<Response, ApiError> {
     let policies = policies(env)?;
+    let revocations = registry::revocations(env).await?;
     let configured = configured_keys(env, caller, &policies)?;
     let read = configured
         .iter()
@@ -140,7 +243,14 @@ pub(crate) async fn summary(env: &Env, caller: &Caller) -> Result<Response, ApiE
     let keys = configured
         .into_iter()
         .zip(snapshots)
-        .map(|((label, _, revoked), usage)| KeyUsage::new(&policies, label, revoked, usage))
+        .map(|((label, hash, revoked), usage)| {
+            KeyUsage::new(
+                &policies,
+                label,
+                revoked || revocations.contains(&registry::key_id(&hash)),
+                usage,
+            )
+        })
         .collect();
     Response::from_json(&Summary { day, keys }).map_err(|_| ApiError::INTERNAL)
 }

@@ -193,7 +193,7 @@ async fn handle(
     let caller = if matches!(route, Route::Health) {
         None
     } else {
-        let caller = authenticate(req, env, route.access())?;
+        let caller = authenticate(req, env, route.access()).await?;
         log.record_caller(&caller, route);
         Some(caller)
     };
@@ -221,6 +221,9 @@ async fn handle(
     if let Some(caller) = &caller {
         match route {
             Route::Canary => return canary::prepare(env).await,
+            Route::KeyList | Route::KeyRotate | Route::KeyRevoke(_) | Route::CallbackRotate => {
+                return keys::admin(req, env, caller, route).await;
+            }
             Route::Usage => return keys::history(req, env, caller).await,
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) => return jobs::status(env, id, caller).await,
@@ -286,24 +289,104 @@ fn health(env: &Env, version: Option<&str>) -> std::result::Result<Response, Api
     .map_err(|_| ApiError::INTERNAL)
 }
 
-fn authenticate(req: &Request, env: &Env, access: Access) -> std::result::Result<Caller, ApiError> {
+async fn authenticate(
+    req: &Request,
+    env: &Env,
+    access: Access,
+) -> std::result::Result<Caller, ApiError> {
+    use keys::registry::{self, Role};
+
     let header = req.headers().get("Authorization").ok().flatten();
+    let key = bearer(header.as_deref(), access)?;
+    let hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+    let configured = configured_grant(env, &hash, access)?;
+    if configured.is_none() {
+        if !registry::could_be_owner(key) {
+            return Err(denial(access));
+        }
+        // Bound registry traffic from unknown credentials before querying the registry.
+        let ip = req
+            .headers()
+            .get("CF-Connecting-IP")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        rate_limit(env, format!("credential-probe:{ip}"))
+            .await
+            .map_err(|error| {
+                if error.status() == 429 {
+                    denial(access)
+                } else {
+                    error
+                }
+            })?;
+    }
+    let role = configured.as_ref().map(|label| {
+        if label == catalog_core::jobs::OWNER {
+            Role::Owner
+        } else {
+            Role::Scoped
+        }
+    });
+    let label = match registry::check(env, &hash, role, true).await? {
+        Some(Role::Owner) => catalog_core::jobs::OWNER.to_owned(),
+        Some(Role::Scoped) => configured.ok_or(ApiError::INTERNAL)?,
+        None => return Err(denial(access)),
+    };
+    Ok(Caller {
+        label,
+        hash,
+        key: key.to_owned(),
+    })
+}
+
+fn owner_secret(env: &Env) -> std::result::Result<String, ApiError> {
     let owner = env
         .secret("OWNER_API_KEY")
         .map_err(|_| ApiError::INTERNAL)?
         .to_string();
+    if owner.is_empty() {
+        return Err(ApiError::INTERNAL);
+    }
+    Ok(owner)
+}
+
+fn configured_grant(
+    env: &Env,
+    hash: &[u8; 32],
+    access: Access,
+) -> std::result::Result<Option<String>, ApiError> {
+    let owner = owner_secret(env)?;
     let readers = reader_keys(env);
-    authorize(
-        header.as_deref(),
-        &owner,
-        &readers,
-        &jobs::policies(env)?,
-        access,
-    )
+    match grant(hash, &owner, &readers, &jobs::policies(env)?, access) {
+        Ok(label) => Ok(Some(label)),
+        Err(error) if error.status() == 500 => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+fn denial(access: Access) -> ApiError {
+    match access {
+        Access::AnyKey | Access::Catalog => ApiError::UNAUTHORIZED,
+        Access::Owner | Access::Download => ApiError::FORBIDDEN,
+    }
+}
+
+fn bearer(header: Option<&str>, access: Access) -> std::result::Result<&str, ApiError> {
+    let header = header.ok_or_else(|| denial(access))?;
+    let mut parts = header.split_ascii_whitespace();
+    let (Some(scheme), Some(key), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(denial(access));
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || key.len() > 1024 {
+        return Err(denial(access));
+    }
+    Ok(key)
 }
 
 /// Checks an `Authorization` header against the owner key, service keys in `policies` and the
 /// read-only `readers` list (JSON array or comma/newline separated), then the route's access.
+#[cfg(test)]
 fn authorize(
     header: Option<&str>,
     owner: &str,
@@ -311,18 +394,7 @@ fn authorize(
     policies: &Policies,
     access: Access,
 ) -> std::result::Result<Caller, ApiError> {
-    let unauthorized = match access {
-        Access::AnyKey | Access::Catalog => ApiError::UNAUTHORIZED,
-        Access::Owner | Access::Download => ApiError::FORBIDDEN,
-    };
-    let header = header.ok_or_else(|| unauthorized.clone())?;
-    let mut parts = header.split_ascii_whitespace();
-    let (Some(scheme), Some(key), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(unauthorized);
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") || key.len() > 1024 {
-        return Err(unauthorized);
-    }
+    let key = bearer(header, access)?;
     if owner.is_empty() {
         return Err(ApiError::INTERNAL);
     }
@@ -331,7 +403,7 @@ fn authorize(
         if error.status() == 500 {
             error
         } else {
-            unauthorized
+            denial(access)
         }
     })?;
     Ok(Caller {
@@ -384,22 +456,27 @@ fn reader_hashes(readers: &str) -> std::result::Result<Vec<[u8; 32]>, ApiError> 
 }
 
 /// Whether the credential that created a job (its label and hex SHA-256) still holds
-/// download access, so revoking or rotating a key stops work done on its behalf.
-pub(crate) fn credential_active(env: &Env, label: &str, key_sha256: &str) -> bool {
+/// download access. Pending callbacks are checked again before each delivery.
+pub(crate) async fn credential_active(
+    env: &Env,
+    label: &str,
+    key_sha256: &str,
+) -> std::result::Result<bool, ApiError> {
+    use keys::registry::{self, Role};
+
     let Some(hash) = catalog_core::jobs::unhex32(key_sha256) else {
-        return false;
+        return Ok(false);
     };
-    let Ok(owner) = env.secret("OWNER_API_KEY").map(|value| value.to_string()) else {
-        return false;
+    let owner = label == catalog_core::jobs::OWNER;
+    let configured = configured_grant(env, &hash, Access::Download)?;
+    let role = match configured.as_deref() {
+        Some(held) if held == label && owner => Some(Role::Owner),
+        Some(held) if held == label => Some(Role::Scoped),
+        _ if owner => None, // A minted owner key has no matching deployment secret.
+        _ => return Ok(false),
     };
-    if owner.is_empty() {
-        return false;
-    }
-    let readers = reader_keys(env);
-    let Ok(policies) = jobs::policies(env) else {
-        return false;
-    };
-    grant(&hash, &owner, &readers, &policies, Access::Download).is_ok_and(|held| held == label)
+    let needed = if owner { Role::Owner } else { Role::Scoped };
+    Ok(registry::check(env, &hash, role, false).await? == Some(needed))
 }
 
 async fn rate_limit(env: &Env, rate_key: String) -> std::result::Result<(), ApiError> {
