@@ -133,8 +133,9 @@ async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
             Outcome::Failed {
                 error: error.code.to_owned(),
                 retryable: error.retryable,
+                // Back off further through a longer ledger outage.
                 retry_delay: track_retry_delay(
-                    task.attempts,
+                    task.attempts + task.ledger_retries,
                     worker::js_sys::Math::random(),
                     error.retry_after,
                 ),

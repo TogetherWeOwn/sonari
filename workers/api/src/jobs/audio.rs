@@ -168,7 +168,7 @@ pub(super) async fn store_track(
         async |bytes, etag| {
             let mut file = file.clone();
             file.bytes = bytes;
-            let result: Checkpointed = ledger::call(
+            let result: Checkpointed = ledger::call_idempotent(
                 env,
                 &Command::Checkpoint {
                     id: job.id.clone(),

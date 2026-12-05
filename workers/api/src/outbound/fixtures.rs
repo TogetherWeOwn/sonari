@@ -5,6 +5,10 @@ const API: &str = "/api.json/0.2/";
 const FLAC_URL: &str = "https://audio.example.invalid/fixture.flac";
 const FLAC: &[u8] = include_bytes!("../../../../crates/core/src/tagger/testdata/input.flac");
 const FIRST_TRACK: u64 = 700_000;
+/// A full-length album whose ledger fails each track's first upload checkpoint.
+const FAULT_ALBUM: u64 = 990;
+const FAULT_TRACKS: u64 = 16;
+const FAULT_FIRST_TRACK: u64 = 800_000;
 
 const COEXIST_USER: &str = "fixture-coexist-user";
 const COEXIST_SESSION_PREFIX: &str = "fixture-coexist-session-";
@@ -104,6 +108,27 @@ fn coexist_response(url: &Url, id: u64, token: Option<&str>) -> Result<Response>
     }
 }
 
+/// Whether the ledger should simulate a restart for this job.
+pub(crate) fn ledger_fault(catalog_id: &str) -> bool {
+    catalog_id == format!("load{FAULT_ALBUM:03}")
+}
+
+fn track_count(album: u64) -> u64 {
+    if album == FAULT_ALBUM {
+        FAULT_TRACKS
+    } else {
+        3
+    }
+}
+
+fn track_number(album: u64, number: u64) -> u64 {
+    if album == FAULT_ALBUM {
+        FAULT_FIRST_TRACK + number
+    } else {
+        FIRST_TRACK + album * 10 + number
+    }
+}
+
 fn api_response(url: &Url, token: Option<&str>) -> Option<Value> {
     let param = |name| {
         url.query_pairs()
@@ -111,10 +136,14 @@ fn api_response(url: &Url, token: Option<&str>) -> Option<Value> {
             .map(|(_, value)| value)
     };
     let track_id = || {
-        let id = param("track_id")?
-            .parse::<u64>()
-            .ok()?
-            .checked_sub(FIRST_TRACK)?;
+        let id = param("track_id")?.parse::<u64>().ok()?;
+        if let Some(number) = id
+            .checked_sub(FAULT_FIRST_TRACK)
+            .filter(|number| (1..=FAULT_TRACKS).contains(number))
+        {
+            return Some((FAULT_ALBUM, number));
+        }
+        let id = id.checked_sub(FIRST_TRACK)?;
         let (album, number) = (id / 10, id % 10);
         ((1..=999).contains(&album) && (1..=3).contains(&number)).then_some((album, number))
     };
@@ -131,9 +160,10 @@ fn api_response(url: &Url, token: Option<&str>) -> Option<Value> {
                 return None;
             }
             let mut result = album(id);
+            let count = track_count(id);
             result["tracks"] = json!({
-                "items": (1..=3).map(|number| track(id, number, false)).collect::<Vec<_>>(),
-                "total": 3,
+                "items": (1..=count).map(|number| track(id, number, false)).collect::<Vec<_>>(),
+                "total": count,
             });
             result
         }
@@ -168,7 +198,7 @@ fn album(id: u64) -> Value {
         "id": format!("load{id:03}"),
         "title": format!("Load fixture album {id}"),
         "upc": format!("9900000000{upc_id:03}"),
-        "tracks_count": 3,
+        "tracks_count": track_count(id),
         "media_count": 1,
         "maximum_bit_depth": 16,
         "maximum_sampling_rate": 44.1,
@@ -178,7 +208,7 @@ fn album(id: u64) -> Value {
 fn track(id: u64, number: u64, embed_album: bool) -> Value {
     let isrc_id = if id == 902 { 901 } else { id };
     let mut result = json!({
-        "id": FIRST_TRACK + id * 10 + number,
+        "id": track_number(id, number),
         "title": format!("Load fixture track {number}"),
         "isrc": format!("ZZTST26{isrc_id:03}{number:02}"),
         "track_number": number,

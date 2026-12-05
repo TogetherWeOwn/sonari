@@ -52,3 +52,27 @@ class QueueTelemetryTest(unittest.TestCase):
         result["queue"]["overlapping_transfers"] = 1
         with self.assertRaisesRegex(load_test.ContractError, "serial transfers"):
             load_test.verify_telemetry(result, 60)
+
+    def fault_album(self, attempts):
+        job = "0" * 8 + "-0000-4000-8000-" + "0" * 12
+        track = {"status": "done", "attempts": attempts, "retry_count": attempts - 1,
+                 "last_error_code": "job_ledger_unavailable"}
+        client = Mock()
+        client.request.side_effect = [
+            load_test.Reply(202, {"id": job, "progress": {"tracks_total": 16}}, {"rid": "r"}, 1),
+            load_test.Reply(200, {"status": "running"}, {"rid": "r"}, 1),
+            load_test.Reply(200, {"status": "done", "tracks": [track] * 16,
+                                  "created_at_ms": 1_000, "finished_at_ms": 61_000},
+                            {"rid": "r"}, 1),
+        ]
+        with patch.object(load_test.time, "sleep"):
+            return load_test.ledger_fault_album(client)
+
+    def test_ledger_fault_album_finishes_on_its_first_pass(self):
+        report = self.fault_album(1)
+        self.assertEqual((report["tracks"], report["track_deliveries"], report["wall_ms"]),
+                         (16, 32, 60_000))
+
+    def test_ledger_fault_album_rejects_spent_retries(self):
+        with self.assertRaisesRegex(load_test.ContractError, "first pass"):
+            self.fault_album(2)
