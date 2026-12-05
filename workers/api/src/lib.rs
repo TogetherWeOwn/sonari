@@ -125,7 +125,13 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
     let (mut response, error) = match result {
         Ok(response) => (response, None),
-        Err(error) => (error.response(&log.request_id)?, Some(error.code())),
+        Err(error) => {
+            let mut response = error.response(&log.request_id)?;
+            if matches!(route, Route::JobFile(..)) && req.inner().method() == "HEAD" {
+                response.headers_mut().set("X-Error-Code", error.code())?;
+            }
+            (response, Some(error.code()))
+        }
     };
     if response.status_code() == 405 {
         response
