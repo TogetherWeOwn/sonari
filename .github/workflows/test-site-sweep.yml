@@ -98,20 +98,12 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$TEST_SITE_SHA" ]]
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
-      # Read-only: this job builds PR code, so it never writes a cache.
-      - name: Restore worker-build from main
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ${{ runner.temp }}/worker-build
-          key: worker-build-${{ runner.os }}-${{ runner.arch }}-0.9.0
       - name: Package Worker
         working-directory: source/workers/api
         run: |
-          tool_root="$RUNNER_TEMP/worker-build"
-          test -x "$tool_root/bin/worker-build" ||
-            cargo +stable install worker-build --version 0.9.0 --locked --root "$tool_root"
-          export PATH="$tool_root/bin:$PATH"
-          RUSTUP_TOOLCHAIN=stable worker-build --release
+          tool_root=$(mktemp -d "$RUNNER_TEMP/worker-build.XXXXXX")
+          cargo +stable install worker-build --version 0.9.0 --locked --root "$tool_root"
+          RUSTUP_TOOLCHAIN=stable "$tool_root/bin/worker-build" --release
       - name: Save Worker package
         id: package
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
