@@ -60,6 +60,7 @@ pub(crate) struct TaggedTrack {
     pub body: Chunks,
     pub format: Format,
     pub format_id: u8,
+    pub tags_complete: bool,
 }
 
 pub(crate) trait TrackSource {
@@ -86,9 +87,7 @@ impl TrackSource for TaggedSource {
             .track_id
             .parse()
             .map_err(|_| SourceError::fatal("invalid_identifier"))?;
-        let lookup = Url::parse("https://jobs.internal/")
-            .map_err(|_| SourceError::fatal("internal_error"))?;
-        let query = Query::parse(&lookup).map_err(|_| SourceError::fatal("internal_error"))?;
+        let query = job_query()?;
         // G1: errors carry codes only; the signed file URL never leaves the download module.
         let tagged = download::tagged(env, track_id, request.quality, &query, None, Some(cache))
             .await
@@ -101,6 +100,13 @@ impl TrackSource for TaggedSource {
             body,
             format: tagged.format,
             format_id: tagged.format_id,
+            tags_complete: tagged.tags_complete,
         })
     }
+}
+
+pub(super) fn job_query() -> Result<Query, SourceError> {
+    let lookup =
+        Url::parse("https://jobs.internal/").map_err(|_| SourceError::fatal("internal_error"))?;
+    Query::parse(&lookup).map_err(|_| SourceError::fatal("internal_error"))
 }

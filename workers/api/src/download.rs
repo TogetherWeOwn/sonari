@@ -69,6 +69,7 @@ pub(crate) struct TaggedFile<S> {
     pub track: Track,
     pub format: Format,
     pub format_id: u8,
+    pub tags_complete: bool,
     pub body: S,
 }
 
@@ -80,16 +81,53 @@ pub(crate) async fn tagged(
     quality: u8,
     query: &Query,
     request_id: Option<&str>,
-    mut cache: Option<&mut CoverCache<'_>>,
+    cache: Option<&mut CoverCache<'_>>,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
-    let id = track_id.to_string();
-    let (track, mut tags) = metadata(env, &id, query).await?;
+    let (track, tags, tags_complete) =
+        prepare_tags(env, &track_id.to_string(), query, cache).await?;
     let file = track_file::resolve(env, track_id, quality, request_id).await?;
-    for raw in cover_urls(&track, None) {
+    let source = open_file(env, file.url.expose()).await?;
+    let (format, body) = start(source, tags).await?;
+    Ok(TaggedFile {
+        track,
+        format,
+        format_id: file.format_id,
+        tags_complete,
+        body,
+    })
+}
+
+/// Prepare tags independently of the audio so a job can repair them from its R2 copy.
+pub(crate) async fn prepare_tags(
+    env: &Env,
+    id: &str,
+    query: &Query,
+    mut cache: Option<&mut CoverCache<'_>>,
+) -> Result<(Track, Tags, bool), ApiError> {
+    let body = upstream_body(env, &Call::entity(Kind::Track, id, query)?).await?;
+    let track: Track = serde_json::from_str(&body).map_err(|_| ApiError::UPSTREAM)?;
+    // The embedded album has no track list; fetch it only when per-disc totals need it.
+    let needs_disc_total = track
+        .album
+        .as_deref()
+        .filter(|album| album.media_count.unwrap_or(1) > 1);
+    let album = if let Some(album) = needs_disc_total {
+        let call = Call::entity(Kind::Album, &album.id.to_string(), query)?;
+        upstream_body(env, &call)
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_str::<Album>(&body).ok())
+    } else {
+        None
+    };
+    let mut tags = track_tags(&track, album.as_ref());
+    let mut cover_expected = false;
+    for raw in cover_urls(&track, album.as_ref()) {
         let Ok(url) = Url::parse(&raw) else { continue };
         if url.scheme() != "https" {
             continue;
         }
+        cover_expected = true;
         tags.cover = match &mut cache {
             Some(cache) => cache.picture(&url).await,
             None => fetch_cover(env, &url).await,
@@ -98,32 +136,9 @@ pub(crate) async fn tagged(
             break;
         }
     }
-    let source = open_file(env, file.url.expose()).await?;
-    let (format, body) = start(source, tags).await?;
-    Ok(TaggedFile {
-        track,
-        format,
-        format_id: file.format_id,
-        body,
-    })
-}
-
-async fn metadata(env: &Env, id: &str, query: &Query) -> Result<(Track, Tags), ApiError> {
-    let body = upstream_body(env, &Call::entity(Kind::Track, id, query)?).await?;
-    let track: Track = serde_json::from_str(&body).map_err(|_| ApiError::UPSTREAM)?;
-    // The embedded album has no track list; fetch it only when per-disc totals need it.
-    let album = match track.album.as_deref() {
-        Some(album) if album.media_count.unwrap_or(1) > 1 => {
-            let call = Call::entity(Kind::Album, &album.id.to_string(), query)?;
-            upstream_body(env, &call)
-                .await
-                .ok()
-                .and_then(|body| serde_json::from_str::<Album>(&body).ok())
-        }
-        _ => None,
-    };
-    let tags = track_tags(&track, album.as_ref());
-    Ok((track, tags))
+    let complete = (needs_disc_total.is_none() || tags.track_total.is_some())
+        && (!cover_expected || tags.cover.is_some());
+    Ok((track, tags, complete))
 }
 
 /// Fetch one cover candidate, keeping only a complete body small enough for a tag.
@@ -314,7 +329,7 @@ fn file_unavailable() -> ApiError {
 
 /// Reads until the format is known, so a bad file fails with a status instead of a cut stream.
 /// Returns the format and the tagged body (header bytes first, then the rest of `source`).
-async fn start<S>(
+pub(crate) async fn start<S>(
     mut source: S,
     tags: Tags,
 ) -> Result<(Format, impl Stream<Item = worker::Result<Vec<u8>>>), ApiError>

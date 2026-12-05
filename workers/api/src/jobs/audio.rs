@@ -1,14 +1,36 @@
-//! A complete tagged track is stored once for each requested quality. Job copies keep their
-//! own names and retention, and each signed link continues to authorize only its job's object.
+//! Keep one reusable track per requested quality. Refresh its tags from the retained audio.
+//! Each signed link authorizes only the separately named, expiring job copy.
+
+use std::collections::HashMap;
 
 use catalog_core::jobs::{object_key, track_cache_key, Job, R2Usage, StoredFile, TrackTask};
-use catalog_core::tagger::Format;
+use catalog_core::tagger::{Format, Tags};
 use catalog_core::track_file::FORMATS;
 use futures_util::StreamExt;
 use worker::{Bucket, Env, FixedLengthStream};
 
-use super::source::{SourceError, TaggedTrack, TrackRequest, TrackSource};
+use super::source::{job_query, SourceError, TaggedTrack, TrackRequest, TrackSource};
 use super::{storage, CoverCache};
+use crate::{download, now_ms};
+
+const TAG_REPAIR_AGE_MS: u64 = 60_000;
+const TAG_REFRESH_AGE_MS: u64 = 86_400_000;
+
+struct CachedTrack {
+    audio: TaggedTrack,
+    uploaded_at: u64,
+}
+
+impl CachedTrack {
+    fn refresh_due(&self, now: u64) -> bool {
+        let age = now.saturating_sub(self.uploaded_at);
+        age >= if self.audio.tags_complete {
+            TAG_REFRESH_AGE_MS
+        } else {
+            TAG_REPAIR_AGE_MS
+        }
+    }
+}
 
 pub(super) async fn store_track(
     env: &Env,
@@ -23,7 +45,7 @@ pub(super) async fn store_track(
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| SourceError::retryable("storage_unavailable"))?;
-    let track = get_or_fill(
+    let mut cached = get_or_fill(
         usage,
         async |usage| read_track(&bucket, &key, job.quality, usage).await,
         async |usage| {
@@ -37,19 +59,36 @@ pub(super) async fn store_track(
                     &mut CoverCache::new(env, &bucket, &job.id, Some(index), usage),
                 )
                 .await?;
-            storage::upload_with_format(
-                &bucket,
-                &key,
-                track.format.mime(),
-                Some(track.format_id),
-                track.body,
-                usage,
-            )
-            .await?;
-            Ok(())
+            store_audio(&bucket, &key, track, usage).await
         },
     )
     .await?;
+    if cached.refresh_due(now_ms()) {
+        let tags = download::prepare_tags(
+            env,
+            &task.track_id,
+            &job_query()?,
+            Some(&mut CoverCache::new(
+                env,
+                &bucket,
+                &job.id,
+                Some(index),
+                usage,
+            )),
+        )
+        .await;
+        if let Ok((_, tags, true)) = tags {
+            // The tagger reads from R2. The old object survives a failed rewrite, and either
+            // version can serve the job. A vanished object is an error, never a new fill here.
+            if let Ok(track) = retag(cached.audio, tags).await {
+                let _ = store_audio(&bucket, &key, track, usage).await;
+            }
+            cached = read_track(&bucket, &key, job.quality, usage)
+                .await?
+                .ok_or_else(|| SourceError::retryable("storage_error"))?;
+        }
+    }
+    let track = cached.audio;
     let name = format!("{}.{}", task.stem, track.format.extension());
     let content_type = track.format.mime();
     let bytes = storage::upload(
@@ -65,6 +104,49 @@ pub(super) async fn store_track(
         bytes,
         content_type: content_type.to_owned(),
         format_id: Some(track.format_id),
+    })
+}
+
+async fn store_audio(
+    bucket: &Bucket,
+    key: &str,
+    track: TaggedTrack,
+    usage: &mut R2Usage,
+) -> Result<(), SourceError> {
+    let metadata = HashMap::from([
+        ("format-id".to_owned(), track.format_id.to_string()),
+        ("tags-complete".to_owned(), track.tags_complete.to_string()),
+    ]);
+    storage::upload_with_metadata(
+        bucket,
+        key,
+        track.format.mime(),
+        metadata,
+        track.body,
+        usage,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn retag(track: TaggedTrack, tags: Tags) -> Result<TaggedTrack, SourceError> {
+    let storage_error = || SourceError::retryable("storage_error");
+    let source = track.body.map(|chunk| {
+        chunk.map_err(|_| worker::Error::RustError("cached audio read failed".into()))
+    });
+    let (format, body) = download::start(source, tags)
+        .await
+        .map_err(|_| storage_error())?;
+    if format != track.format {
+        return Err(SourceError::fatal("invalid_cached_audio"));
+    }
+    Ok(TaggedTrack {
+        body: body
+            .map(move |chunk| chunk.map_err(|_| storage_error()))
+            .boxed_local(),
+        format,
+        format_id: track.format_id,
+        tags_complete: true,
     })
 }
 
@@ -89,7 +171,7 @@ async fn read_track(
     key: &str,
     quality: u8,
     usage: &mut R2Usage,
-) -> Result<Option<TaggedTrack>, SourceError> {
+) -> Result<Option<CachedTrack>, SourceError> {
     let storage_error = || SourceError::retryable("storage_error");
     usage.class_b += 1;
     let Some(object) = bucket
@@ -100,9 +182,8 @@ async fn read_track(
     else {
         return Ok(None);
     };
-    let format_id = object
-        .custom_metadata()
-        .map_err(|_| storage_error())?
+    let metadata = object.custom_metadata().map_err(|_| storage_error())?;
+    let format_id = metadata
         .get("format-id")
         .and_then(|id| id.parse().ok())
         .filter(|id| FORMATS.contains(id) && *id <= quality)
@@ -120,10 +201,16 @@ async fn read_track(
     let body = FixedLengthStream::wrap(stream, object.size())
         .map(move |chunk| chunk.map_err(|_| storage_error()))
         .boxed_local();
-    Ok(Some(TaggedTrack {
-        body,
-        format,
-        format_id,
+    Ok(Some(CachedTrack {
+        audio: TaggedTrack {
+            body,
+            format,
+            format_id,
+            tags_complete: metadata
+                .get("tags-complete")
+                .is_some_and(|value| value == "true"),
+        },
+        uploaded_at: object.uploaded().as_millis(),
     }))
 }
 
@@ -132,7 +219,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
-    use futures_util::FutureExt;
+    use futures_util::{stream, FutureExt, TryStreamExt};
 
     use super::*;
 
@@ -169,5 +256,73 @@ mod tests {
         .now_or_never()
         .unwrap();
         assert_eq!(result, Err(error));
+    }
+
+    #[test]
+    fn incomplete_tags_are_due_for_repair_sooner() {
+        let mut cached = CachedTrack {
+            audio: TaggedTrack {
+                body: stream::empty().boxed_local(),
+                format: Format::Flac,
+                format_id: 6,
+                tags_complete: false,
+            },
+            uploaded_at: 10,
+        };
+        assert!(!cached.refresh_due(0));
+        assert!(!cached.refresh_due(10 + TAG_REPAIR_AGE_MS - 1));
+        assert!(cached.refresh_due(10 + TAG_REPAIR_AGE_MS));
+        cached.audio.tags_complete = true;
+        assert!(!cached.refresh_due(10 + TAG_REFRESH_AGE_MS - 1));
+        assert!(cached.refresh_due(10 + TAG_REFRESH_AGE_MS));
+    }
+
+    #[test]
+    fn refresh_replaces_tags_using_only_cached_audio() {
+        for (format, format_id, bytes) in [
+            (
+                Format::Flac,
+                6,
+                include_bytes!("../../../../crates/core/src/tagger/testdata/input.flac").as_slice(),
+            ),
+            (
+                Format::Mp3,
+                5,
+                include_bytes!("../../../../crates/core/src/tagger/testdata/input.mp3").as_slice(),
+            ),
+        ] {
+            let repair = |bytes: Vec<u8>, title: &str| {
+                let cached = TaggedTrack {
+                    body: stream::once(async { Ok(bytes) }).boxed_local(),
+                    format,
+                    format_id,
+                    tags_complete: false,
+                };
+                let tags = Tags {
+                    title: Some(title.to_owned()),
+                    ..Tags::default()
+                };
+                async move {
+                    let repaired = retag(cached, tags).await.unwrap();
+                    assert_eq!(repaired.format, format);
+                    assert_eq!(repaired.format_id, format_id);
+                    assert!(repaired.tags_complete);
+                    repaired
+                        .body
+                        .try_fold(Vec::new(), |mut output, chunk| async {
+                            output.extend(chunk);
+                            Ok(output)
+                        })
+                        .await
+                        .unwrap()
+                }
+                .now_or_never()
+                .unwrap()
+            };
+            let previous = repair(bytes.to_vec(), "old title");
+            let refreshed = repair(previous, "new title");
+            assert_eq!(refreshed, repair(bytes.to_vec(), "new title"));
+            assert!(refreshed.windows(9).any(|bytes| bytes == b"new title"));
+        }
     }
 }

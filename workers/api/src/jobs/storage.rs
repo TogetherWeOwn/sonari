@@ -19,25 +19,20 @@ pub(crate) async fn upload(
     body: Chunks,
     usage: &mut R2Usage,
 ) -> Result<u64, SourceError> {
-    upload_with_format(bucket, key, content_type, None, body, usage).await
+    upload_with_metadata(bucket, key, content_type, HashMap::new(), body, usage).await
 }
 
-pub(super) async fn upload_with_format(
+pub(super) async fn upload_with_metadata(
     bucket: &Bucket,
     key: &str,
     content_type: &str,
-    format_id: Option<u8>,
+    custom: HashMap<String, String>,
     mut body: Chunks,
     usage: &mut R2Usage,
 ) -> Result<u64, SourceError> {
     let metadata = || HttpMetadata {
         content_type: Some(content_type.to_owned()),
         ..HttpMetadata::default()
-    };
-    let custom = || {
-        format_id
-            .map(|id| HashMap::from([("format-id".to_owned(), id.to_string())]))
-            .unwrap_or_default()
     };
     let storage = || SourceError::retryable("storage_error");
     let mut buffer = PartBuffer::new(PART_BYTES);
@@ -58,7 +53,7 @@ pub(super) async fn upload_with_format(
                         bucket
                             .create_multipart_upload(key)
                             .http_metadata(metadata())
-                            .custom_metadata(custom())
+                            .custom_metadata(custom.clone())
                             .execute()
                             .await
                             .map_err(|_| storage())?,
@@ -97,7 +92,7 @@ pub(super) async fn upload_with_format(
             bucket
                 .put(key, tail)
                 .http_metadata(metadata())
-                .custom_metadata(custom())
+                .custom_metadata(custom)
                 .execute()
                 .await
                 .map_err(|_| storage())?;
