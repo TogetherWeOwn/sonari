@@ -1,10 +1,16 @@
 //! Feeds synthetic upstream bodies and job states through the real response builders and
 //! checks each body against the strict spec, so a renamed, added, dropped or retyped field
 //! fails here before a caller sees it.
+//!
+//! Scope: health, catalog entities and pages, search, match, batch match, jobs and file
+//! links (job lists are checked in `jobs::list`). Meta, library, profile, key and ops
+//! responses are not exercised here yet.
 
 use catalog_core::catalog::matching::{rank, Identity, Match, Preferences};
 use catalog_core::catalog::Resource;
-use catalog_core::jobs::{plan, CallbackState, CreateRequest, Job, JobKind, StoredFile, TaskState};
+use catalog_core::jobs::{
+    plan, CallbackState, CreateRequest, Job, JobKind, JobStatus, Meta, StoredFile, TaskState,
+};
 use catalog_core::resolve::Kind;
 use serde_json::{json, Value};
 use worker::Url;
@@ -25,7 +31,7 @@ const ALBUM: &str = r#"{
     ],
     "composer": {"id": 7, "name": "Writer"},
     "performers": "Performer, MainArtist - Writer, Composer",
-    "upc": 35100000000, "copyright": "2021 Example",
+    "upc": "0035100000000", "copyright": "2021 Example",
     "label": {"id": 9, "name": "Label"}, "genre": {"id": 2, "name": "Jazz"},
     "maximum_bit_depth": 24, "maximum_sampling_rate": 96, "maximum_channel_count": 2,
     "hires": true, "hires_streamable": true, "streamable": true, "downloadable": true,
@@ -236,7 +242,7 @@ fn stored(name: &str, content_type: &str, format_id: Option<u8>) -> StoredFile {
     }
 }
 
-/// Queued, running, finished, partially failed, cancelled and callback states.
+/// Every job status, track and asset outcome, and callback state.
 fn job_states() -> Vec<Job> {
     let queued = job(false);
     let mut running = job(true);
@@ -279,20 +285,43 @@ fn job_states() -> Vec<Job> {
     partial.callback.attempts = 8;
     partial.callback.last_status = Some(500);
 
-    let mut cancelled = job(false);
-    cancelled.failure_reason = Some("cancelled".to_owned());
-    cancelled.finished_at = Some(1_700_000_100_000);
-    for track in &mut cancelled.tracks {
+    let mut failed = job(true);
+    for track in &mut failed.tracks {
         track.state = TaskState::Failed;
-        track.error = Some("cancelled".to_owned());
+        track.attempts = 3;
+        track.error = Some("track_unavailable".to_owned());
     }
-    vec![queued, running, done, partial, cancelled]
+    for asset in &mut failed.assets {
+        asset.state = TaskState::Failed;
+        asset.error = Some("asset_unavailable".to_owned());
+    }
+    failed.finished_at = Some(1_700_000_100_000);
+    failed.callback.state = CallbackState::Failed;
+    failed.callback.attempts = 1;
+    failed.callback.last_status = Some(503);
+
+    let mut cancelled = job(true);
+    cancelled.tracks[0].state = TaskState::Done;
+    cancelled.tracks[0].file = Some(stored("01 - Track.flac", "audio/flac", Some(27)));
+    assert!(Meta::default().cancel(&mut cancelled, 1_700_000_100_000));
+    vec![queued, running, done, partial, failed, cancelled]
 }
 
 #[test]
 fn jobs_and_file_links_match_the_spec() {
     let url = Url::parse("https://api.example/v1/jobs/x/files").unwrap();
     let states = job_states();
+    let statuses: Vec<_> = states.iter().map(Job::status).collect();
+    for status in [
+        JobStatus::Queued,
+        JobStatus::Running,
+        JobStatus::Done,
+        JobStatus::Partial,
+        JobStatus::Failed,
+        JobStatus::Cancelled,
+    ] {
+        assert!(statuses.contains(&status), "{status:?} has no fixture");
+    }
     assert!(states[2].assets.iter().any(|asset| asset.file.is_some()));
     for job in &states {
         let detail = job.detail();
