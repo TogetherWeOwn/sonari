@@ -8,6 +8,13 @@ import ci_live_checks
 
 
 class LiveChecksTest(unittest.TestCase):
+    def test_launch_alert_changes_skip_only_the_worker_live_checks(self):
+        paths = "ops/launch-alerts/check.py\0.github/scripts/ci_live_checks.py\0"
+        with patch.object(ci_live_checks, "git", return_value=paths):
+            self.assertFalse(ci_live_checks.needs_live_checks("base", "head"))
+        with patch.object(ci_live_checks, "git", return_value=paths + "workers/api/src/lib.rs\0"):
+            self.assertTrue(ci_live_checks.needs_live_checks("base", "head"))
+
     def test_dependency_files_skip_live_checks(self):
         for paths in ("Cargo.lock\0", "crates/core/Cargo.toml\0Cargo.lock\0"):
             with self.subTest(paths=paths), patch.object(ci_live_checks, "git", return_value=paths):

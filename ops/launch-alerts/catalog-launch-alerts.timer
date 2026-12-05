@@ -1,0 +1,10 @@
+[Unit]
+Description=Check catalog launch metrics every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 UTC
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
