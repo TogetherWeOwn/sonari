@@ -319,9 +319,7 @@ def signed_file(api, key, owner, job):
     api.request("expired signed link", f"{path}?{query}", key, (403,), error="link_invalid_or_expired")
 
 
-def cancel_album(api, owner, key, album_request, receiver=None):
-    if receiver:
-        album_request = {**album_request, "callback_url": f"{receiver.base}/callback"}
+def cancel_album(api, owner, key, album_request):
     job_id = start(api, key, album_request)
     path = f"/v1/jobs/{job_id}"
     api.request("another download key cannot cancel", path, owner, (404,),
@@ -353,7 +351,8 @@ def cancel_album(api, owner, key, album_request, receiver=None):
     return job_id
 
 
-def verify_partial_album_and_retry(api, owner, key, album_request, full, cancelled_id):
+def verify_partial_album_and_retry(api, owner, key, album_request, full, cancelled_id,
+                                   rehearsal, receipt_key):
     selected = full["tracks"][-1]
     request = {**album_request, "track_ids": [selected["track_id"]]}
     api.request("foreign album track", "/v1/jobs", key, (422,),
@@ -385,7 +384,8 @@ def verify_partial_album_and_retry(api, owner, key, album_request, full, cancell
     accepted, _ = api.request("retry cancelled tracks", f"{path}/retry", key, (202,), method="POST")
     require(accepted["id"] == cancelled_id and accepted["finished_at_ms"] is None,
             "retry did not reopen the same job")
-    retried = poll(api, key, cancelled_id)
+    retried = poll(api, key, cancelled_id, callback=True)
+    verify_rehearsal_receipt(rehearsal, receipt_key, retried)
     files, _ = api.request("list retried files", f"{path}/files", key, (200,))
     new_files = []
     for before, after in zip(closed["tracks"], retried["tracks"], strict=True):
@@ -409,11 +409,8 @@ def verify_cancellation(api, key, receiver, receipt_key, job_id):
         require(job.get("status") == "cancelled", "cancelled job changed status")
         if delivery.get("status") == "delivered" and objects.get("empty") is True:
             require(delivery.get("attempts") == 1, "cancellation scheduled another callback")
-            receipt, _ = receiver.request("signed cancellation receipt", f"/receipts/{job_id}/1",
-                                          receipt_key, (200,))
-            require(receipt.get("job") == job_id and receipt.get("job_status") == "cancelled"
-                    and receipt.get("status") == 204, "receiver did not verify cancellation")
-            return
+            require(delivery.get("last_status") == 204, "receiver did not acknowledge cancellation")
+            return job
         time.sleep(POLL_SECONDS)
     raise ContractError("cancelled job callback or R2 cleanup did not finish")
 
@@ -492,7 +489,7 @@ def run(api, owner, key, receiver, receipt_key, revoke, rehearsal):
                      "callback_url": f"{receiver.base}/callback"}
     album_request = {"type": "album", "id": album["album"]["id"], "quality": 6,
                      "callback_url": f"{rehearsal.base}/callback"}
-    cancelled_id = cancel_album(api, owner, key, album_request, receiver)
+    cancelled_id = cancel_album(api, owner, key, album_request)
     # The replacement is admitted before waiting for R2 cleanup or the callback.
     replay = {"Idempotency-Key": "contract-album"}
     album_id = start(api, key, album_request, send_headers=replay)
@@ -506,7 +503,8 @@ def run(api, owner, key, receiver, receipt_key, revoke, rehearsal):
                 send_headers={"Idempotency-Key": "invalid,key"}, error="invalid_job_idempotency_key")
     api.request("second job while album runs", "/v1/jobs", key, (429,), payload=track_request,
                 error="jobs_in_flight_limit")
-    verify_cancellation(api, key, receiver, receipt_key, cancelled_id)
+    cancelled = verify_cancellation(api, key, receiver, receipt_key, cancelled_id)
+    verify_rehearsal_receipt(rehearsal, receipt_key, cancelled)
     album_job = poll(api, key, album_id, callback=True)
     require(len(album_job["tracks"]) > 1 and str(album_job.get("upc")).zfill(13) == UPC,
             "album job did not contain the matched release")
@@ -539,7 +537,8 @@ def run(api, owner, key, receiver, receipt_key, revoke, rehearsal):
     api.request("delivered callback cannot be redelivered", redeliver_path, key, (409,),
                 payload={}, error="callback_not_redeliverable")
 
-    verify_partial_album_and_retry(api, owner, key, album_request, album_job, cancelled_id)
+    verify_partial_album_and_retry(api, owner, key, album_request, album_job, cancelled_id,
+                                   rehearsal, receipt_key)
     revoke()
     path = f"/v1/match?isrc={ISRC}"
     wait_for_status(api, "revoked service key", path, key, 401, error="unauthorized")
