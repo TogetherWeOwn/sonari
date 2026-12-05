@@ -1,3 +1,4 @@
+mod canary;
 mod cost;
 mod credentials;
 mod download;
@@ -135,6 +136,14 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
 
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    match event.cron().as_str() {
+        canary::CRON => {
+            canary::scheduled(&env, event.schedule() as u64).await;
+            return;
+        }
+        "0 * * * *" => {}
+        _ => return,
+    }
     let ((), activity) = cost::measure(async {
         session::hourly(&env).await;
         credentials::hourly(&env).await;
@@ -185,17 +194,12 @@ async fn handle(
         keys::record_request(env, ctx, caller, &log.request_id);
     }
     if matches!(route, Route::Health) {
-        let configured = env.var("APP_NAME").ok().map(|value| value.to_string());
-        return Response::from_json(&json!({
-            "ok": true,
-            "name": catalog_core::app_name(configured.as_deref()),
-            "commit": log.version,
-        }))
-        .map_err(|_| ApiError::INTERNAL);
+        return health(env, log.version.as_deref());
     }
 
     if let Some(caller) = &caller {
         match route {
+            Route::Canary => return canary::prepare(env).await,
             Route::Jobs => return jobs::create(req, env, caller, log).await,
             Route::Job(id) => return jobs::status(env, id, caller).await,
             Route::JobRedeliver(id) => return jobs::redeliver(env, id, caller).await,
@@ -258,6 +262,16 @@ async fn handle(
         CatalogRequest::Match(_) => None,
     };
     cached_catalog(ctx, log, key, ttl, reference, load).await
+}
+
+fn health(env: &Env, version: Option<&str>) -> std::result::Result<Response, ApiError> {
+    let configured = env.var("APP_NAME").ok().map(|value| value.to_string());
+    Response::from_json(&json!({
+        "ok": true,
+        "name": catalog_core::app_name(configured.as_deref()),
+        "commit": version,
+    }))
+    .map_err(|_| ApiError::INTERNAL)
 }
 
 async fn cached_catalog(
@@ -473,9 +487,13 @@ enum CatalogResponse {
 
 pub(crate) async fn catalog(env: &Env, call: &Call) -> std::result::Result<Value, ApiError> {
     let body = upstream_body(env, call).await?;
+    normalize_catalog(call, &body)
+}
+
+fn normalize_catalog(call: &Call, body: &str) -> std::result::Result<Value, ApiError> {
     let normalized = call
         .resource
-        .normalize(&body)
+        .normalize(body)
         .map_err(|_| ApiError::UPSTREAM)?
         .ok_or(ApiError::UPSTREAM)?;
     if matches!(call.resource, Resource::Entity(Kind::Playlist)) && normalized["is_public"] != true

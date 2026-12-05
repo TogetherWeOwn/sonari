@@ -11,6 +11,23 @@ deploy = importlib.import_module("deploy-worker")
 
 
 class TestSiteDeploy(unittest.TestCase):
+    @patch.object(deploy, "request")
+    def test_canary_smoke_requires_every_check_and_the_deployed_commit(self, request):
+        sha = "a" * 40
+        report = {
+            "ok": True,
+            "version": sha,
+            "checks": [{"name": name, "ok": True} for name in sorted(deploy.CANARY_CHECKS)],
+        }
+        request.return_value = (200, report)
+        deploy.smoke_canary("https://example.test", "owner", sha)
+        request.assert_called_once_with("https://example.test", "/v1/ops/smoke-canary", "owner", method="POST")
+        with self.assertRaisesRegex(SystemExit, "Smoke canary failed"):
+            deploy.smoke_canary("https://example.test", "owner", "b" * 40)
+        report["checks"].pop()
+        with self.assertRaisesRegex(SystemExit, "checks missing or failed"):
+            deploy.smoke_canary("https://example.test", "owner", sha)
+
     def test_lifecycle_readback_checks_every_rule_regardless_of_order(self):
         actual = deepcopy(deploy.LIFECYCLE)
         actual["rules"].reverse()

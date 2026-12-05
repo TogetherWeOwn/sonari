@@ -65,7 +65,7 @@ tag = "v1"
 new_sqlite_classes = ["JobLedger"]
 
 [triggers]
-crons = ["0 * * * *"]
+crons = ["0 * * * *", "7,22,37,52 * * * *"]
 
 [env.staging]
 name = "catalog-api-staging"
