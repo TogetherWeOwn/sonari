@@ -62,17 +62,19 @@ async function receive(request, env) {
     return new Response(null, { status: 422 });
   }
   const { event: kind, job, attempt, sent_at: sentAt } = event ?? {};
-  if (kind !== "job.finished" || job?.type !== "track" || job.status !== "done" ||
+  const cancelled = job?.type === "album" && job.status === "cancelled";
+  const completed = job?.type === "track" && job.status === "done";
+  if (kind !== "job.finished" || !(cancelled || completed) ||
       typeof job.id !== "string" || !jobId.test(job.id) ||
-      ![1, 2].includes(attempt) || sentAt !== Number(timestamp)) {
+      !(cancelled ? attempt === 1 : [1, 2].includes(attempt)) || sentAt !== Number(timestamp)) {
     return new Response(null, { status: 422 });
   }
   if (attempt === 2 && !(await env.RECEIPTS.head(proofKey(job.id, 1)))) {
     return new Response(null, { status: 422 });
   }
-  const status = attempt === 1 ? 503 : 204;
+  const status = completed && attempt === 1 ? 503 : 204;
   await env.RECEIPTS.put(proofKey(job.id, attempt), JSON.stringify({
-    job: job.id, attempt, sent_at: sentAt, status,
+    job: job.id, job_status: job.status, attempt, sent_at: sentAt, status,
   }));
   return new Response(null, { status });
 }
@@ -86,6 +88,11 @@ export default {
       return new Response(null, { status: 401 });
     }
     if (path === "/ready") return new Response(null, { status: 204 });
+    const id = path.slice("/job-objects/".length);
+    if (path.startsWith("/job-objects/") && jobId.test(id)) {
+      const { objects } = await env.RECEIPTS.list({ prefix: `jobs/${id}/`, limit: 1 });
+      return Response.json({ empty: objects.length === 0 });
+    }
     const match = receiptPath.exec(path);
     if (!match || !jobId.test(match[1])) return new Response(null, { status: 404 });
     const object = await env.RECEIPTS.get(proofKey(match[1], match[2]));

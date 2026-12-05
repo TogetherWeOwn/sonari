@@ -1,4 +1,4 @@
-//! Owner download jobs: `POST /v1/jobs`, `GET /v1/jobs/:id`, `GET /v1/jobs/:id/files` and the
+//! Owner download jobs: `POST /v1/jobs`, `GET/DELETE /v1/jobs/:id`, `GET /v1/jobs/:id/files` and the
 //! signed file links they hand out. Every route needs a key with the `download` scope.
 
 mod audio;
@@ -30,12 +30,12 @@ use crate::download::{attachment_disposition, safe_file_stem};
 use crate::routes::{Query, Route};
 use crate::{now_ms, ApiError, Caller};
 use file_range::{modified_time, FileRange, FileResponse};
-use ledger::{Command, Created, Notify};
+use ledger::{Cancelled, Command, Created, Notify};
 
 const MAX_BODY_BYTES: usize = 4 * 1024;
 
-fn can_access_kind(caller: &Caller, kind: JobKind) -> bool {
-    kind != JobKind::Playlist || caller.label == OWNER
+fn can_access_kind(label: &str, kind: JobKind) -> bool {
+    kind != JobKind::Playlist || label == OWNER
 }
 
 pub(crate) async fn queue(batch: MessageBatch<Task>, env: &Env) {
@@ -95,7 +95,7 @@ pub(crate) async fn create(
 ) -> Result<Response, ApiError> {
     let body = bounded_body(req, MAX_BODY_BYTES).await?;
     let request = CreateRequest::parse(&body)?;
-    if !can_access_kind(caller, request.kind) {
+    if !can_access_kind(&caller.label, request.kind) {
         return Err(ApiError::FORBIDDEN);
     }
     let policy = policies(env)?.policy(&caller.label);
@@ -192,7 +192,7 @@ async fn find_owned(env: &Env, id: &str, caller: &Caller) -> Result<Option<Job>,
         },
     )
     .await?;
-    Ok(job.filter(|job| can_access_kind(caller, job.kind())))
+    Ok(job.filter(|job| can_access_kind(&caller.label, job.kind())))
 }
 
 async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
@@ -203,6 +203,51 @@ async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
 
 pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
     let job = read(env, id, caller).await?;
+    status_response(&job)
+}
+
+pub(crate) async fn cancel(
+    env: &Env,
+    ctx: &Context,
+    id: &str,
+    caller: &Caller,
+) -> Result<Response, ApiError> {
+    if !valid_job_id(id) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let response: Option<Cancelled> = ledger::call(
+        env,
+        &Command::Cancel {
+            id: id.to_owned(),
+            key_sha256: caller.key_sha256(),
+            label: caller.label.clone(),
+        },
+    )
+    .await?;
+    let Cancelled {
+        job,
+        changed,
+        notify,
+    } = response.ok_or(ApiError::NOT_FOUND)?;
+    if !job.cancelled {
+        return Err(ApiError::JOB_NOT_CANCELLABLE);
+    }
+    if changed {
+        let env = env.clone();
+        let id = id.to_owned();
+        ctx.wait_until(async move {
+            let mut tasks = vec![Task::Cleanup { job: id.clone() }];
+            if notify {
+                tasks.push(Task::Callback { job: id.clone() });
+            }
+            if send(&env, &tasks).await.is_err() {
+                console_log!(
+                    "{}",
+                    json!({"event": "job_cancel_enqueue_failed", "job": id})
+                );
+            }
+        });
+    }
     status_response(&job)
 }
 
@@ -741,11 +786,11 @@ mod tests {
             )
         };
         let owner = authenticate(Some("Bearer owner-key")).ok().unwrap();
-        assert!(can_access_kind(&owner, JobKind::Playlist));
+        assert!(can_access_kind(&owner.label, JobKind::Playlist));
         let service = authenticate(Some("Bearer service-key")).ok().unwrap();
-        assert!(!can_access_kind(&service, JobKind::Playlist));
-        assert!(can_access_kind(&service, JobKind::Album));
-        assert!(can_access_kind(&service, JobKind::Track));
+        assert!(!can_access_kind(&service.label, JobKind::Playlist));
+        assert!(can_access_kind(&service.label, JobKind::Album));
+        assert!(can_access_kind(&service.label, JobKind::Track));
         for header in [None, Some("Bearer reader-key")] {
             assert_eq!(authenticate(header).err().unwrap().status(), 403);
         }

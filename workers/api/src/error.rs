@@ -88,6 +88,7 @@ errors! {
     KEY_REGISTRY_UNAVAILABLE => (503, "key_registry_unavailable", true, "The Worker could not check or update the credential registry."),
     KEY_ROTATION_IN_PROGRESS => (409, "key_rotation_in_progress", false, "The previous credential is still in its overlap window."),
     JOB_LEDGER_UNAVAILABLE => (503, "job_ledger_unavailable", true, "The Worker could not access the job ledger."),
+    JOB_NOT_CANCELLABLE => (409, "job_not_cancellable", false, "The job has already finished."),
     JOBS_IN_FLIGHT_LIMIT => (429, "jobs_in_flight_limit", true, "This key already has its maximum number of active jobs."),
     LENGTH_REQUIRED => (411, "length_required", false, "A valid Content-Length header is required for this request."),
     LINK_INVALID_OR_EXPIRED => (403, "link_invalid_or_expired", false, "The proof for a stored-file GET or HEAD is missing, expired, or invalid for the current key and file. GET provides this code in its error body. HEAD returns status 403 and provides this code in X-Error-Code."),

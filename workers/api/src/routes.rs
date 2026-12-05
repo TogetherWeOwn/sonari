@@ -185,6 +185,7 @@ impl<'a> Route<'a> {
             | Self::KeyRotate
             | Self::CallbackRotate => &["POST"],
             Self::KeyRevoke(_) => &["DELETE"],
+            Self::Job(_) => &["GET", "DELETE"],
             Self::JobFile(..) => &["GET", "HEAD"],
             _ => &["GET"],
         }
@@ -660,7 +661,7 @@ mod tests {
     fn job_routes_need_the_download_scope() {
         let cases = [
             ("/v1/jobs", "/v1/jobs", &["POST"][..]),
-            ("/v1/jobs/abc", "/v1/jobs/:id", &["GET"][..]),
+            ("/v1/jobs/abc", "/v1/jobs/:id", &["GET", "DELETE"][..]),
             (
                 "/v1/jobs/abc/callback/redeliver",
                 "/v1/jobs/:id/callback/redeliver",

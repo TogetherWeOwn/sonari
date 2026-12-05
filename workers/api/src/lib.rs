@@ -230,6 +230,9 @@ async fn handle(
             }
             Route::Usage => return keys::history(req, env, caller).await,
             Route::Jobs => return jobs::create(req, env, caller, log).await,
+            Route::Job(id) if req.inner().method() == "DELETE" => {
+                return jobs::cancel(env, ctx, id, caller).await;
+            }
             Route::Job(id) => return jobs::status(env, id, caller).await,
             Route::JobRedeliver(id) => return jobs::redeliver(env, id, caller).await,
             Route::JobFiles(id) => return jobs::files(req, env, ctx, id, caller).await,

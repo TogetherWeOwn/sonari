@@ -65,6 +65,7 @@ pub(super) async fn store_track(
         usage,
         async |usage| read_track(&bucket, &key, job.quality, usage).await,
         async |usage| {
+            storage::ensure_job_can_write(env, &job.id).await?;
             let track = source
                 .open(
                     env,
@@ -75,11 +76,12 @@ pub(super) async fn store_track(
                     &mut CoverCache::new(env, &bucket, &job.id, Some(index), usage),
                 )
                 .await?;
-            store_audio(&bucket, &key, track, usage).await
+            store_audio(env, &job.id, &bucket, &key, track, usage).await
         },
     )
     .await?;
     if cached.refresh_due(now_ms()) {
+        storage::ensure_job_can_write(env, &job.id).await?;
         let tags = download::prepare_tags(
             env,
             &task.track_id,
@@ -97,7 +99,7 @@ pub(super) async fn store_track(
             // The tagger reads from R2. The old object survives a failed rewrite, and either
             // version can serve the job. A vanished object is an error, never a new fill here.
             if let Ok(track) = retag(cached.audio, tags).await {
-                let _ = store_audio(&bucket, &key, track, usage).await;
+                let _ = store_audio(env, &job.id, &bucket, &key, track, usage).await;
             }
             cached = read_track(&bucket, &key, job.quality, usage)
                 .await?
@@ -124,7 +126,7 @@ pub(super) async fn store_track(
         &key,
         content_type,
         HashMap::new(),
-        track.body,
+        storage::job_body(env, &job.id, track.body),
         usage,
         async |bytes, etag| {
             let mut file = file.clone();
@@ -151,6 +153,8 @@ pub(super) async fn store_track(
 }
 
 async fn store_audio(
+    env: &Env,
+    job: &str,
     bucket: &Bucket,
     key: &str,
     track: TaggedTrack,
@@ -165,7 +169,7 @@ async fn store_audio(
         key,
         track.format.mime(),
         metadata,
-        track.body,
+        storage::job_body(env, job, track.body),
         usage,
     )
     .await?;

@@ -4,22 +4,99 @@
 use std::collections::HashMap;
 
 use catalog_core::jobs::{multipart_etag, object_checksum, PartBuffer, R2Usage, PART_BYTES};
-use futures_util::StreamExt;
-use worker::{Bucket, HttpMetadata};
+use futures_util::{stream, stream::LocalBoxStream, StreamExt};
+use worker::{Bucket, Env, Error, HttpMetadata};
 
+use super::ledger::{self, Command};
 use super::source::{Chunks, SourceError};
 
 /// Largest object a job may store (a 24/192 album track is a few hundred MB).
 const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
-pub(crate) async fn upload(
+pub(super) async fn ensure_job_can_write(env: &Env, id: &str) -> Result<(), SourceError> {
+    let active = ledger::call::<bool>(env, &Command::CanWrite { id: id.to_owned() })
+        .await
+        .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
+    if active {
+        Ok(())
+    } else {
+        Err(SourceError::fatal("job_cancelled"))
+    }
+}
+
+/// Check cancellation during uploads so a stopped job drops its upstream stream and aborts
+/// multipart uploads through the normal upload error path.
+pub(super) fn job_body<'a>(
+    env: &'a Env,
+    id: &'a str,
+    body: Chunks,
+) -> LocalBoxStream<'a, Result<Vec<u8>, SourceError>> {
+    stream::try_unfold((body, 0), move |(mut body, remaining)| async move {
+        let remaining = if remaining == 0 {
+            ensure_job_can_write(env, id).await?;
+            CANCELLATION_CHECK_BYTES
+        } else {
+            remaining
+        };
+        Ok(body.next().await.transpose()?.map(|chunk| {
+            let remaining = remaining.saturating_sub(chunk.len());
+            (chunk, (body, remaining))
+        }))
+    })
+    .boxed_local()
+}
+
+pub(super) async fn upload_asset(
+    env: &Env,
+    job: &str,
     bucket: &Bucket,
     key: &str,
     content_type: &str,
     body: Chunks,
     usage: &mut R2Usage,
 ) -> Result<u64, SourceError> {
-    upload_with_metadata(bucket, key, content_type, HashMap::new(), body, usage).await
+    upload_with_checkpoint(
+        bucket,
+        key,
+        content_type,
+        HashMap::new(),
+        job_body(env, job, body),
+        usage,
+        async |_, _| ensure_job_can_write(env, job).await,
+    )
+    .await
+}
+
+pub(super) async fn delete_job_objects(
+    bucket: &Bucket,
+    id: &str,
+    usage: &mut R2Usage,
+) -> worker::Result<()> {
+    let prefix = format!("jobs/{id}/");
+    let mut cursor = None;
+    loop {
+        let mut list = bucket.list().prefix(&prefix).limit(1_000);
+        if let Some(cursor) = &cursor {
+            list = list.cursor(cursor);
+        }
+        usage.class_a += 1;
+        let page = list.execute().await?;
+        let next = super::next_cursor(page.truncated(), page.cursor(), cursor.as_deref())
+            .map_err(|_| Error::RustError("invalid cleanup cursor".into()))?;
+        let keys: Vec<_> = page
+            .objects()
+            .into_iter()
+            .map(|object| object.key())
+            .collect();
+        if !keys.is_empty() {
+            bucket.delete_multiple(keys).await?;
+        }
+        cursor = next;
+        if cursor.is_none() {
+            return Ok(());
+        }
+    }
 }
 
 pub(super) async fn upload_with_metadata(
@@ -27,7 +104,7 @@ pub(super) async fn upload_with_metadata(
     key: &str,
     content_type: &str,
     custom: HashMap<String, String>,
-    body: Chunks,
+    body: LocalBoxStream<'_, Result<Vec<u8>, SourceError>>,
     usage: &mut R2Usage,
 ) -> Result<u64, SourceError> {
     upload_with_checkpoint(
@@ -47,7 +124,7 @@ pub(super) async fn upload_with_checkpoint(
     key: &str,
     content_type: &str,
     custom: HashMap<String, String>,
-    mut body: Chunks,
+    mut body: LocalBoxStream<'_, Result<Vec<u8>, SourceError>>,
     usage: &mut R2Usage,
     checkpoint: impl AsyncFnOnce(u64, String) -> Result<(), SourceError>,
 ) -> Result<u64, SourceError> {

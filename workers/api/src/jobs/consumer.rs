@@ -27,6 +27,7 @@ pub(crate) enum Task {
     Track { job: String, track: usize },
     Assets { job: String },
     Callback { job: String },
+    Cleanup { job: String },
 }
 
 enum Next {
@@ -71,6 +72,7 @@ async fn handle(message: &Message<Task>, env: &Env) -> Next {
         Task::Track { job, track } => run_track(env, &TaggedSource, job, *track, attempts).await,
         Task::Assets { job } => run_assets(env, job, attempts).await,
         Task::Callback { job } => deliver_callback(env, job).await,
+        Task::Cleanup { job } => cleanup(env, job).await,
     }
 }
 
@@ -236,6 +238,41 @@ pub(super) async fn enqueue_callback(env: &Env, id: &str) {
     }
 }
 
+async fn cleanup(env: &Env, id: &str) -> Next {
+    if !catalog_core::jobs::valid_job_id(id) {
+        return Next::Ack;
+    }
+    let pending = Command::CleanupPending { id: id.to_owned() };
+    match ledger::call::<bool>(env, &pending).await {
+        Ok(false) => return Next::Ack,
+        Err(_) => return Next::Retry(60),
+        Ok(true) => {}
+    }
+    let Ok(bucket) = env.bucket("DOWNLOADS") else {
+        return Next::Retry(60);
+    };
+    let started_at = now_ms();
+    let mut usage = R2Usage::default();
+    let result = storage::delete_job_objects(&bucket, id, &mut usage).await;
+    cost::r2(usage);
+    let _ = ledger::call::<serde_json::Value>(
+        env,
+        &Command::Usage {
+            usage,
+            key_traffic: None,
+        },
+    )
+    .await;
+    let complete = Command::CleanupComplete {
+        id: id.to_owned(),
+        started_at,
+    };
+    if result.is_err() || ledger::call::<()>(env, &complete).await.is_err() {
+        return Next::Retry(60);
+    }
+    Next::Ack
+}
+
 async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
     let job: Option<catalog_core::jobs::Job> = match ledger::call(
         env,
@@ -269,9 +306,13 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
                 continue;
             }
             let key = object_key(&job.id, &asset.name);
-            let (result, content_type) = match asset.kind {
-                AssetKind::Cover => {
-                    let content_type = "image/jpeg";
+            let content_type = match asset.kind {
+                AssetKind::Cover => "image/jpeg",
+                AssetKind::Booklet => PDF,
+            };
+            let result = match (storage::ensure_job_can_write(env, id).await, asset.kind) {
+                (Err(error), _) => Err(error),
+                (Ok(()), AssetKind::Cover) => {
                     let body = fetch_job_cover(
                         env,
                         &asset.source,
@@ -279,20 +320,30 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
                         id,
                     )
                     .await;
-                    let result = match body {
+                    match body {
                         Ok(body) => {
-                            storage::upload(&bucket, &key, content_type, body, &mut usage).await
+                            storage::upload_asset(
+                                env,
+                                id,
+                                &bucket,
+                                &key,
+                                content_type,
+                                body,
+                                &mut usage,
+                            )
+                            .await
                         }
                         Err(error) => Err(error),
-                    };
-                    (result, content_type)
+                    }
                 }
-                AssetKind::Booklet => (
-                    store_booklet(env, &bucket, &key, &asset.source, &mut usage).await,
-                    PDF,
-                ),
+                (Ok(()), AssetKind::Booklet) => {
+                    store_booklet(env, id, &bucket, &key, &asset.source, &mut usage).await
+                }
             };
             if let Err(error) = &result {
+                if error.code == "job_cancelled" {
+                    break;
+                }
                 if error.retryable {
                     retry = Some(retry.unwrap_or(0u32).max(error.retry_after));
                 }
@@ -348,6 +399,7 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
 
 async fn store_booklet(
     env: &Env,
+    id: &str,
     bucket: &Bucket,
     job_key: &str,
     url: &str,
@@ -356,14 +408,23 @@ async fn store_booklet(
     let cache_key = format!("cache/booklets/v1/{}", hex(&Sha256::digest(url.as_bytes())));
     if let Some(body) = read_booklet(bucket, &cache_key, usage).await {
         cost::cache(true);
-        return storage::upload(bucket, job_key, PDF, body, usage).await;
+        return storage::upload_asset(env, id, bucket, job_key, PDF, body, usage).await;
     }
 
     cost::cache(false);
-    let bytes = storage::upload(bucket, job_key, PDF, fetch_public(env, url).await?, usage).await?;
+    let bytes = storage::upload_asset(
+        env,
+        id,
+        bucket,
+        job_key,
+        PDF,
+        fetch_public(env, url).await?,
+        usage,
+    )
+    .await?;
     // Keep the downloadable job output at its original key. A cache copy is best effort.
     if let Some(body) = read_booklet(bucket, job_key, usage).await {
-        let _ = storage::upload(bucket, &cache_key, PDF, body, usage).await;
+        let _ = storage::upload_asset(env, id, bucket, &cache_key, PDF, body, usage).await;
     }
     Ok(bytes)
 }
