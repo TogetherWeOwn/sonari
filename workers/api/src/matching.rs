@@ -42,22 +42,20 @@ impl Lookup {
         };
         let limit = query.number("limit", 10)?;
         if !(1..=50).contains(&limit) {
-            return Err(ApiError::bad("invalid_pagination"));
+            return Err(ApiError::INVALID_PAGINATION);
         }
         let mode = match (text("isrc"), text("upc"), text("artist"), text("title")) {
             (Some(input), None, None, None) => {
-                Mode::Isrc(isrc(input).ok_or(ApiError::bad("invalid_isrc"))?)
+                Mode::Isrc(isrc(input).ok_or(ApiError::INVALID_ISRC)?)
             }
-            (None, Some(input), None, None) => {
-                Mode::Upc(upc(input).ok_or(ApiError::bad("invalid_upc"))?)
-            }
+            (None, Some(input), None, None) => Mode::Upc(upc(input).ok_or(ApiError::INVALID_UPC)?),
             (None, None, Some(artist), Some(title)) => {
                 if artist.len() > MAX_TERM || title.len() > MAX_TERM {
-                    return Err(ApiError::bad("invalid_search_query"));
+                    return Err(ApiError::INVALID_SEARCH_QUERY);
                 }
                 Mode::Credit(Credit::new(artist, title))
             }
-            _ => return Err(ApiError::bad("invalid_match_query")),
+            _ => return Err(ApiError::INVALID_MATCH_QUERY),
         };
         let duration = query
             .get("duration")
@@ -67,7 +65,7 @@ impl Lookup {
                     .parse::<u32>()
                     .ok()
                     .filter(|&value| value > 0)
-                    .ok_or(ApiError::bad("invalid_duration"))
+                    .ok_or(ApiError::INVALID_DURATION)
             })
             .transpose()?;
         let explicit = query
@@ -75,7 +73,7 @@ impl Lookup {
             .map(|value| match value.trim().to_ascii_lowercase().as_str() {
                 "true" => Ok(true),
                 "false" => Ok(false),
-                _ => Err(ApiError::bad("invalid_explicit")),
+                _ => Err(ApiError::INVALID_EXPLICIT),
             })
             .transpose()?;
         let inferred_explicit = match &mode {
@@ -214,7 +212,7 @@ async fn album_tracks(client: &Client<'_>, code: &str) -> Result<Vec<Value>, Api
     match client.get(&album).await {
         Ok(value) => Ok(items(value)),
         // A search hit for a release that is gone means no match, not a missing route.
-        Err(error) if error.status == 404 => Ok(Vec::new()),
+        Err(error) if error.status() == 404 => Ok(Vec::new()),
         Err(error) => Err(error),
     }
 }

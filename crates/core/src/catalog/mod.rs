@@ -152,28 +152,31 @@ fn normalized_role(role: &str) -> String {
         .collect()
 }
 
-fn composer(credits: &Credits, performers: &[Performer]) -> Option<Value> {
-    let composer = credits.composer.as_ref().or_else(|| {
+fn is_composer(role: &str) -> bool {
+    normalized_role(role) == "composer"
+}
+
+fn credited_composers(credits: &Credits) -> impl Iterator<Item = &Named> {
+    credits.composer.iter().chain(
         credits
             .artists
             .iter()
             .flatten()
-            .find(|credit| {
-                credit
-                    .listed_roles()
-                    .any(|role| normalized_role(role) == "composer")
-            })
-            .map(|credit| &credit.artist)
-    });
-    composer.map(named).or_else(|| {
-        performers
-            .iter()
-            .find(|credit| {
-                credit
-                    .roles
-                    .iter()
-                    .any(|role| normalized_role(role) == "composer")
-            })
+            .filter(|credit| credit.listed_roles().any(is_composer))
+            .map(|credit| &credit.artist),
+    )
+}
+
+fn performer_composers(performers: &[Performer]) -> impl Iterator<Item = &Performer> {
+    performers
+        .iter()
+        .filter(|credit| credit.roles.iter().any(|role| is_composer(role)))
+}
+
+fn composer(credits: &Credits, performers: &[Performer]) -> Option<Value> {
+    credited_composers(credits).next().map(named).or_else(|| {
+        performer_composers(performers)
+            .next()
             .map(|credit| json!({"id": null, "name": credit.name}))
     })
 }

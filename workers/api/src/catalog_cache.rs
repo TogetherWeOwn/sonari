@@ -162,11 +162,11 @@ async fn revalidate(
                 "cache_write_failed"
             }
             Ok(_) => "partial_match",
-            Err(error) if (400..500).contains(&error.status) => {
+            Err(error) if (400..500).contains(&error.status()) => {
                 let _ = cache.delete(&refresh.0, false).await;
-                error.code
+                error.code()
             }
-            Err(error) => error.code,
+            Err(error) => error.code(),
         }
     })
     .await;

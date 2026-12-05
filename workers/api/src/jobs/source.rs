@@ -38,11 +38,12 @@ impl SourceError {
 
     pub fn from_upstream(error: crate::ApiError) -> Self {
         Self {
-            code: error.code.to_owned(),
+            code: error.code().to_owned(),
             // Restrictions, missing tracks and an expired sign-in require a change upstream.
-            retryable: !matches!(error.status, 400 | 403 | 404) && error.code != "session_expired",
+            retryable: !matches!(error.status(), 400 | 403 | 404)
+                && error.code() != "session_expired",
             retry_after: error
-                .retry_after
+                .retry_after()
                 .unwrap_or_default()
                 .min(u64::from(catalog_core::jobs::MAX_RETRY_AFTER_SECONDS))
                 as u32,

@@ -1,0 +1,12 @@
+{
+  "id": 5,
+  "title": "ليل — 夜の歌 🎵",
+  "version": "Live",
+  "performer": { "id": 1, "name": "Björk" },
+  "composer": { "id": 3, "name": "Zoë" },
+  "artists": [{ "id": 4, "name": "يوسف", "roles": ["Composer"] }],
+  "performers": "אור, FeaturedArtist - Zoë, Composer - يوسف, Composer - 李, Composer",
+  "isrc": "XYABC2600001",
+  "media_number": 2,
+  "track_number": 2
+}

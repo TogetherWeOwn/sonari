@@ -90,13 +90,6 @@ impl SessionError {
         }
     }
 
-    pub const fn http_status(self) -> u16 {
-        match self {
-            Self::Expired | Self::Unconfigured | Self::Unavailable | Self::RateLimited => 503,
-            Self::Upstream => 502,
-        }
-    }
-
     pub const fn from_upstream_status(status: u16) -> Self {
         match status {
             401 => Self::Expired,

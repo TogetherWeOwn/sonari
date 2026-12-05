@@ -16,6 +16,7 @@ pub(crate) const SEARCH_TTL: u32 = 600;
 pub enum Route<'a> {
     Health,
     Search,
+    OpenApi,
     Entity(Kind, &'a str),
     ArtistReleases(&'a str),
     TrackFile(&'a str),
@@ -37,48 +38,76 @@ pub enum Route<'a> {
     Unknown,
 }
 
-impl<'a> Route<'a> {
-    pub fn from_path(path: &'a str) -> Self {
-        let path = path.strip_suffix('/').unwrap_or(path);
-        let parts: Vec<_> = path.split('/').collect();
-        if let Some(endpoint) = Endpoint::from_parts(&parts) {
-            return Self::Meta(endpoint);
-        }
-        match parts.as_slice() {
-            ["", "health"] => Self::Health,
-            ["", "v1", "search"] => Self::Search,
-            ["", "v1", "genres"] => Self::Genres,
-            ["", "v1", "featured"] => Self::Featured,
-            ["", "v1", "resolve"] => Self::Resolve,
-            ["", "v1", "match"] => Self::Match,
-            ["", "v1", "keys", "self"] => Self::KeySelf,
-            ["", "v1", "keys", "usage"] => Self::KeyUsage,
-            ["", "v1", "session", "status"] => Self::SessionStatus,
-            ["", "v1", "ops", "tls"] => Self::TlsTrace,
-            ["", "v1", "artists", id, "albums"] => Self::ArtistReleases(id),
-            ["", "v1", "tracks", id, "file"] => Self::TrackFile(id),
-            ["", "v1", "tracks", id, "download"] => Self::TrackDownload(id),
-            ["", "v1", "jobs"] => Self::Jobs,
-            ["", "v1", "jobs", id] => Self::Job(id),
-            ["", "v1", "jobs", id, "callback", "redeliver"] => Self::JobRedeliver(id),
-            ["", "v1", "jobs", id, "files"] => Self::JobFiles(id),
-            ["", "v1", "jobs", id, "files", name] => Self::JobFile(id, name),
-            ["", "v1", collection, id] => match *collection {
-                "albums" => Self::Entity(Kind::Album, id),
-                "tracks" => Self::Entity(Kind::Track, id),
-                "artists" => Self::Entity(Kind::Artist, id),
-                "playlists" => Self::Entity(Kind::Playlist, id),
-                "labels" => Self::Entity(Kind::Label, id),
-                _ => Self::Unknown,
-            },
-            _ => Self::Unknown,
-        }
-    }
+// The same patterns drive both the Worker and the contract coverage test.
+macro_rules! routes {
+    ($([$($segment:tt),+] => $route:expr),+ $(,)?) => {
+        impl<'a> Route<'a> {
+            pub fn from_path(path: &'a str) -> Self {
+                let path = path.strip_suffix('/').unwrap_or(path);
+                let parts: Vec<_> = path.split('/').collect();
+                match parts.as_slice() {
+                    $(["", "v1", $($segment),+] => $route,)+
+                    ["", "health"] => Self::Health,
+                    _ => Self::Unknown,
+                }
+            }
 
+            #[cfg(test)]
+            pub fn templates() -> &'static [&'static str] {
+                &[$(concat!("/v1", $("/", routes!(@segment $segment)),+)),+]
+            }
+        }
+    };
+    (@segment $fixed:literal) => { $fixed };
+    (@segment $param:ident) => { concat!("{", stringify!($param), "}") };
+}
+
+routes! {
+    ["search"] => Self::Search,
+    ["search", "count"] => Self::Meta(Endpoint::SearchCount),
+    ["openapi.json"] => Self::OpenApi,
+    ["genres"] => Self::Genres,
+    ["featured"] => Self::Featured,
+    ["featured", "types"] => Self::Meta(Endpoint::FeaturedTypes),
+    ["resolve"] => Self::Resolve,
+    ["match"] => Self::Match,
+    ["keys", "self"] => Self::KeySelf,
+    ["keys", "usage"] => Self::KeyUsage,
+    ["session", "status"] => Self::SessionStatus,
+    ["ops", "tls"] => Self::TlsTrace,
+    ["artists", id, "albums"] => Self::ArtistReleases(id),
+    ["artists", id, "page"] => Self::Meta(Endpoint::ArtistPage(id)),
+    ["artists", id, "similar"] => Self::Meta(Endpoint::SimilarArtists(id)),
+    ["tracks", id, "file"] => Self::TrackFile(id),
+    ["tracks", id, "download"] => Self::TrackDownload(id),
+    ["jobs"] => Self::Jobs,
+    ["jobs", id] => Self::Job(id),
+    ["jobs", id, "callback", "redeliver"] => Self::JobRedeliver(id),
+    ["jobs", id, "files"] => Self::JobFiles(id),
+    ["jobs", id, "files", name] => Self::JobFile(id, name),
+    ["discover"] => Self::Meta(Endpoint::Discover),
+    ["discover", "featured"] => Self::Meta(Endpoint::DiscoverFeatured),
+    ["labels"] => Self::Meta(Endpoint::Labels),
+    ["playlists", "featured"] => Self::Meta(Endpoint::FeaturedPlaylists),
+    ["playlists", "tags"] => Self::Meta(Endpoint::PlaylistTags),
+    ["me"] => Self::Meta(Endpoint::Me),
+    ["me", "favorites"] => Self::Meta(Endpoint::MeFavorites),
+    ["me", "favorites", "ids"] => Self::Meta(Endpoint::MeFavoriteIds),
+    ["me", "playlists"] => Self::Meta(Endpoint::MePlaylists),
+    ["me", "purchases"] => Self::Meta(Endpoint::MePurchases),
+    ["albums", id] => Self::Entity(Kind::Album, id),
+    ["tracks", id] => Self::Entity(Kind::Track, id),
+    ["artists", id] => Self::Entity(Kind::Artist, id),
+    ["playlists", id] => Self::Entity(Kind::Playlist, id),
+    ["labels", id] => Self::Entity(Kind::Label, id),
+}
+
+impl<'a> Route<'a> {
     pub fn name(self) -> &'static str {
         match self {
             Self::Health => "/health",
             Self::Search => "/v1/search",
+            Self::OpenApi => "/v1/openapi.json",
             Self::Entity(Kind::Album, _) => "/v1/albums/:id",
             Self::Entity(Kind::Track, _) => "/v1/tracks/:id",
             Self::Entity(Kind::Artist, _) => "/v1/artists/:id",
@@ -108,7 +137,7 @@ impl<'a> Route<'a> {
     pub fn access(self) -> Access {
         match self {
             Self::SessionStatus | Self::TlsTrace | Self::KeyUsage => Access::Owner,
-            Self::KeySelf => Access::AnyKey,
+            Self::OpenApi | Self::KeySelf => Access::AnyKey,
             Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
             Self::TrackFile(_)
             | Self::TrackDownload(_)
@@ -168,9 +197,9 @@ impl<'a> Route<'a> {
                     "isrc" => (
                         "track/search",
                         Resource::Search(Kind::Track),
-                        isrc(term).ok_or(ApiError::bad("invalid_isrc"))?,
+                        isrc(term).ok_or(ApiError::INVALID_ISRC)?,
                     ),
-                    _ => return Err(ApiError::bad("invalid_search_type")),
+                    _ => return Err(ApiError::INVALID_SEARCH_TYPE),
                 };
                 let mut call = Call::new(path, resource, SEARCH_TTL);
                 call.arg("query", term);
@@ -211,12 +240,13 @@ impl<'a> Route<'a> {
                     .get("url")
                     .filter(|url| url.len() <= 2048)
                     .and_then(resolve_url)
-                    .ok_or_else(|| ApiError::bad("invalid_catalog_url"))?;
+                    .ok_or(ApiError::INVALID_CATALOG_URL)?;
                 let call = Call::entity(reference.kind, &reference.id, &query)?;
                 resolved = Some(reference);
                 call
             }
             Self::Health
+            | Self::OpenApi
             | Self::SessionStatus
             | Self::TlsTrace
             | Self::TrackFile(_)
@@ -255,7 +285,7 @@ pub(crate) struct Query(BTreeMap<String, String>);
 impl Query {
     pub(crate) fn parse(url: &Url) -> Result<Self, ApiError> {
         if url.query().is_some_and(|query| query.len() > 4096) {
-            return Err(ApiError::bad("query_too_long"));
+            return Err(ApiError::QUERY_TOO_LONG);
         }
         let mut values = BTreeMap::new();
         for (key, value) in url.query_pairs() {
@@ -263,7 +293,7 @@ impl Query {
                 .insert(key.into_owned(), value.into_owned())
                 .is_some()
             {
-                return Err(ApiError::bad("duplicate_query_parameter"));
+                return Err(ApiError::DUPLICATE_QUERY_PARAMETER);
             }
         }
         Ok(Self(values))
@@ -275,11 +305,7 @@ impl Query {
 
     pub fn number(&self, key: &str, default: u32) -> Result<u32, ApiError> {
         self.get(key)
-            .map(|value| {
-                value
-                    .parse()
-                    .map_err(|_| ApiError::bad("invalid_pagination"))
-            })
+            .map(|value| value.parse().map_err(|_| ApiError::INVALID_PAGINATION))
             .unwrap_or(Ok(default))
     }
 }
@@ -323,7 +349,7 @@ impl Call {
 
     pub fn id(&mut self, key: &'static str, value: &str) -> Result<(), ApiError> {
         if !valid_id(value) {
-            return Err(ApiError::bad("invalid_identifier"));
+            return Err(ApiError::INVALID_IDENTIFIER);
         }
         self.arg(key, value);
         Ok(())
@@ -337,7 +363,7 @@ impl Call {
         let limit = query.number("limit", 25)?;
         let offset = query.number("offset", 0)?;
         if !(1..=100).contains(&limit) {
-            return Err(ApiError::bad("invalid_pagination"));
+            return Err(ApiError::INVALID_PAGINATION);
         }
         self.arg("limit", limit.to_string());
         self.arg("offset", offset.to_string());
@@ -394,7 +420,7 @@ mod tests {
         let url = Url::parse(&format!("https://example.test{path}")).unwrap();
         Route::from_path(url.path())
             .catalog_request(&url)
-            .unwrap_or_else(|error| panic!("{path}: {}", error.code))
+            .unwrap_or_else(|error| panic!("{path}: {}", error.code()))
             .cache_entry(&url)
     }
 

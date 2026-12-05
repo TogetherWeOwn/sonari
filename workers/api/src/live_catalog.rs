@@ -51,7 +51,7 @@ impl<'a> Client<'a> {
             .await?;
             if token.is_some()
                 && matches!(&outcome, CatalogResponse::Failure(error)
-                if error.code == "upstream_authentication_required")
+                if error.code() == "upstream_authentication_required")
             {
                 let (token, generation) =
                     session::refresh_catalog_token(self.env, generation, self.request_id)
@@ -66,7 +66,7 @@ impl<'a> Client<'a> {
                 outcome =
                     crate::catalog_with_app(self.env, call, Some(token.expose()), true).await?;
                 if matches!(&outcome, CatalogResponse::Failure(error)
-                    if error.code == "upstream_authentication_required")
+                    if error.code() == "upstream_authentication_required")
                 {
                     session::reject_catalog_token(generation);
                     return Err(ApiError::CREDENTIALS);
@@ -76,13 +76,13 @@ impl<'a> Client<'a> {
         }
         .await
         .map_err(|error| {
-            if error.code == ApiError::CREDENTIALS.code {
+            if error.code() == ApiError::CREDENTIALS.code() {
                 error.with_retry_after(5)
             } else {
                 error
             }
         });
-        if result.as_ref().is_err_and(|error| error.status >= 500) {
+        if result.as_ref().is_err_and(|error| error.status() >= 500) {
             self.degraded.set(true);
         }
         result
@@ -181,7 +181,7 @@ pub(crate) async fn send(
             outcome.map_err(|failure| {
                 let error = failure.response();
                 if let Some(wait) = state.remaining_seconds(now) {
-                    let wait = wait.max(error.retry_after.unwrap_or_default());
+                    let wait = wait.max(error.retry_after().unwrap_or_default());
                     error.with_retry_after(wait)
                 } else {
                     error
@@ -307,8 +307,8 @@ mod tests {
         }
         breaker.finish(old, None, 3);
         let error = breaker.enter(3).err().unwrap();
-        assert_eq!(error.code, "upstream_circuit_open");
-        assert_eq!(error.retry_after, Some(15));
+        assert_eq!(error.code(), "upstream_circuit_open");
+        assert_eq!(error.retry_after(), Some(15));
         assert!(breaker.interrupted(old, 3).is_some());
 
         let now = 2 + OPEN_MS;
@@ -327,10 +327,10 @@ mod tests {
         let mut breaker = Breaker::default();
         let permit = breaker.enter(0).ok().unwrap();
         breaker.finish(permit, Some(Failure::RateLimited(30)), 0);
-        assert_eq!(breaker.enter(1).err().unwrap().retry_after, Some(30));
+        assert_eq!(breaker.enter(1).err().unwrap().retry_after(), Some(30));
         let probe = breaker.enter(30_000).ok().unwrap();
         breaker.finish(probe, Some(Failure::Timeout), 30_000);
-        assert_eq!(breaker.enter(30_001).err().unwrap().retry_after, Some(15));
+        assert_eq!(breaker.enter(30_001).err().unwrap().retry_after(), Some(15));
     }
 
     #[test]

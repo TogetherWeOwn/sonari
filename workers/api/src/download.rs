@@ -33,14 +33,14 @@ pub(crate) async fn route(
         .then(|| id.parse::<u64>().ok())
         .flatten()
         .filter(|&id| id > 0)
-        .ok_or_else(|| ApiError::bad("invalid_identifier"))?;
+        .ok_or(ApiError::INVALID_IDENTIFIER)?;
     let query = Query::parse(url)?;
     let quality = match query.get("quality") {
         None | Some("27") => 27,
         Some("7") => 7,
         Some("6") => 6,
         Some("5") => 5,
-        _ => return Err(ApiError::bad("invalid_quality")),
+        _ => return Err(ApiError::INVALID_QUALITY),
     };
     let started = now_ms();
     let tagged = tagged(env, track_id, quality, &query, Some(&log.request_id), None).await?;
@@ -324,7 +324,7 @@ where
 }
 
 fn file_unavailable() -> ApiError {
-    ApiError::new(502, "file_unavailable")
+    ApiError::FILE_UNAVAILABLE
 }
 
 /// Reads until the format is known, so a bad file fails with a status instead of a cut stream.
@@ -377,7 +377,7 @@ where
 }
 
 fn unsupported() -> ApiError {
-    ApiError::new(502, "unsupported_file")
+    ApiError::UNSUPPORTED_FILE
 }
 
 fn stream_error(error: catalog_core::tagger::TagError) -> worker::Error {
@@ -484,11 +484,11 @@ mod tests {
             let Err(error) = ready(start(input, tags())) else {
                 panic!("expected an error")
             };
-            assert_eq!(error.code, expected);
+            assert_eq!(error.code(), expected);
             let output = format!(
                 "{} {}",
                 error.body("test-request-id"),
-                RequestLog::default().entry(route, error.status, Some(error.code))
+                RequestLog::default().entry(route, error.status(), Some(error.code()))
             );
             assert!(!output.contains(FILE_URL) && !output.contains("FakeFileSignature"));
         }
@@ -547,7 +547,7 @@ mod tests {
                 let Err(error) = authorize(header, access) else {
                     panic!("{path} accepted {header:?}")
                 };
-                assert_eq!((error.status, error.code), (403, "forbidden"), "{path}");
+                assert_eq!((error.status(), error.code()), (403, "forbidden"), "{path}");
             }
             assert!(authorize(Some("Bearer owner-key"), access).is_ok());
         }
