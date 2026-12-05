@@ -11,6 +11,21 @@ use crate::{now_ms, ApiError};
 const INTERVAL_MS: u64 = 350;
 const MAX_INLINE_WAIT_MS: u64 = 2_000;
 
+pub(crate) fn max_concurrency(env: &Env) -> u32 {
+    let value = env
+        .var("QOBUZ_MAX_CONCURRENCY")
+        .ok()
+        .map(|value| value.to_string());
+    concurrency(value.as_deref())
+}
+
+fn concurrency(value: Option<&str>) -> u32 {
+    value
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 2)
+}
+
 /// Update the ledger's persisted pacing clock. A rejected permit leaves the clock unchanged.
 pub(crate) fn pace(next: &mut u64, now: u64, cooldown: Option<u32>) -> u64 {
     if let Some(seconds) = cooldown {
@@ -96,6 +111,16 @@ fn retry_after(value: &str, now: u64, parse_date: impl FnOnce(&str) -> f64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_concurrency_defaults_to_one_and_is_clamped_to_two() {
+        assert_eq!(concurrency(None), 1);
+        assert_eq!(concurrency(Some("invalid")), 1);
+        assert_eq!(concurrency(Some("0")), 1);
+        assert_eq!(concurrency(Some("1")), 1);
+        assert_eq!(concurrency(Some(" 2 ")), 2);
+        assert_eq!(concurrency(Some("16")), 2);
+    }
 
     #[test]
     fn shared_pacer_never_grants_a_burst_or_shortens_a_cooldown() {

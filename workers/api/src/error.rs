@@ -69,6 +69,7 @@ errors! {
     INVALID_JOB_TYPE => (400, "invalid_job_type", false, "Job type must be track, album or playlist."),
     INVALID_JSON => (400, "invalid_json", false, "The request could not be read as the expected JSON object."),
     INVALID_LIBRARY_TYPE => (400, "invalid_library_type", false, "The requested library filter is unsupported for this route."),
+    INVALID_MATCH_BATCH_SIZE => (400, "invalid_match_batch_size", false, "A match batch must contain between 1 and 50 items."),
     INVALID_MATCH_QUERY => (400, "invalid_match_query", false, "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together."),
     INVALID_MAX_RETRIES => (400, "invalid_max_retries", false, "The job retry ceiling must be an integer from zero through six."),
     INVALID_PAGINATION => (400, "invalid_pagination", false, "A numeric pagination value is outside the range accepted by this endpoint or could not be parsed."),

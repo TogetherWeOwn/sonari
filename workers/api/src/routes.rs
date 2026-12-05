@@ -31,6 +31,7 @@ pub enum Route<'a> {
     Canary,
     Meta(Endpoint<'a>),
     Match,
+    MatchBatch,
     KeySelf,
     KeyUsage,
     Usage,
@@ -79,6 +80,7 @@ routes! {
     ["featured", "types"] => Self::Meta(Endpoint::FeaturedTypes),
     ["resolve"] => Self::Resolve,
     ["match"] => Self::Match,
+    ["match", "batch"] => Self::MatchBatch,
     ["keys", "self"] => Self::KeySelf,
     ["keys", "usage"] => Self::KeyUsage,
     ["usage"] => Self::Usage,
@@ -139,6 +141,7 @@ impl<'a> Route<'a> {
             Self::Canary => "/v1/ops/smoke-canary",
             Self::Meta(endpoint) => endpoint.name(),
             Self::Match => "/v1/match",
+            Self::MatchBatch => "/v1/match/batch",
             Self::KeySelf => "/v1/keys/self",
             Self::KeyUsage => "/v1/keys/usage",
             Self::Usage => "/v1/usage",
@@ -180,9 +183,11 @@ impl<'a> Route<'a> {
     pub fn methods(self) -> &'static [&'static str] {
         match self {
             Self::Jobs => &["GET", "POST"],
-            Self::JobRedeliver(_) | Self::Canary | Self::KeyRotate | Self::CallbackRotate => {
-                &["POST"]
-            }
+            Self::JobRedeliver(_)
+            | Self::Canary
+            | Self::KeyRotate
+            | Self::CallbackRotate
+            | Self::MatchBatch => &["POST"],
             Self::KeyRevoke(_) => &["DELETE"],
             Self::Job(_) => &["GET", "DELETE"],
             Self::JobFile(..) => &["GET", "HEAD"],
@@ -285,6 +290,7 @@ impl<'a> Route<'a> {
             | Self::Canary
             | Self::TrackFile(_)
             | Self::Match
+            | Self::MatchBatch
             | Self::TrackDownload(_)
             | Self::KeySelf
             | Self::KeyUsage

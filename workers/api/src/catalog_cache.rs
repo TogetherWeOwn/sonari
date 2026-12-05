@@ -6,9 +6,9 @@ use catalog_core::resolve::{CatalogRef, Kind};
 use serde_json::{json, Value};
 use worker::{console_log, Cache, Context, Env, Response, ResponseBody};
 
-use crate::live_catalog::Client;
 use crate::routes::CatalogRequest;
 use crate::{cost, now_ms, ApiError, RequestLog};
+use crate::{live_catalog::Client, matching};
 
 const STALE_SECONDS: u32 = 3_600;
 const FRESH_UNTIL: &str = "X-Catalog-Fresh-Until";
@@ -72,14 +72,14 @@ pub(crate) async fn respond(
         }
     }
 
-    cost::cache(false);
     let started = now_ms();
     let client = Client::new(env, &log.request_id);
-    let result = load(&request, &client).await;
+    let result = load(&request, &client, env, &key, ttl).await;
     log.upstream_ms = now_ms().saturating_sub(started);
-    let value = result?;
+    let (value, fresh_until, cache_hit) = result?;
+    log.cache_hit = cache_hit;
     if client.cacheable() {
-        if let Some(entry) = cache_entry(&value, ttl, stale_seconds) {
+        if let Some(entry) = cache_entry(&value, fresh_until, stale_seconds) {
             ctx.wait_until(async move {
                 let _ = cache.put(&key, entry).await;
             });
@@ -112,28 +112,40 @@ fn cache_age(fresh_until: Option<&str>, now: u64, stale_seconds: u32) -> Option<
     }
 }
 
-fn cache_entry(value: &Value, ttl: u32, stale_seconds: u32) -> Option<Response> {
+fn cache_entry(value: &Value, fresh_until: u64, stale_seconds: u32) -> Option<Response> {
     let mut entry = Response::from_json(value).ok()?;
     let headers = entry.headers_mut();
+    let seconds_left = fresh_until.saturating_sub(now_ms()).div_ceil(1_000);
     headers
         .set(
             "Cache-Control",
-            &format!("public, max-age={}", ttl + stale_seconds),
+            &format!(
+                "public, max-age={}",
+                seconds_left + u64::from(stale_seconds)
+            ),
         )
         .ok()?;
-    headers
-        .set(
-            FRESH_UNTIL,
-            &(now_ms() + u64::from(ttl) * 1_000).to_string(),
-        )
-        .ok()?;
+    headers.set(FRESH_UNTIL, &fresh_until.to_string()).ok()?;
     Some(entry)
 }
 
-async fn load(request: &CatalogRequest, client: &Client<'_>) -> Result<Value, ApiError> {
+async fn load(
+    request: &CatalogRequest,
+    client: &Client<'_>,
+    env: &Env,
+    key: &str,
+    ttl: u32,
+) -> Result<(Value, u64, bool), ApiError> {
     match request {
-        CatalogRequest::Upstream(call, _) => client.get(call).await,
-        CatalogRequest::Match(lookup) => lookup.find(client).await,
+        CatalogRequest::Upstream(call, _) => {
+            cost::cache(false);
+            let value = client.get(call).await?;
+            Ok((value, now_ms() + u64::from(ttl) * 1_000, false))
+        }
+        CatalogRequest::Match(lookup) => {
+            let (entry, hit) = matching::load(lookup, key, env, client).await?;
+            Ok((entry.value, entry.fresh_until, hit))
+        }
     }
 }
 
@@ -147,9 +159,9 @@ async fn revalidate(
 ) {
     let (result, activity) = cost::measure(async {
         let client = Client::new(env, request_id);
-        match load(&request, &client).await {
-            Ok(value) if client.cacheable() => {
-                if let Some(entry) = cache_entry(&value, ttl, stale_window(&request)) {
+        match load(&request, &client, env, &refresh.0, ttl).await {
+            Ok((value, fresh_until, _)) if client.cacheable() => {
+                if let Some(entry) = cache_entry(&value, fresh_until, stale_window(&request)) {
                     if cache.put(&refresh.0, entry).await.is_ok() {
                         return "refreshed";
                     }
