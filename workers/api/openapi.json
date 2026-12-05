@@ -2015,6 +2015,11 @@
               "request_id": {
                 "type": "string",
                 "minLength": 1
+              },
+              "restriction": {
+                "type": "string",
+                "pattern": "^(TrackRestrictedBy[A-Za-z]{1,48}|TrackNotStreamable)$",
+                "description": "Present only with track_restricted when the store named its reason, for example TrackRestrictedByTerritory or TrackRestrictedByFormat."
               }
             },
             "required": [
@@ -2372,6 +2377,11 @@
                       "type": ["string", "null"],
                       "description": "Most recent track error code, including after a successful retry. session_conflict means the upstream reported another playback session or interrupted the transfer session. session_expired means the owner session could not be renewed."
                     },
+                    "restriction": {
+                      "type": ["string", "null"],
+                      "pattern": "^(TrackRestrictedBy[A-Za-z]{1,48}|TrackNotStreamable)$",
+                      "description": "Recognized store reason when error is track_restricted, for example TrackRestrictedByTerritory. Null otherwise or when the store gave no reason."
+                    },
                     "file": {"type": ["string", "null"]},
                     "bytes": {"type": ["integer", "null"]},
                     "format_id": {"type": ["integer", "null"]},
@@ -2387,6 +2397,7 @@
                     "attempts",
                     "retry_count",
                     "last_error_code",
+                    "restriction",
                     "file",
                     "bytes",
                     "format_id",

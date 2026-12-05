@@ -13,6 +13,7 @@ pub(crate) struct ApiError {
     retryable: bool,
     range: Option<Box<UnsatisfiedRange>>,
     retry_after: Option<u64>,
+    restriction: Option<Box<str>>,
 }
 
 #[derive(Clone)]
@@ -34,6 +35,7 @@ macro_rules! errors {
                 retryable: $retryable,
                 range: None,
                 retry_after: None,
+                restriction: None,
             };)+
 
             #[cfg(test)]
@@ -157,6 +159,19 @@ impl ApiError {
         self
     }
 
+    pub(crate) fn restriction(&self) -> Option<&str> {
+        self.restriction.as_deref()
+    }
+
+    /// A rejected track keeps its stable code and names the recognized store reason.
+    /// Callers must pass only a validated symbolic store code.
+    pub(crate) fn track_restricted(restriction: Option<&str>) -> Self {
+        Self {
+            restriction: restriction.map(Box::from),
+            ..Self::TRACK_RESTRICTED
+        }
+    }
+
     pub(crate) fn range_not_satisfiable(size: u64, etag: String, last_modified: String) -> Self {
         Self {
             range: Some(Box::new(UnsatisfiedRange {
@@ -178,14 +193,18 @@ impl ApiError {
     }
 
     pub(crate) fn body(&self, request_id: &str) -> Value {
-        json!({
+        let mut body = json!({
             "error": {
                 "code": self.code,
                 "message": self.message,
                 "retryable": self.retryable(),
                 "request_id": request_id,
             }
-        })
+        });
+        if let Some(restriction) = &self.restriction {
+            body["error"]["restriction"] = json!(restriction);
+        }
+        body
     }
 
     pub(crate) fn response(

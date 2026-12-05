@@ -175,7 +175,12 @@ mod tests {
                             "code": {"type": "string", "enum": codes},
                             "message": {"type": "string", "minLength": 1},
                             "retryable": {"type": "boolean"},
-                            "request_id": {"type": "string", "minLength": 1}
+                            "request_id": {"type": "string", "minLength": 1},
+                            "restriction": {
+                                "type": "string",
+                                "pattern": "^(TrackRestrictedBy[A-Za-z]{1,48}|TrackNotStreamable)$",
+                                "description": "Present only with track_restricted when the store named its reason, for example TrackRestrictedByTerritory or TrackRestrictedByFormat."
+                            }
                         }
                     }
                 }

@@ -15,6 +15,8 @@ pub(crate) struct SourceError {
     pub code: &'static str,
     pub retryable: bool,
     pub retry_after: u32,
+    /// The recognized store reason for a `track_restricted` failure.
+    pub restriction: Option<String>,
 }
 
 impl SourceError {
@@ -23,6 +25,7 @@ impl SourceError {
             code,
             retryable: true,
             retry_after: 0,
+            restriction: None,
         }
     }
 
@@ -31,6 +34,7 @@ impl SourceError {
             code,
             retryable: false,
             retry_after: 0,
+            restriction: None,
         }
     }
 
@@ -46,6 +50,7 @@ impl SourceError {
                 .unwrap_or_default()
                 .min(u64::from(catalog_core::jobs::MAX_RETRY_AFTER_SECONDS))
                 as u32,
+            restriction: error.restriction().map(str::to_owned),
         }
     }
 }
@@ -110,6 +115,16 @@ mod tests {
             assert_eq!(error.code, code);
             assert_eq!(error.retryable, retryable);
             assert_eq!(error.retry_after, 300);
+            assert_eq!(error.restriction, None);
         }
+        let error = SourceError::from_upstream(ApiError::track_restricted(Some(
+            "TrackRestrictedByTerritory",
+        )));
+        assert_eq!(error.code, "track_restricted");
+        assert!(!error.retryable);
+        assert_eq!(
+            error.restriction.as_deref(),
+            Some("TrackRestrictedByTerritory")
+        );
     }
 }
