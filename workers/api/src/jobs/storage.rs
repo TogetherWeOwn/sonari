@@ -12,6 +12,9 @@ use super::source::{Chunks, SourceError};
 
 /// Largest object a job may store (a 24/192 album track is a few hundred MB).
 pub(super) const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Completed objects use larger parts to reduce Class A requests. Keep this
+/// independent of the source transfer part size and cancellation interval.
+const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
 pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), SourceError> {
@@ -139,7 +142,7 @@ pub(super) async fn upload_with_checkpoint(
         ..HttpMetadata::default()
     };
     let storage = || SourceError::retryable("storage_error");
-    let mut buffer = PartBuffer::new(PART_BYTES);
+    let mut buffer = PartBuffer::new(OUTPUT_PART_BYTES);
     let mut upload = None;
     let mut parts = Vec::new();
     let mut total = 0u64;
