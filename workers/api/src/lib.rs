@@ -13,6 +13,7 @@ mod meta;
 mod openapi;
 mod outbound;
 mod refresh;
+mod release_types;
 mod routes;
 mod session;
 mod session_rejection;
@@ -288,7 +289,14 @@ async fn handle(
         slot.release().await;
         return result;
     }
-    let request = route.catalog_request(&url)?;
+    let mut request = route.catalog_request(&url)?;
+    // An unknown release category is rejected before the paced upstream release call.
+    if let (Route::ArtistReleases(id), CatalogRequest::Upstream(call, _)) = (route, &mut request) {
+        if let Some(value) = call.args.get("release_type").cloned() {
+            let kind = release_types::resolve(env, ctx, &url, id, &value).await?;
+            call.arg("release_type", kind);
+        }
+    }
     if route.access() == Access::Owner {
         // Owner account data never enters the catalog cache.
         let CatalogRequest::Upstream(call, _) = request else {

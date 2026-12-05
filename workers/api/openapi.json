@@ -90,7 +90,7 @@
             "name": "release_type",
             "in": "query",
             "required": false,
-            "description": "Release category filter.",
+            "description": "Release category filter, for example album, epSingle, live or compilation. Matching is case-insensitive and the value is sent upstream in its published spelling. A category the catalog does not list returns invalid_release_type without a paced upstream release call. The accepted list is read from the catalog and cached for six hours.",
             "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$"}
           },
           {"$ref": "#/components/parameters/Limit"},
@@ -1957,6 +1957,7 @@
                   "invalid_overlap",
                   "invalid_pagination",
                   "invalid_quality",
+                  "invalid_release_type",
                   "invalid_request_url",
                   "invalid_search_query",
                   "invalid_search_type",
@@ -3251,6 +3252,7 @@
       "retryable": false
     },
     "invalid_quality": {"statuses": [400], "meaning": "The requested quality must be one of 27, 7, 6 or 5.", "retryable": false},
+    "invalid_release_type": {"statuses": [400], "meaning": "The release type filter is not a category the catalog lists for artist releases.", "retryable": false},
     "invalid_request_url": {"statuses": [400], "meaning": "The Worker could not parse the request URL.", "retryable": false},
     "invalid_search_query": {
       "statuses": [400],
