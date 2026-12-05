@@ -1374,7 +1374,7 @@
       "get": {
         "operationId": "resolveCatalogUrl",
         "summary": "Resolve a store or player link",
-        "description": "Playlist and label results use the optional pagination parameters for embedded tracks and albums.",
+        "description": "Playlist, label and artist results use the optional pagination parameters for embedded tracks and albums.",
         "x-access": "catalog",
         "parameters": [
           {
