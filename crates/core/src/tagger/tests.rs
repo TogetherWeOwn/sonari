@@ -558,6 +558,7 @@ fn owned_chunks_tag_like_borrowed_chunks_and_audio_is_not_copied() {
             for chunk in audio.chunks(size) {
                 expected.extend(borrowed.push(chunk).unwrap());
                 actual.extend(owned.push_owned(chunk.to_vec()).unwrap());
+                assert!(owned.push_owned(Vec::new()).unwrap().is_empty());
             }
             expected.extend(borrowed.finish().unwrap());
             actual.extend(owned.finish().unwrap());

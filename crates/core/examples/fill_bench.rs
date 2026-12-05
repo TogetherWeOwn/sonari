@@ -1,9 +1,9 @@
-//! Per-chunk copy profile of one track fill: `cargo run --release --example fill_bench -p catalog-core`.
+//! Per-chunk copy profile of one track fill: `cargo run --release --example fill_bench -p catalog-core -- 100 64 7`.
 //!
 //! Builds a synthetic FLAC (default 100 MB) and replays the queue consumer's byte path with
 //! owned chunks like the Worker's streams hand out: transfer (chunks -> `PartBuffer`) and
 //! tagging (chunks -> `Tagger` -> `PartBuffer`). A counting allocator reports the bytes and
-//! allocations each stage makes beyond the source's own chunk allocation, and the wall time
+//! allocations each stage requests (a growing `Vec` counts its whole new size) beyond the source's own chunk allocation, and the wall time
 //! is the best of several runs. Arguments: `[megabytes] [chunk KiB] [runs]`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
