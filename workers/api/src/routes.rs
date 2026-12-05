@@ -394,7 +394,8 @@ impl Call {
         if let Some(extra) = extra {
             call.arg("extra", extra);
         }
-        if kind == Kind::Playlist {
+        // Playlist tracks and label albums arrive as one upstream page; let callers walk the rest.
+        if matches!(kind, Kind::Playlist | Kind::Label) {
             call.page(query)?;
         }
         Ok(call)
@@ -618,6 +619,44 @@ mod tests {
         assert_eq!(
             cache_key("/v1/resolve?url=https://play.qobuz.com/album/a1%3Fshare%3D1"),
             cache_key("/v1/albums/a1")
+        );
+    }
+
+    #[test]
+    fn label_albums_page_like_playlist_tracks() {
+        for path in ["/v1/labels/80905", "/v1/playlists/1"] {
+            let (call, _) = Route::from_path(path)
+                .call(
+                    &Url::parse(&format!("https://example.test{path}?limit=2&offset=40")).unwrap(),
+                )
+                .unwrap_or_else(|error| panic!("{path}: {}", error.code()));
+            assert_eq!(call.args["limit"], "2", "{path}");
+            assert_eq!(call.args["offset"], "40", "{path}");
+            assert_eq!(
+                cache_key(&format!("{path}?offset=0&limit=25")),
+                cache_key(path),
+                "{path}"
+            );
+            assert_ne!(
+                cache_key(path),
+                cache_key(&format!("{path}?offset=25")),
+                "{path}"
+            );
+            for invalid in ["limit=0", "limit=101", "offset=-1"] {
+                let url = Url::parse(&format!("https://example.test{path}?{invalid}")).unwrap();
+                assert_eq!(
+                    Route::from_path(path)
+                        .call(&url)
+                        .err()
+                        .map(|error| error.code()),
+                    Some("invalid_pagination"),
+                    "{path}?{invalid}"
+                );
+            }
+        }
+        assert_ne!(
+            cache_key("/v1/resolve?url=https://play.qobuz.com/label/1&offset=25"),
+            cache_key("/v1/labels/1")
         );
     }
 

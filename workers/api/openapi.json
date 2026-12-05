@@ -957,7 +957,11 @@
         "operationId": "getLabel",
         "summary": "Get a catalog label",
         "x-access": "catalog",
-        "parameters": [{"$ref": "#/components/parameters/CatalogId"}],
+        "parameters": [
+          {"$ref": "#/components/parameters/CatalogId"},
+          {"$ref": "#/components/parameters/Limit"},
+          {"$ref": "#/components/parameters/Offset"}
+        ],
         "responses": {
           "200": {
             "description": "Get a catalog label.",
