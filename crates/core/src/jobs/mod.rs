@@ -219,8 +219,12 @@ pub fn plan(
             let items = page["items"]
                 .as_array()
                 .ok_or(PlanError::AlbumHasNoTracks)?;
-            let total = page["total"].as_u64().unwrap_or(items.len() as u64);
-            let truncated = total > items.len() as u64;
+            let total = page["total"]
+                .as_u64()
+                .or_else(|| object["tracks_count"].as_u64())
+                .unwrap_or(items.len() as u64);
+            let incomplete =
+                total != items.len() as u64 || page["offset"].as_u64().unwrap_or(0) != 0;
             let tracks = if let Some(ids) = track_ids {
                 let mut missing = ids.clone();
                 let selected: Vec<_> = items
@@ -234,17 +238,20 @@ pub fn plan(
                     })
                     .collect();
                 if !missing.is_empty() {
-                    return Err(if truncated {
+                    return Err(if incomplete {
                         PlanError::AlbumTooLarge
                     } else {
                         PlanError::TrackNotInAlbum
                     });
                 }
                 selected
-            } else if truncated || items.len() > MAX_TRACKS {
+            } else if incomplete || items.len() > MAX_TRACKS {
                 return Err(PlanError::AlbumTooLarge);
             } else {
-                items.iter().filter_map(planned).collect()
+                items
+                    .iter()
+                    .map(|track| planned(track).ok_or(PlanError::AlbumTooLarge))
+                    .collect::<Result<Vec<_>, _>>()?
             };
             if tracks.is_empty() {
                 return Err(PlanError::AlbumHasNoTracks);
@@ -465,6 +472,26 @@ mod tests {
                 CreateRequest::parse(body),
                 Err(CreateError::InvalidTrackIds)
             );
+        }
+    }
+
+    #[test]
+    fn full_album_requires_a_complete_usable_track_list() {
+        // A missing page total can still be checked against the normalized album count.
+        let short = crate::catalog::Resource::Entity(Kind::Album)
+            .normalize(r#"{"id":"a1","title":"Album","tracks_count":2,"tracks":{"items":[{"id":11,"title":"Track"}]}}"#)
+            .unwrap()
+            .unwrap();
+        for album in [
+            short,
+            json!({"tracks": {"offset": 1, "items": [{"id": 11}]}}),
+            json!({"tracks": {"total": 0, "items": [{"id": 11}]}}),
+            json!({"tracks": {"total": 2, "items": [{"id": 11}, {"id": ""}]}}),
+        ] {
+            assert_eq!(plan_error(&album), PlanError::AlbumTooLarge);
+            let selected = plan(JobKind::Album, &album, Some(&BTreeSet::from([11]))).unwrap();
+            assert_eq!(selected.tracks.len(), 1);
+            assert_eq!(selected.tracks[0].track_id, "11");
         }
     }
 
