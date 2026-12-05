@@ -19,14 +19,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  # Retain queued main pushes so each successful build can stage its own SHA.
+  # PR runs use separate groups here and supersede each other in Rust checks.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
+  queue: max
 
 jobs:
   rust:
     if: github.event_name != 'workflow_dispatch'
     name: Rust checks
     runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-rust-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     outputs:
       worker_artifact: ${{ steps.package.outputs.artifact-id }}
     steps:
