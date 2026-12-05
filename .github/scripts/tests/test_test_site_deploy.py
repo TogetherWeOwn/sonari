@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 deploy = importlib.import_module("deploy-worker")
@@ -57,7 +57,8 @@ class TestSiteDeploy(unittest.TestCase):
         "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
     })
     @patch.object(deploy, "Cloudflare")
-    def test_production_reads_back_the_binding_and_the_exact_queue_consumer(self, cloudflare):
+    @patch.object(deploy.time, "sleep")
+    def test_production_reads_back_the_binding_and_the_exact_queue_consumer(self, sleep, cloudflare):
         config = deploy.worker_config(False)
         name = config["queues"]["consumers"][0]["queue"]
         binding = {"type": "plain_text", "name": "QOBUZ_MAX_CONCURRENCY", "text": "1"}
@@ -77,6 +78,54 @@ class TestSiteDeploy(unittest.TestCase):
         binding["text"] = "4"
         with self.assertRaisesRegex(SystemExit, "Worker transfer concurrency readback differs"):
             deploy.verify_transfer_concurrency(config)
+        self.assertEqual(sleep.call_args_list, [call(delay) for delay in (1, 2, 4, 8, 16)] * 2)
+
+    @patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account"})
+    @patch.object(deploy.time, "sleep")
+    @patch.object(deploy, "read_transfer_concurrency")
+    def test_transient_binding_and_queue_readback_mismatches_settle(self, read, sleep):
+        read.side_effect = [
+            deploy.ConcurrencyMismatch("Worker mismatch"),
+            deploy.ConcurrencyMismatch("Queue mismatch"),
+            None,
+        ]
+        deploy.verify_transfer_concurrency({})
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(1), call(2)])
+
+    @patch.object(deploy.time, "sleep")
+    @patch.object(deploy, "request")
+    def test_smoke_retries_platform_404_but_never_repeats_owner_search(self, request, sleep):
+        sha = "a" * 40
+        url = "https://example.workers.dev"
+        request.side_effect = [
+            (200, {"ok": True, "commit": sha}),
+            (404, {}),
+            (401, {"error": "unauthorized", "request_id": "test1"}),
+            (200, {"items": [{"id": "test", "title": "Test", "quality": {}}]}),
+        ]
+        path, count = deploy.smoke_search(url, "owner", sha)
+        self.assertEqual(count, 1)
+        self.assertEqual(request.call_args_list, [
+            call(url, "/health"),
+            call(url, path, "deploy-smoke-unknown-key"),
+            call(url, path, "deploy-smoke-unknown-key"),
+            call(url, path, "owner"),
+        ])
+        sleep.assert_called_once_with(1)
+
+    @patch.object(deploy.time, "sleep")
+    @patch.object(deploy, "request")
+    def test_smoke_does_not_retry_an_app_404(self, request, sleep):
+        sha = "a" * 40
+        request.side_effect = [
+            (200, {"ok": True, "commit": sha}),
+            (404, {"error": "not_found", "request_id": "test1"}),
+        ]
+        with self.assertRaisesRegex(SystemExit, "Unknown key smoke failed"):
+            deploy.smoke_search("https://example.workers.dev", "owner", sha)
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_not_called()
 
     @patch.dict(os.environ, {
         "TEST_SITE_SHA": "a" * 40, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
