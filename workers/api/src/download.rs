@@ -8,15 +8,17 @@ use futures_util::{future, stream, Stream, StreamExt};
 use worker::js_sys::Uint8Array;
 use worker::wasm_bindgen::JsCast;
 use worker::{
-    Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Url,
+    AbortController, AbortSignal, Delay, Env, Fetch, Headers, Request, RequestInit, Response,
+    ResponseBody, Url,
 };
 
 use crate::jobs::CoverCache;
 use crate::routes::{Call, Query};
-use crate::{now_ms, send_upstream, track_file, upstream_body, ApiError, RequestLog};
+use crate::{now_ms, track_file, upstream, upstream_body, ApiError, RequestLog};
 
-/// How long the file host may take to start answering. The body itself has no deadline.
+/// Bound the file fetch well within the account transfer lease, including its body.
 const FILE_HEADERS_TIMEOUT_MS: u64 = 30_000;
+const FILE_TIMEOUT_MS: u32 = 600_000;
 
 pub(crate) async fn route(
     env: &Env,
@@ -81,12 +83,8 @@ pub(crate) async fn tagged(
     mut cache: Option<&mut CoverCache<'_>>,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
     let id = track_id.to_string();
-    let (file, metadata) = future::join(
-        track_file::resolve(env, track_id, quality, request_id),
-        metadata(env, &id, query),
-    )
-    .await;
-    let (file, (track, mut tags)) = (file?, metadata?);
+    let (track, mut tags) = metadata(env, &id, query).await?;
+    let file = track_file::resolve(env, track_id, quality, request_id).await?;
     for raw in cover_urls(&track, None) {
         let Ok(url) = Url::parse(&raw) else { continue };
         if url.scheme() != "https" {
@@ -94,13 +92,13 @@ pub(crate) async fn tagged(
         }
         tags.cover = match &mut cache {
             Some(cache) => cache.picture(&url).await,
-            None => fetch_cover(&url).await,
+            None => fetch_cover(env, &url).await,
         };
         if tags.cover.is_some() {
             break;
         }
     }
-    let source = open_file(file.url.expose()).await?;
+    let source = open_file(env, file.url.expose()).await?;
     let (format, body) = start(source, tags).await?;
     Ok(TaggedFile {
         track,
@@ -129,9 +127,8 @@ async fn metadata(env: &Env, id: &str, query: &Query) -> Result<(Track, Tags), A
 }
 
 /// Fetch one cover candidate, keeping only a complete body small enough for a tag.
-pub(crate) async fn fetch_cover(url: &Url) -> Option<Picture> {
-    let request = Request::new(url.as_str(), Method::Get).ok()?;
-    let response = send_upstream(request).await.ok()?;
+pub(crate) async fn fetch_cover(env: &Env, url: &Url) -> Option<Picture> {
+    let response = upstream::get(env, url, Headers::new()).await.ok()?;
     if response.status_code() != 200
         || declared_length(&response).is_some_and(|length| length > MAX_PICTURE_BYTES as u64)
     {
@@ -149,6 +146,7 @@ pub(crate) async fn fetch_cover(url: &Url) -> Option<Picture> {
 }
 
 async fn open_file(
+    env: &Env,
     url: &str,
 ) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
     let url = Url::parse(url).map_err(|_| ApiError::UPSTREAM)?;
@@ -160,8 +158,15 @@ async fn open_file(
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
     let fetch = Fetch::Request(request);
+    upstream::permit(env).await?;
+    let controller = AbortController::default();
+    let signals = worker::js_sys::Array::new();
+    signals.push(&*controller.signal());
+    signals.push(&web_sys::AbortSignal::timeout_with_u32(FILE_TIMEOUT_MS));
+    let signal = AbortSignal::from(web_sys::AbortSignal::any(&signals));
+    let guard = AbortFile(Some(controller));
     crate::cost::upstream();
-    let send = std::pin::pin!(fetch.send());
+    let send = std::pin::pin!(fetch.send_with_signal(&signal));
     let timeout = std::pin::pin!(Delay::from(std::time::Duration::from_millis(
         FILE_HEADERS_TIMEOUT_MS
     )));
@@ -169,12 +174,27 @@ async fn open_file(
         future::Either::Left((Ok(response), _)) => response,
         _ => return Err(file_unavailable()),
     };
+    upstream::observe(env, &response).await?;
     if response.status_code() != 200 {
         return Err(file_unavailable());
     }
     let expected = declared_length(&response);
     let body = body_stream(&response).map_err(|_| file_unavailable())?;
-    Ok(Box::pin(checked(body, expected)))
+    Ok(Box::pin(checked(body, expected).map(move |chunk| {
+        // Keep the abort guard alive until the stream ends or the client drops it.
+        let _guard = &guard;
+        chunk
+    })))
+}
+
+struct AbortFile(Option<AbortController>);
+
+impl Drop for AbortFile {
+    fn drop(&mut self) {
+        if let Some(controller) = self.0.take() {
+            controller.abort();
+        }
+    }
 }
 
 /// Passes `source` through, releasing `slot` once it ends or fails.

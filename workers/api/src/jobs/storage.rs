@@ -1,6 +1,8 @@
 //! Streams bytes of unknown length into the private bucket: one `put` for small files,
 //! equal-size multipart parts otherwise. Counts every billable R2 operation it makes.
 
+use std::collections::HashMap;
+
 use catalog_core::jobs::{PartBuffer, R2Usage, PART_BYTES};
 use futures_util::StreamExt;
 use worker::{Bucket, HttpMetadata};
@@ -14,12 +16,28 @@ pub(crate) async fn upload(
     bucket: &Bucket,
     key: &str,
     content_type: &str,
+    body: Chunks,
+    usage: &mut R2Usage,
+) -> Result<u64, SourceError> {
+    upload_with_format(bucket, key, content_type, None, body, usage).await
+}
+
+pub(super) async fn upload_with_format(
+    bucket: &Bucket,
+    key: &str,
+    content_type: &str,
+    format_id: Option<u8>,
     mut body: Chunks,
     usage: &mut R2Usage,
 ) -> Result<u64, SourceError> {
     let metadata = || HttpMetadata {
         content_type: Some(content_type.to_owned()),
         ..HttpMetadata::default()
+    };
+    let custom = || {
+        format_id
+            .map(|id| HashMap::from([("format-id".to_owned(), id.to_string())]))
+            .unwrap_or_default()
     };
     let storage = || SourceError::retryable("storage_error");
     let mut buffer = PartBuffer::new(PART_BYTES);
@@ -40,6 +58,7 @@ pub(crate) async fn upload(
                         bucket
                             .create_multipart_upload(key)
                             .http_metadata(metadata())
+                            .custom_metadata(custom())
                             .execute()
                             .await
                             .map_err(|_| storage())?,
@@ -78,6 +97,7 @@ pub(crate) async fn upload(
             bucket
                 .put(key, tail)
                 .http_metadata(metadata())
+                .custom_metadata(custom())
                 .execute()
                 .await
                 .map_err(|_| storage())?;
