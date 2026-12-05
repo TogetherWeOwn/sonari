@@ -365,7 +365,7 @@ impl Job {
         let mut value = self.summary();
         value["title"] = json!(self.title);
         value["upc"] = json!(self.upc);
-        value["failure_reason"] = json!(self.failure_reason);
+        value["failure_reason"] = json!(self.failure_reason());
         value["tracks"] = self
             .tracks
             .iter()
@@ -419,6 +419,28 @@ impl Job {
             }),
         };
         value
+    }
+
+    fn failure_reason(&self) -> Option<&str> {
+        if let Some(reason) = self.failure_reason.as_deref() {
+            return Some(reason);
+        }
+        match self.status() {
+            JobStatus::Cancelled => Some("job_cancelled"),
+            JobStatus::Failed | JobStatus::Partial => {
+                let mut reasons = self
+                    .tracks
+                    .iter()
+                    .filter(|track| track.state == TaskState::Failed)
+                    .map(|track| track.error.as_deref().or(track.last_error_code.as_deref()));
+                let first = reasons.next().flatten();
+                match first {
+                    Some(reason) if reasons.all(|other| other == first) => Some(reason),
+                    _ => Some("tracks_failed"),
+                }
+            }
+            _ => None,
+        }
     }
 
     fn callback_retry_budget_exhausted(&self) -> bool {
@@ -725,8 +747,8 @@ impl Meta {
         if held || self.leases.len() >= max_concurrency.max(1) as usize {
             return Acquire::Wait;
         }
-        if self.next_transfer_at > now {
-            return Acquire::Later(seconds_until(self.next_transfer_at, now));
+        if let Some(seconds) = self.transfer_retry_after(now) {
+            return Acquire::Later(seconds);
         }
         let recover = !can_attempt(task.attempts, job.retries_used, job.max_retries);
         if recover && task.upload.is_none() {
@@ -805,6 +827,10 @@ impl Meta {
             discarded: false,
         });
         Some(token)
+    }
+
+    pub fn transfer_retry_after(&self, now: u64) -> Option<u32> {
+        (self.next_transfer_at > now).then(|| seconds_until(self.next_transfer_at, now))
     }
 
     /// Free the direct slot `token` holds. Unknown or job tokens are ignored.
@@ -886,8 +912,10 @@ impl Meta {
     pub fn exhaust_track(&mut self, job: &mut Job, index: usize, now: u64) -> bool {
         let task = &mut job.tracks[index];
         task.state = TaskState::Failed;
+        if task.last_error_code.is_none() {
+            task.last_error_code = task.error.take();
+        }
         task.error = Some("retry_budget_exhausted".to_owned());
-        task.last_error_code.clone_from(&task.error);
         job.touched_at = now;
         self.settle(job, now)
     }
@@ -1356,6 +1384,46 @@ mod tests {
     }
 
     #[test]
+    fn status_reports_job_and_track_failure_causes() {
+        let mut album = job("album", 2, false);
+        let mut meta = Meta::default();
+        album.max_retries = Some(1);
+        meta.complete_assets(&mut album, cover(), 0);
+        let token = go(&mut meta, &mut album, 0, 0);
+        assert!(meta.complete(&mut album, 0, token, failure(true), 0).retry);
+        assert!(album.detail()["failure_reason"].is_null());
+
+        let now = TRANSFER_INTERVAL_MS;
+        let token = go(&mut meta, &mut album, 1, now);
+        assert!(
+            meta.complete(&mut album, 1, token, failure(true), now)
+                .retry
+        );
+        let now = now + 8_000;
+        let token = go(&mut meta, &mut album, 1, now);
+        meta.complete(&mut album, 1, token, failure(false), now);
+        let now = now + TRANSFER_INTERVAL_MS;
+        assert_eq!(meta.acquire(&mut album, 0, 2, now), Acquire::Exhausted);
+
+        // Older records may have a track error and no last_error_code.
+        album.tracks[0].last_error_code = None;
+        meta.exhaust_track(&mut album, 0, now);
+        let detail = album.detail();
+        assert_eq!(detail["failure_reason"], "tracks_failed");
+        assert_eq!(detail["tracks"][0]["error"], "retry_budget_exhausted");
+        assert_eq!(detail["tracks"][0]["last_error_code"], "upstream_error");
+
+        let mut cancelled = job("cancelled", 1, false);
+        meta.cancel(&mut cancelled, now);
+        cancelled.failure_reason = None;
+        assert_eq!(cancelled.detail()["failure_reason"], "job_cancelled");
+
+        let mut abandoned = job("abandoned", 1, false);
+        meta.abandon(&mut abandoned, "queue_unavailable", now);
+        assert_eq!(abandoned.detail()["failure_reason"], "queue_unavailable");
+    }
+
+    #[test]
     fn per_key_cap_admits_one_job_until_it_finishes() {
         let mut meta = Meta::default();
         let mut first = job("j1", 1, false);
@@ -1508,6 +1576,7 @@ mod tests {
         meta.complete(&mut album, 1, token, stored("01-02.flac"), 18_000);
         assert!(meta.complete_assets(&mut album, vec![Err("cover_unavailable".into())], 19_000));
         assert_eq!(album.status(), JobStatus::Partial);
+        assert_eq!(album.detail()["failure_reason"], "upstream_error");
         assert_eq!(album.callback.state, CallbackState::Pending);
         assert_eq!(meta.callbacks, vec!["j1".to_owned()]);
         // Settling twice never re-arms the callback.
@@ -1629,6 +1698,7 @@ mod tests {
         let mut track = job("track", 1, false);
         let mut other = job("other", 1, false);
         track.max_retries = Some(0);
+        meta.complete_assets(&mut track, cover(), 0);
 
         let token = go(&mut meta, &mut track, 0, 0);
         let conflict = Outcome::Failed {
@@ -1645,8 +1715,12 @@ mod tests {
             track.tracks[0].error.as_deref(),
             Some(SESSION_CONFLICT_CODE)
         );
+        assert_eq!(track.detail()["failure_reason"], SESSION_CONFLICT_CODE);
         assert_eq!(meta.acquire(&mut other, 0, 1, 2_100), Acquire::Later(23));
         assert_eq!(meta.acquire_direct(1, 2_100), None);
+        assert_eq!(meta.transfer_retry_after(2_100), Some(23));
+        assert_eq!(meta.transfer_retry_after(25_099), Some(1));
+        assert_eq!(meta.transfer_retry_after(25_100), None);
 
         meta.complete(&mut track, 0, token, conflict, 10_000);
         assert_eq!(

@@ -119,7 +119,9 @@ class Client:
                 require(status in expected, f"{label} returned an unexpected HTTP status")
                 require(rid != "missing", f"{label} returned no request ID")
                 for header, value in (expect_headers or {}).items():
-                    require(response.getheader(header) == value, f"{label} returned the wrong {header}")
+                    actual = response.getheader(header) or ""
+                    matches = value.fullmatch(actual) if isinstance(value, re.Pattern) else actual == value
+                    require(matches, f"{label} returned the wrong {header}")
                 if status < 400:
                     return (read(response) if read else None), rid
                 require(worker_rid == rid, f"{label} returned no Worker request ID")
@@ -183,6 +185,13 @@ def verify_errors(api, owner):
     api.request("unknown path without a key", "/unknown-contract-path", None, (401,), error="unauthorized")
     api.request("unknown path with a key", "/unknown-contract-path", owner, (404,), error="not_found")
     api.request("missing search query", "/v1/search", owner, (400,), error="invalid_search_query")
+    batch, rid = api.request("invalid batch lookups", "/v1/match/batch", owner, (200,),
+                             payload={"items": [{"isrc": "invalid"}, {"upc": "invalid"}]})
+    require(batch.get("items") == [
+        {"error": {"code": code, "message": api.error_codes[code]["meaning"],
+                   "retryable": False, "request_id": rid}}
+        for code in ("invalid_isrc", "invalid_upc")
+    ], f"batch lookup errors differ from the HTTP error contract rid={rid}")
     api.request("duplicate pagination parameter", "/v1/search?q=fixture&limit=1&limit=2", owner, (400,),
                 error="duplicate_query_parameter")
     api.request("unknown job field", "/v1/jobs", owner, (400,), payload={"unexpected": True},
@@ -414,6 +423,7 @@ def verify_cancellation(api, key, receiver, receipt_key, job_id):
                                       receipt_key, (200,), quiet=True)
         delivery = obj(job.get("callback"))
         require(job.get("status") == "cancelled", "cancelled job changed status")
+        require(job.get("failure_reason") == "job_cancelled", "cancelled job is missing its reason")
         if delivery.get("status") == "delivered" and objects.get("empty") is True:
             require(delivery.get("attempts") == 1, "cancellation scheduled another callback")
             require(delivery.get("last_status") == 204, "receiver did not acknowledge cancellation")

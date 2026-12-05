@@ -84,10 +84,9 @@ impl<'a> Client<'a> {
 }
 
 fn session_error(error: SessionError) -> ApiError {
-    if error == SessionError::Expired {
-        ApiError::from(error).with_retry_after(session::EXPIRED_BACKOFF_SECONDS)
-    } else {
-        ApiError::CREDENTIALS
+    match error {
+        SessionError::Expired | SessionError::RateLimited { .. } => error.into(),
+        _ => ApiError::CREDENTIALS,
     }
 }
 

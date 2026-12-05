@@ -43,7 +43,12 @@ impl Batch {
         Ok(Self { positions, lookups })
     }
 
-    async fn resolve<F>(self, concurrency: usize, lookup: impl Fn(String, Lookup) -> F) -> Value
+    async fn resolve<F>(
+        self,
+        concurrency: usize,
+        request_id: &str,
+        lookup: impl Fn(String, Lookup) -> F,
+    ) -> Value
     where
         F: Future<Output = Result<Value, ApiError>>,
     {
@@ -52,7 +57,14 @@ impl Batch {
         let results: HashMap<_, _> = stream::iter(self.lookups)
             .map(|(key, item)| {
                 let result = lookup(key.clone(), item);
-                async move { (key, result.await.unwrap_or_else(item_error)) }
+                async move {
+                    (
+                        key,
+                        result
+                            .await
+                            .unwrap_or_else(|error| item_error(error, request_id)),
+                    )
+                }
             })
             .buffer_unordered(concurrency)
             .collect()
@@ -62,15 +74,15 @@ impl Batch {
             .into_iter()
             .map(|position| match position {
                 Ok(key) => results[&key].clone(),
-                Err(error) => item_error(error),
+                Err(error) => item_error(error, request_id),
             })
             .collect();
         json!({ "items": items })
     }
 }
 
-fn item_error(error: ApiError) -> Value {
-    let mut item = json!({ "error": { "code": error.code(), "retryable": error.retryable() } });
+fn item_error(error: ApiError, request_id: &str) -> Value {
+    let mut item = error.body(request_id);
     if error.retryable() {
         if let Some(seconds) = error.retry_after_header() {
             item["error"]["retry_after_seconds"] = json!(seconds);
@@ -102,6 +114,7 @@ pub(crate) async fn respond(
     let result = batch
         .resolve(
             upstream::max_concurrency(env) as usize,
+            request_id,
             |key, lookup| async move {
                 catalog_cache::load_batch_item(ctx, env, request_id, key, &lookup).await
             },
@@ -204,7 +217,7 @@ mod tests {
         let isrc = batch.positions[0].as_ref().ok().unwrap().clone();
         let upc = batch.positions[2].as_ref().ok().unwrap().clone();
         let calls = Cell::new(0);
-        let result = pin!(batch.resolve(2, |key, _| {
+        let result = pin!(batch.resolve(2, "batch-request", |key, _| {
             calls.set(calls.get() + 1);
             let result = if key == isrc {
                 Ok(json!({ "items": [{"track_id":"1"}] }))
@@ -216,19 +229,22 @@ mod tests {
             std::future::ready(result)
         }));
         let mut cx = Context::from_waker(Waker::noop());
+        let error = |error: ApiError| error.body("batch-request");
+        let mut throttled = error(ApiError::UPSTREAM_RATE_LIMITED);
+        throttled["error"]["retry_after_seconds"] = json!(17);
         assert_eq!(
             result.poll(&mut cx),
             Poll::Ready(json!({"items":[
                 {"items":[{"track_id":"1"}]},
-                {"error":{"code":"invalid_isrc","retryable":false}},
-                {"error":{"code":"upstream_rate_limited","retryable":true,"retry_after_seconds":17}},
+                error(ApiError::INVALID_ISRC),
+                throttled,
                 {"items":[{"track_id":"1"}]},
-                {"error":{"code":"invalid_upc","retryable":false}},
-                {"error":{"code":"invalid_match_query","retryable":false}},
-                {"error":{"code":"invalid_search_query","retryable":false}},
+                error(ApiError::INVALID_UPC),
+                error(ApiError::INVALID_MATCH_QUERY),
+                error(ApiError::INVALID_SEARCH_QUERY),
                 {"items":[]},
-                {"error":{"code":"invalid_match_query","retryable":false}},
-                {"error":{"code":"invalid_match_query","retryable":false}}
+                error(ApiError::INVALID_MATCH_QUERY),
+                error(ApiError::INVALID_MATCH_QUERY)
             ]}))
         );
         assert_eq!(calls.get(), 3);
@@ -236,17 +252,22 @@ mod tests {
 
     #[test]
     fn uses_http_retry_timing_only_for_retryable_items() {
+        let mut unavailable = ApiError::UPSTREAM_UNAVAILABLE.body("batch-request");
+        unavailable["error"]["retry_after_seconds"] = json!(5);
         assert_eq!(
-            item_error(ApiError::UPSTREAM_UNAVAILABLE),
-            json!({"error":{"code":"upstream_unavailable","retryable":true,"retry_after_seconds":5}})
+            item_error(ApiError::UPSTREAM_UNAVAILABLE, "batch-request"),
+            unavailable
         );
         assert_eq!(
-            item_error(ApiError::UPSTREAM),
-            json!({"error":{"code":"upstream_error","retryable":true}})
+            item_error(ApiError::UPSTREAM, "batch-request"),
+            ApiError::UPSTREAM.body("batch-request")
         );
         assert_eq!(
-            item_error(ApiError::SESSION_EXPIRED.with_retry_after(120)),
-            json!({"error":{"code":"session_expired","retryable":false}})
+            item_error(
+                ApiError::SESSION_EXPIRED.with_retry_after(120),
+                "batch-request"
+            ),
+            ApiError::SESSION_EXPIRED.body("batch-request")
         );
     }
 
@@ -259,7 +280,7 @@ mod tests {
                 {"isrc":"USSM19900545"},
             ]));
             let started = Cell::new(0);
-            let mut result = pin!(batch.resolve(limit, |_, _| {
+            let mut result = pin!(batch.resolve(limit, "batch-request", |_, _| {
                 started.set(started.get() + 1);
                 pending::<Result<Value, ApiError>>()
             }));

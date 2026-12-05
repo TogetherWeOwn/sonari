@@ -785,6 +785,7 @@ pub(crate) struct TransferSlot {
 #[derive(Deserialize)]
 struct SlotReply {
     token: Option<u64>,
+    retry_after: Option<u64>,
 }
 
 impl TransferSlot {
@@ -793,6 +794,7 @@ impl TransferSlot {
         let command = Command::Slot {
             max_concurrency: crate::upstream::max_concurrency(env),
         };
+        let mut retry_after = None;
         for attempt in 0..DIRECT_SLOT_TRIES {
             if attempt > 0 {
                 Delay::from(std::time::Duration::from_millis(DIRECT_SLOT_WAIT_MS)).await;
@@ -804,8 +806,11 @@ impl TransferSlot {
                     token: Some(token),
                 });
             }
+            retry_after = reply.retry_after;
         }
-        Err(ApiError::TRANSFERS_BUSY)
+        Err(retry_after.map_or(ApiError::TRANSFERS_BUSY, |seconds| {
+            ApiError::TRANSFERS_BUSY.with_retry_after(seconds)
+        }))
     }
 
     pub(crate) async fn release(mut self) {

@@ -1,6 +1,7 @@
 """Rehearse playback contention through the queue and private R2 on a fixture site."""
 
 import json
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -51,14 +52,16 @@ def transfer(api, key, mode, label, expected_state, attempts, code, minimum_seco
                 # Check after the usual two-second spacing between account transfers.
                 time.sleep(3)
                 api.request("account transfer cooldown", "/v1/tracks/700011/download?quality=6",
-                            key, (503,), error="transfers_busy")
+                            key, (503,), error="transfers_busy",
+                            expect_headers={"Retry-After": re.compile(r"[6-9]|[1-9][0-9]+")})
         if job.get("status") in ("done", "failed"):
             elapsed = time.monotonic() - began
             actual_code = track["last_error_code"]
             known_code = actual_code if actual_code in api.error_codes else "none or unrecognized"
             require(job["status"] == expected_state and track["status"] == expected_state
                     and track["attempts"] == attempts and actual_code == code
-                    and track["error"] == (code if expected_state == "failed" else None),
+                    and track["error"] == (code if expected_state == "failed" else None)
+                    and job["failure_reason"] == track["error"],
                     f"{label} produced an unexpected outcome "
                     f"state={job['status']} last_error={known_code} rid={rid}")
             require(elapsed >= minimum_seconds and (attempts == 1 or saw_deferred),
