@@ -1,7 +1,7 @@
 use worker::{AbortSignal, Request, Response, Result};
 
 #[cfg(feature = "load-fixtures")]
-mod fixtures;
+pub(crate) mod fixtures;
 
 #[cfg(not(feature = "load-fixtures"))]
 pub(super) async fn send(request: Request, signal: &AbortSignal) -> Result<Response> {

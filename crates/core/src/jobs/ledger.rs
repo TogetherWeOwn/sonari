@@ -14,6 +14,10 @@ pub const MAX_JOB_RETRIES: u32 = 6;
 const TRANSFER_INTERVAL_MS: u64 = 2_000;
 pub const MAX_RETRY_AFTER_SECONDS: u32 = 300;
 pub const SESSION_CONFLICT_CODE: &str = "session_conflict";
+/// The Worker could not reach this ledger mid-track, for example while a deploy restarts it.
+pub const LEDGER_UNAVAILABLE_CODE: &str = "job_ledger_unavailable";
+/// Attempts per track that a ledger outage may return to the retry budget.
+pub const MAX_LEDGER_RETRIES: u32 = 8;
 
 /// Delay before retrying a failed transfer. A server hint can extend the backoff up to the cap.
 pub fn track_retry_delay(attempt: u32, jitter: f64, retry_after: u32) -> u32 {
@@ -109,6 +113,13 @@ pub struct TrackTask {
     pub upload: Option<UploadCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<TransferCheckpoint>,
+    /// Attempts returned to the budget because the ledger was unreachable.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ledger_retries: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Identifies the immutable CDN representation across signed URLs. The URL itself
@@ -256,6 +267,7 @@ impl Job {
                     restriction: None,
                     upload: None,
                     transfer: None,
+                    ledger_retries: 0,
                 }
             })
             .collect();
@@ -719,6 +731,7 @@ impl Meta {
             track.restriction = None;
             track.upload = None;
             track.transfer = None;
+            track.ledger_retries = 0;
         }
         // Old deliveries retain their account slots until they end, but cannot commit a result.
         for lease in self.leases.iter_mut().filter(|lease| lease.job == job.id) {
@@ -942,6 +955,20 @@ impl Meta {
                 if error == SESSION_CONFLICT_CODE {
                     // Other tracks and direct downloads use the same upstream account.
                     self.next_transfer_at = self.next_transfer_at.max(retry_at);
+                }
+                if retryable
+                    && error == LEDGER_UNAVAILABLE_CODE
+                    && !lease.recover_only
+                    && task.ledger_retries < MAX_LEDGER_RETRIES
+                {
+                    // The outage was ours, not the store's. Return the attempt so a
+                    // restart cannot spend the album's shared retry budget.
+                    task.ledger_retries += 1;
+                    task.attempts = task.attempts.saturating_sub(1);
+                    if task.attempts > 0 {
+                        job.retries_used = job.retries_used.saturating_sub(1);
+                        task.retry_count = task.retry_count.saturating_sub(1);
+                    }
                 }
                 task.last_error_code = Some(error.clone());
                 task.error = Some(error);
@@ -1741,6 +1768,85 @@ mod tests {
             now += TRANSFER_INTERVAL_MS;
         }
         assert_eq!(album.status(), JobStatus::Done);
+    }
+
+    /// Two rounds of failures across every track of a 16-track album, as when a
+    /// deploy restarts the ledger while the album is in flight.
+    fn outage(error: &str) -> Job {
+        let mut album = job("restart", 16, false);
+        let mut meta = Meta::default();
+        meta.admit(&album, 1, 0);
+        meta.complete_assets(&mut album, cover(), 0);
+        let mut now = 0;
+        for round in 0..3 {
+            for index in 0..16 {
+                let token = match meta.acquire(&mut album, index, 1, now) {
+                    Acquire::Go { token } => token,
+                    _ => continue,
+                };
+                let outcome = if round < 2 {
+                    Outcome::Failed {
+                        error: error.to_owned(),
+                        retryable: true,
+                        retry_delay: 8,
+                        restriction: None,
+                    }
+                } else {
+                    stored(&format!("{index}.flac"))
+                };
+                meta.complete(&mut album, index, token, outcome, now);
+                now += TRANSFER_INTERVAL_MS;
+            }
+            now += 8_000;
+        }
+        album
+    }
+
+    #[test]
+    fn a_ledger_restart_does_not_spend_the_album_retry_budget() {
+        let album = outage(LEDGER_UNAVAILABLE_CODE);
+        assert_eq!(album.status(), JobStatus::Done);
+        assert_eq!(album.retries_used, 0);
+        for track in &album.tracks {
+            assert_eq!(
+                (track.attempts, track.retry_count, track.ledger_retries),
+                (1, 0, 2)
+            );
+            assert_eq!(
+                track.last_error_code.as_deref(),
+                Some(LEDGER_UNAVAILABLE_CODE)
+            );
+        }
+        // The same failures from the store still exhaust the shared budget.
+        let album = outage("upstream_error");
+        assert_eq!(album.retries_used, MAX_JOB_RETRIES);
+        assert!(album
+            .tracks
+            .iter()
+            .any(|track| track.state == TaskState::Failed));
+    }
+
+    #[test]
+    fn a_persistent_ledger_fault_falls_back_to_the_retry_budget() {
+        let mut album = job("fault", 1, false);
+        let mut meta = Meta::default();
+        meta.complete_assets(&mut album, cover(), 0);
+        let mut now = 0;
+        let mut deliveries = 0;
+        while let Acquire::Go { token } = meta.acquire(&mut album, 0, 1, now) {
+            let outcome = Outcome::Failed {
+                error: LEDGER_UNAVAILABLE_CODE.into(),
+                retryable: true,
+                retry_delay: 8,
+                restriction: None,
+            };
+            meta.complete(&mut album, 0, token, outcome, now);
+            deliveries += 1;
+            now += 8_000;
+        }
+        assert_eq!(deliveries, MAX_LEDGER_RETRIES + MAX_ATTEMPTS);
+        assert_eq!(album.tracks[0].state, TaskState::Failed);
+        assert_eq!(album.status(), JobStatus::Failed);
     }
 
     #[test]

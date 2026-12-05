@@ -917,9 +917,9 @@ def test_site_load(key):
         end = time.time_ns() // 1_000_000
         report["telemetry"] = load_test.telemetry(
             cf.a, os.environ.get("LOAD_OBSERVABILITY_TOKEN") or cf.t, script, start, end,
-            config["limits"]["cpu_ms"], report["jobs"]["tracks"],
+            config["limits"]["cpu_ms"], report["jobs"]["track_deliveries"],
         )
-        load_test.verify_telemetry(report["telemetry"], report["jobs"]["tracks"])
+        load_test.verify_telemetry(report["telemetry"], report["jobs"]["track_deliveries"])
         report["result"] = "passed"
     except job_contract.ContractError as exc:
         report["failure"] = str(exc)

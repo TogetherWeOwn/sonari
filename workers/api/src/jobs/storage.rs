@@ -18,7 +18,7 @@ const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
 pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), SourceError> {
-    let active = ledger::call::<bool>(
+    let active = ledger::call_idempotent::<bool>(
         env,
         &Command::CanWrite {
             id: job.id.clone(),

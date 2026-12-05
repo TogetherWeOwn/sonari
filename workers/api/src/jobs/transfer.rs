@@ -195,7 +195,7 @@ impl Transfer<'_> {
     }
 
     async fn ensure_lease(&self) -> Result<(), SourceError> {
-        let active = ledger::call(
+        let active = ledger::call_idempotent(
             self.env,
             &Command::CanWriteTransfer {
                 id: self.job.id.clone(),
@@ -216,7 +216,7 @@ impl Transfer<'_> {
         &self,
         transfer: Option<TransferCheckpoint>,
     ) -> Result<(), SourceError> {
-        let result: Checkpointed = ledger::call(
+        let result: Checkpointed = ledger::call_idempotent(
             self.env,
             &Command::CheckpointTransfer {
                 id: self.job.id.clone(),

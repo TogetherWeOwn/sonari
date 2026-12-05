@@ -291,6 +291,29 @@ pub(crate) async fn call<T: DeserializeOwned>(
     call_at(env, OBJECT, "/command", command).await
 }
 
+/// Pauses before resending a command the ledger could not answer.
+const RESEND_DELAYS_MS: [u64; 2] = [250, 1_000];
+
+/// Send a read or a command that stores the same value when repeated. A restarting
+/// ledger gets a moment to come back before the track gives up its attempt.
+pub(crate) async fn call_idempotent<T: DeserializeOwned>(
+    env: &Env,
+    command: &Command,
+) -> std::result::Result<T, ApiError> {
+    let mut delays = RESEND_DELAYS_MS.iter();
+    loop {
+        match call(env, command).await {
+            Err(error) if error.code() == ApiError::JOB_LEDGER_UNAVAILABLE.code() => {
+                let Some(&delay) = delays.next() else {
+                    return Err(error);
+                };
+                worker::Delay::from(Duration::from_millis(delay)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub(crate) async fn call_at<T: DeserializeOwned>(
     env: &Env,
     object: &str,
@@ -535,6 +558,17 @@ impl DurableObject for JobLedger {
                 token,
                 upload,
             } => {
+                #[cfg(feature = "load-fixtures")]
+                if load(&storage, &id).await?.is_some_and(|job| {
+                    crate::outbound::fixtures::ledger_fault(&job.catalog_id)
+                        && job
+                            .tracks
+                            .get(track)
+                            .is_some_and(|task| task.ledger_retries == 0)
+                }) {
+                    // Stand in for a ledger restart on each track's first delivery.
+                    return Response::error("Fixture ledger fault", 503);
+                }
                 let saved = update(&storage, &id, false, |meta, job| {
                     meta.checkpoint_upload(job, track, token, upload, now)
                 })

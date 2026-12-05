@@ -22,6 +22,10 @@ TRACKS = 3
 WAVES = 5
 FILE_BURST = 60
 FRESH_RATE_WINDOW_SECONDS = 61
+# The fixture ledger fails each track's first upload checkpoint on this album.
+FAULT_ALBUM = "load990"
+FAULT_TRACKS = 16
+LEDGER_UNAVAILABLE = "job_ledger_unavailable"
 
 
 @dataclass(frozen=True)
@@ -249,6 +253,36 @@ def files_burst(client, terminal):
     return {"lists": summarize(lists), "heads": summarize(replies), "cross_key_head": 403}
 
 
+def ledger_fault_album(client):
+    """A ledger restart mid-album must not cost any track its first pass."""
+    created = client.request(0, "/v1/jobs", "POST", {"type": "album", "id": FAULT_ALBUM, "quality": 6})
+    created.check(202)
+    job = created.body.get("id", "")
+    require(JOB_ID.fullmatch(job)
+            and created.body.get("progress", {}).get("tracks_total") == FAULT_TRACKS,
+            "Unexpected fault album job")
+    deadline = time.monotonic() + 300
+    while True:
+        require(time.monotonic() < deadline, "Fault album did not finish in 300 seconds")
+        time.sleep(5)
+        reply = client.request(0, f"/v1/jobs/{job}")
+        if reply.status == 429:
+            reply.check(429, "rate_limit_exceeded")
+            continue
+        reply.check(200)
+        if reply.body.get("status") not in ("queued", "running"):
+            break
+    body = reply.body
+    tracks = body.get("tracks") or []
+    require(body.get("status") == "done" and len(tracks) == FAULT_TRACKS and all(
+        track.get("status") == "done" and track.get("attempts") == 1
+        and track.get("retry_count") == 0 and track.get("last_error_code") == LEDGER_UNAVAILABLE
+        for track in tracks), "Fault album did not finish every track on its first pass")
+    # Each track logs its failed delivery and its successful one.
+    return {"job": job, "tracks": len(tracks), "track_deliveries": 2 * len(tracks),
+            "wall_ms": body["finished_at_ms"] - body["created_at_ms"]}
+
+
 def rate_probe(client):
     # Reuse a connection to one edge during the rate window. The separate
     # catalog burst still tests concurrency across independent connections.
@@ -316,6 +350,10 @@ def run(client, sha, report):
     # Give the file burst a fresh rate-limit window, independent of status polls.
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["files"] = files_burst(client, terminal)
+    time.sleep(FRESH_RATE_WINDOW_SECONDS)
+    report["ledger_fault"] = ledger_fault_album(client)
+    report["jobs"]["track_deliveries"] = (report["jobs"]["tracks"]
+                                          + report["ledger_fault"]["track_deliveries"])
     report["wall_seconds"] = round(time.monotonic() - started, 2)
 
 
