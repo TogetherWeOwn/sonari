@@ -221,17 +221,66 @@ fn accepted(job: &Job) -> Result<Response, ApiError> {
         .map_err(|_| ApiError::INTERNAL)
 }
 
-/// Send queue messages in batches of at most 100.
+/// Send queue messages in batches of at most 100. Tracks and cover/booklet downloads go to the
+/// copy queue, which never waits on a transfer; its consumer hands tracks that need a transfer to
+/// the main queue. Without that queue (or when it rejects the batch) everything uses the main one.
 pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
-    let queue = env.queue("JOBS")?;
+    let (light, mut main): (Vec<Task>, Vec<Task>) = tasks
+        .iter()
+        .cloned()
+        .partition(|task| matches!(task, Task::Track { .. } | Task::Assets { .. }));
+    let routed: Vec<Task> = light
+        .iter()
+        .map(|task| match task {
+            Task::Track { job, track } => Task::Copy {
+                job: job.clone(),
+                track: *track,
+            },
+            other => other.clone(),
+        })
+        .collect();
+    // Only tasks the copy queue did not accept fall back, so nothing is queued twice.
+    let (Ok(accepted) | Err(accepted)) = send_to(env, COPY_QUEUE, &routed).await;
+    main.extend(light.into_iter().skip(accepted));
+    send_to_main(env, &main).await
+}
+
+async fn send_to_main(env: &Env, tasks: &[Task]) -> worker::Result<()> {
+    send_to(env, QUEUE, tasks)
+        .await
+        .map(|_| ())
+        .map_err(|_| worker::Error::RustError("job_queue_unavailable".to_owned()))
+}
+
+/// Queue a track for the transfer consumer, which runs one message at a time.
+pub(crate) async fn send_to_transfers(env: &Env, task: Task) -> worker::Result<()> {
+    send_to_main(env, &[task]).await
+}
+
+const QUEUE: &str = "JOBS";
+const COPY_QUEUE: &str = "JOBS_COPY";
+
+/// Send in batches of at most 100. A failed batch stops the send: the result is the count of tasks
+/// accepted so far when it fails, so a caller can resend only the rest.
+async fn send_to(env: &Env, binding: &str, tasks: &[Task]) -> Result<usize, usize> {
+    if tasks.is_empty() {
+        return Ok(0);
+    }
+    let Ok(queue) = env.queue(binding) else {
+        return Err(0);
+    };
+    let mut sent = 0;
     for chunk in tasks.chunks(100) {
         let mut batch = BatchMessageBuilder::new();
         for task in chunk {
             batch = batch.message(task.clone());
         }
-        queue.send_batch(batch.build()).await?;
+        if queue.send_batch(batch.build()).await.is_err() {
+            return Err(sent);
+        }
+        sent += chunk.len();
     }
-    Ok(())
+    Ok(sent)
 }
 
 async fn find_owned(env: &Env, id: &str, caller: &Caller) -> Result<Option<Job>, ApiError> {

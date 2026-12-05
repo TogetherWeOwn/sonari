@@ -148,6 +148,9 @@ pub(crate) enum Command {
         id: String,
         track: usize,
         max_concurrency: u32,
+        /// The track is served from retained audio and opens no upstream transfer.
+        #[serde(default)]
+        copy: bool,
     },
     Checkpoint {
         id: String,
@@ -537,6 +540,7 @@ impl DurableObject for JobLedger {
                 id,
                 track,
                 max_concurrency,
+                copy,
             } => {
                 let Some(mut job) = load(&storage, &id).await? else {
                     return Response::from_json(&Acquired {
@@ -550,7 +554,11 @@ impl DurableObject for JobLedger {
                 };
                 let mut meta = meta(&storage).await?;
                 let already_finished = job.finished_at.is_some();
-                let acquired = meta.acquire(&mut job, track, max_concurrency, now);
+                let acquired = if copy {
+                    meta.acquire_copy(&mut job, track, now)
+                } else {
+                    meta.acquire(&mut job, track, max_concurrency, now)
+                };
                 let mut notify = false;
                 let token = match acquired {
                     Acquire::Go { token } | Acquire::Recover { token } => {

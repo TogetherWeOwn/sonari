@@ -102,6 +102,12 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["queues"]["consumers"][0]["queue"], f"{prefix}-jobs")
             self.assertEqual(config["queues"]["consumers"][0]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertEqual(config["queues"]["consumers"][0]["max_concurrency"], 1)
+            # The copy queue is the site's own, and only the transfer queue is single-file.
+            self.assertEqual(config["queues"]["producers"][1]["binding"], "JOBS_COPY")
+            self.assertEqual(config["queues"]["producers"][1]["queue"], f"{prefix}-jobs-copy")
+            self.assertEqual(config["queues"]["consumers"][1]["queue"], f"{prefix}-jobs-copy")
+            self.assertEqual(config["queues"]["consumers"][1]["dead_letter_queue"], f"{prefix}-jobs-dead")
+            self.assertGreater(config["queues"]["consumers"][1]["max_concurrency"], 1)
             self.assertEqual(config["vars"]["QOBUZ_MAX_CONCURRENCY"], "1")
             self.assertEqual(config["vars"]["DEPLOY_COMMIT"], "a" * 40)
 
@@ -125,17 +131,30 @@ class TestSiteDeploy(unittest.TestCase):
     def test_production_reads_back_the_binding_and_the_exact_queue_consumer(self, sleep, cloudflare):
         config = deploy.worker_config(False)
         name = config["queues"]["consumers"][0]["queue"]
+        copy = config["queues"]["consumers"][1]
         binding = {"type": "plain_text", "name": "QOBUZ_MAX_CONCURRENCY", "text": "1"}
         queue = {"queue_id": "id", "queue_name": name}
         reader = {
             "type": "worker", "script_name": config["name"], "settings": {"max_concurrency": 1},
         }
+        copy_queue = {"queue_id": "copy", "queue_name": copy["queue"]}
+        copy_reader = {
+            "type": "worker", "script_name": config["name"],
+            "settings": {"max_concurrency": copy["max_concurrency"]},
+        }
         cf = cloudflare.return_value
-        cf.get_all.return_value = [queue]
+        cf.get_all.return_value = [queue, copy_queue]
         cf.read.side_effect = lambda path: (
-            {**queue, "consumers": [reader]} if path == "queues/id" else {"bindings": [binding]}
+            {**queue, "consumers": [reader]} if path == "queues/id"
+            else {**copy_queue, "consumers": [copy_reader]} if path == "queues/copy"
+            else {"bindings": [binding]}
         )
         deploy.verify_transfer_concurrency(config)
+        copy_reader["settings"]["max_concurrency"] = 1
+        with self.assertRaisesRegex(SystemExit, "Queue concurrency readback differs"):
+            deploy.verify_transfer_concurrency(config)
+        copy_reader["settings"]["max_concurrency"] = copy["max_concurrency"]
+        sleep.reset_mock()
         reader["settings"]["max_concurrency"] = 4
         with self.assertRaisesRegex(SystemExit, "Queue concurrency readback differs"):
             deploy.verify_transfer_concurrency(config)

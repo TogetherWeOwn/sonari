@@ -1,4 +1,9 @@
 //! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
+//!
+//! The main queue runs one message at a time, so a transfer holds everything behind it. Tracks
+//! first go to a second queue (`Copy`) that runs several messages at once: a track whose audio
+//! is already retained is copied there and never touches the transfer slot, and any other track
+//! is handed on to the main queue. Cover and booklet downloads use the same second queue.
 
 use catalog_core::jobs::{
     callback_signature, hex, object_key, track_retry_delay, AssetKind, Job, Outcome, Policies,
@@ -25,10 +30,24 @@ const PDF: &str = "application/pdf";
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum Task {
-    Track { job: String, track: usize },
-    Assets { job: String },
-    Callback { job: String },
-    Cleanup { job: String },
+    Track {
+        job: String,
+        track: usize,
+    },
+    /// A track to serve from retained audio when it can be, otherwise to pass to the transfer queue.
+    Copy {
+        job: String,
+        track: usize,
+    },
+    Assets {
+        job: String,
+    },
+    Callback {
+        job: String,
+    },
+    Cleanup {
+        job: String,
+    },
 }
 
 enum Next {
@@ -70,21 +89,73 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
 async fn handle(message: &Message<Task>, env: &Env) -> Next {
     let attempts = message.attempts();
     match message.body() {
-        Task::Track { job, track } => run_track(env, job, *track, attempts).await,
+        Task::Track { job, track } => {
+            run_track(env, job, *track, attempts, None, R2Usage::default()).await
+        }
+        Task::Copy { job, track } => run_copy(env, job, *track, attempts).await,
         Task::Assets { job } => run_assets(env, job, attempts).await,
         Task::Callback { job } => deliver_callback(env, job).await,
         Task::Cleanup { job } => cleanup(env, job).await,
     }
 }
 
-async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
+/// Serve a track from retained audio without waiting for a transfer, or pass it on.
+async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
+    let job: Option<Job> = match ledger::call(
+        env,
+        &Command::Get {
+            id: id.to_owned(),
+            key_sha256: None,
+        },
+    )
+    .await
+    {
+        Ok(job) => job,
+        Err(_) => return Next::Retry(30),
+    };
+    let Some(job) = job else {
+        return Next::Ack;
+    };
+    // A finished or missing track needs no queue hop; the transfer queue never has to see it.
+    match job.tracks.get(index) {
+        Some(task) if !task.state.terminal() => {}
+        _ => return Next::Ack,
+    }
+    let mut usage = R2Usage::default();
+    let retained = audio::retained(env, &job, index, &mut usage).await;
+    if retained.is_some() {
+        // The read that found the audio counts toward the job's daily operations.
+        return run_track(env, id, index, attempts, retained, usage).await;
+    }
+    crate::cost::r2(usage);
+    // The transfer queue also decides what to do with a finished or cancelled job's track.
+    let task = Task::Track {
+        job: id.to_owned(),
+        track: index,
+    };
+    match super::send_to_transfers(env, task).await {
+        Ok(()) => Next::Ack,
+        Err(_) => Next::Retry(10),
+    }
+}
+
+async fn run_track(
+    env: &Env,
+    id: &str,
+    index: usize,
+    attempts: u32,
+    retained: Option<audio::Retained>,
+    mut usage: R2Usage,
+) -> Next {
     let delivery_started = now_ms();
+    let copy = retained.is_some();
     let acquired: Acquired = match ledger::call(
         env,
         &Command::Acquire {
             id: id.to_owned(),
             track: index,
             max_concurrency: upstream::max_concurrency(env),
+            copy,
         },
     )
     .await
@@ -115,13 +186,13 @@ async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
     };
     let started = now_ms();
     let acquire_ms = started.saturating_sub(delivery_started);
-    let mut usage = R2Usage::default();
     let (result, activity) = cost::measure(audio::store_track(
         env,
         &job,
         index,
         token,
         acquired.recover_only,
+        retained,
         &mut usage,
     ))
     .await;
@@ -170,6 +241,7 @@ async fn run_track(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
             "bytes": bytes,
             "error": error,
             "resumed": resumed,
+            "cache_copy": copy,
         })
     );
     cost::write_track_phases(env, error.unwrap_or("stored"), wall_ms, bytes, &phases);

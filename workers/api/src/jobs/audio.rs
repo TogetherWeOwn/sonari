@@ -114,12 +114,44 @@ fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
     }
 }
 
+/// Retained audio that can serve a track as it is: its tags are not due a refresh (an object
+/// with incomplete tags passes only while that is recent) and serving it needs no upstream request.
+pub(super) struct Retained(CachedTrack);
+
+/// Look for retained audio that a job track can copy without a transfer. A missing, unreadable
+/// or stale object is not an error here: the track takes the ordinary transfer path.
+pub(super) async fn retained(
+    env: &Env,
+    job: &Job,
+    index: usize,
+    usage: &mut R2Usage,
+) -> Option<Retained> {
+    let task = job.tracks.get(index)?;
+    // A recorded upload resumes through the ordinary path.
+    if task.state.terminal() || task.upload.is_some() {
+        return None;
+    }
+    let bucket = env.bucket("DOWNLOADS").ok()?;
+    let key = track_cache_key(&task.track_id, job.quality)?;
+    let mut cached = read_track(&bucket, &key, job.quality, usage).await.ok()??;
+    if cached.refresh_due(now_ms()) {
+        cached.checked_at = read_checked(&bucket, &key, usage).await;
+        if cached.refresh_due(now_ms()) {
+            return None;
+        }
+    }
+    Some(Retained(cached))
+}
+
+/// With `retained`, only the job copy is written: no fill and no tag refresh, so no upstream
+/// request. Without it, the track is filled and refreshed as needed.
 pub(super) async fn store_track(
     env: &Env,
     job: &Job,
     index: usize,
     token: u64,
     recover_only: bool,
+    retained: Option<Retained>,
     usage: &mut R2Usage,
 ) -> Result<(StoredFile, bool), SourceError> {
     let task = &job.tracks[index];
@@ -148,72 +180,81 @@ pub(super) async fn store_track(
     }
     let key = track_cache_key(&task.track_id, job.quality)
         .ok_or_else(|| SourceError::fatal("invalid_identifier"))?;
-    let mut cached = get_or_fill(
-        usage,
-        async |usage| read_track(&bucket, &key, job.quality, usage).await,
-        async |usage| {
-            storage::ensure_job_can_write(env, job).await?;
-            let (_, tags, complete) = cost::timed(
-                Phase::Tags,
-                download::prepare_tags(
-                    env,
-                    &task.track_id,
-                    &job_query()?,
-                    Some(&mut CoverCache::new(
+    let copy_only = retained.is_some();
+    let mut cached = match retained {
+        Some(Retained(cached)) => {
+            crate::cost::cache(true);
+            cached
+        }
+        None => {
+            get_or_fill(
+                usage,
+                async |usage| read_track(&bucket, &key, job.quality, usage).await,
+                async |usage| {
+                    storage::ensure_job_can_write(env, job).await?;
+                    let (_, tags, complete) = cost::timed(
+                        Phase::Tags,
+                        download::prepare_tags(
+                            env,
+                            &task.track_id,
+                            &job_query()?,
+                            Some(&mut CoverCache::new(
+                                env,
+                                &bucket,
+                                &job.id,
+                                Some(index),
+                                usage,
+                            )),
+                        ),
+                    )
+                    .await
+                    .map_err(SourceError::from_upstream)?;
+                    let original = Transfer {
                         env,
-                        &bucket,
-                        &job.id,
-                        Some(index),
-                        usage,
-                    )),
-                ),
+                        bucket: &bucket,
+                        job,
+                        track: index,
+                        token,
+                    }
+                    .open(usage)
+                    .await?;
+                    let stream_error = if original.temporary_key.is_some() {
+                        "storage_error"
+                    } else {
+                        "file_fetch_failed"
+                    };
+                    let result = async {
+                        let track = cost::timed(
+                            Phase::TagStart,
+                            TaggedTrack::tag(
+                                original.body,
+                                original.format_id,
+                                tags,
+                                complete,
+                                stream_error,
+                            ),
+                        )
+                        .await?;
+                        store_audio(env, job, &bucket, &key, track, usage).await
+                    }
+                    .await;
+                    if let Some(key) = original
+                        .temporary_key
+                        .filter(|_| result.as_ref().err().is_none_or(|error| !error.retryable))
+                    {
+                        // Lifecycle also clears it if a delivery stops before this delete.
+                        let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;
+                    }
+                    result
+                },
             )
-            .await
-            .map_err(SourceError::from_upstream)?;
-            let original = Transfer {
-                env,
-                bucket: &bucket,
-                job,
-                track: index,
-                token,
-            }
-            .open(usage)
-            .await?;
-            let stream_error = if original.temporary_key.is_some() {
-                "storage_error"
-            } else {
-                "file_fetch_failed"
-            };
-            let result = async {
-                let track = cost::timed(
-                    Phase::TagStart,
-                    TaggedTrack::tag(
-                        original.body,
-                        original.format_id,
-                        tags,
-                        complete,
-                        stream_error,
-                    ),
-                )
-                .await?;
-                store_audio(env, job, &bucket, &key, track, usage).await
-            }
-            .await;
-            if let Some(key) = original
-                .temporary_key
-                .filter(|_| result.as_ref().err().is_none_or(|error| !error.retryable))
-            {
-                // Lifecycle also clears it if a delivery stops before this delete.
-                let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;
-            }
-            result
-        },
-    )
-    .await?;
-    if cached.refresh_due(now_ms()) {
+            .await?
+        }
+    };
+    if !copy_only && cached.refresh_due(now_ms()) {
         cached.checked_at = read_checked(&bucket, &key, usage).await;
     }
-    if cached.refresh_due(now_ms()) {
+    if !copy_only && cached.refresh_due(now_ms()) {
         storage::ensure_job_can_write(env, job).await?;
         let tags = cost::timed(
             Phase::Tags,

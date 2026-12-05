@@ -58,6 +58,20 @@ max_retries = 100
 max_concurrency = 1
 dead_letter_queue = "catalog-api-jobs-dead"
 
+# Tracks and cover/booklet downloads enter here first. A track already retained in R2 is
+# copied here without waiting for a transfer; any other track is handed to the queue above.
+[[queues.producers]]
+binding = "JOBS_COPY"
+queue = "catalog-api-jobs-copy"
+
+[[queues.consumers]]
+queue = "catalog-api-jobs-copy"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 100
+max_concurrency = 3
+dead_letter_queue = "catalog-api-jobs-dead"
+
 [[durable_objects.bindings]]
 name = "JOB_LEDGER"
 class_name = "JobLedger"
@@ -107,6 +121,18 @@ max_batch_size = 1
 max_batch_timeout = 1
 max_retries = 100
 max_concurrency = 1
+dead_letter_queue = "catalog-api-jobs-staging-dead"
+
+[[env.staging.queues.producers]]
+binding = "JOBS_COPY"
+queue = "catalog-api-jobs-staging-copy"
+
+[[env.staging.queues.consumers]]
+queue = "catalog-api-jobs-staging-copy"
+max_batch_size = 1
+max_batch_timeout = 1
+max_retries = 100
+max_concurrency = 3
 dead_letter_queue = "catalog-api-jobs-staging-dead"
 
 [[env.staging.durable_objects.bindings]]

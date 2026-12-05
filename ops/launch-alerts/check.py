@@ -90,6 +90,7 @@ class Target:
     queue: str
     dead_letter_queue: str
     zone: str | None
+    copy_queue: str | None = None
 
     @classmethod
     def from_config(cls, config, zone, test_hostname):
@@ -100,15 +101,19 @@ class Target:
             if not match:
                 raise Unavailable("invalid_test_site")
             site = match[1]
-            return cls(test_hostname, f"{site}-api", f"{site}-jobs", f"{site}-jobs-dead", None)
+            return cls(test_hostname, f"{site}-api", f"{site}-jobs", f"{site}-jobs-dead", None,
+                       f"{site}-jobs-copy")
 
         if not zone or not re.fullmatch(r"[a-f0-9]{32}", zone):
             raise Unavailable("invalid_zone_id")
         route, = config["routes"]
-        consumer, = config["queues"]["consumers"]
+        # The transfer queue and the copy queue in front of it share one dead letter queue.
+        producers = {p["binding"]: p["queue"] for p in config["queues"]["producers"]}
+        consumer, = (c for c in config["queues"]["consumers"] if c["queue"] == producers["JOBS"])
         if not route["custom_domain"] or config["workers_dev"]:
             raise Unavailable("invalid_production_route")
-        return cls(route["pattern"], config["name"], consumer["queue"], consumer["dead_letter_queue"], zone)
+        return cls(route["pattern"], config["name"], consumer["queue"], consumer["dead_letter_queue"], zone,
+                   producers.get("JOBS_COPY"))
 
 
 class Collector:
@@ -141,7 +146,12 @@ class Collector:
         return self.analytics(f"{self.prefix}/queues/{queue_id}/metrics")["result"]
 
     def queue_age(self):
-        metrics = self.queue_metrics(self.target.queue)
+        """The oldest wait in either queue: jobs enter the copy queue before the transfer queue."""
+        return max(self.single_queue_age(name)
+                   for name in (self.target.queue, self.target.copy_queue) if name)
+
+    def single_queue_age(self, name):
+        metrics = self.queue_metrics(name)
         depth = count(metrics["backlog_count"])
         if not depth:
             return 0
