@@ -455,7 +455,7 @@
       "get": {
         "operationId": "getDownloadJob",
         "summary": "Get the current state of a job",
-        "description": "Only the key that created the job can read it.",
+        "description": "Only the key that created the job can read it. The response includes queue.tracks_ahead, the number of tracks in earlier open jobs that the account-wide transfer queue serves first, to tell a waiting job from a slow one.",
         "x-access": "download",
         "parameters": [{"$ref": "#/components/parameters/JobId"}],
         "responses": {
@@ -2361,6 +2361,18 @@
             "properties": {
               "title": {"type": ["string", "null"]},
               "upc": {"type": ["string", "null"]},
+              "queue": {
+                "type": "object",
+                "description": "Where the job waits on the account-wide transfer queue. Reported by GET /v1/jobs/{id} only.",
+                "properties": {
+                  "tracks_ahead": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Tracks that are queued or running in other open jobs admitted before this one, which the single transfer queue serves first. 0 once one of this job's tracks is running, and for finished or cancelled jobs. Counts jobs of every key, because they share the one transfer queue. The value is an estimate read from the ledger as it stands: it can change between polls, and a retried track rejoins the queue behind later jobs."
+                  }
+                },
+                "required": ["tracks_ahead"]
+              },
               "failure_reason": {
                 "type": ["string", "null"],
                 "description": "A code for failed, partial or cancelled jobs. Job-wide stops report their cause, for example queue_unavailable, job_stalled or job_cancelled. Otherwise, a shared code is reported when all failed tracks have the same cause. tracks_failed means to inspect each failed track's error and last_error_code. Null for active and successful jobs. Optional asset failures appear in assets[].error."

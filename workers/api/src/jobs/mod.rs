@@ -34,7 +34,7 @@ use crate::download::{attachment_disposition, safe_file_stem};
 use crate::routes::{Query, Route};
 use crate::{now_ms, ApiError, Caller};
 use file_range::{modified_time, FileRange, FileResponse};
-use ledger::{Cancelled, Command, Created, Notify, Retried};
+use ledger::{Cancelled, Command, Created, Notify, Placed, Retried};
 
 const MAX_BODY_BYTES: usize = 8 * 1024;
 
@@ -256,8 +256,22 @@ async fn read(env: &Env, id: &str, caller: &Caller) -> Result<Job, ApiError> {
 }
 
 pub(crate) async fn status(env: &Env, id: &str, caller: &Caller) -> Result<Response, ApiError> {
-    let job = read(env, id, caller).await?;
-    status_response(&job)
+    if !valid_job_id(id) {
+        return Err(ApiError::NOT_FOUND);
+    }
+    let placed: Option<Placed> = ledger::call(
+        env,
+        &Command::Status {
+            id: id.to_owned(),
+            key_sha256: caller.key_sha256(),
+        },
+    )
+    .await?;
+    let placed = placed
+        .filter(|placed| can_access_kind(&caller.label, placed.job.kind()))
+        .ok_or(ApiError::NOT_FOUND)?;
+    Response::from_json(&placed.job.status_detail(placed.tracks_ahead))
+        .map_err(|_| ApiError::INTERNAL)
 }
 
 pub(crate) async fn cancel(

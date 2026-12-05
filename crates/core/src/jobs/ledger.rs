@@ -386,6 +386,21 @@ impl Job {
             .count()
     }
 
+    /// Tracks still waiting for or holding a transfer slot. A cancelled or finished job holds none.
+    pub fn open_tracks(&self) -> usize {
+        if self.cancelled || self.finished_at.is_some() {
+            return 0;
+        }
+        self.count(TaskState::Queued) + self.count(TaskState::Running)
+    }
+
+    /// The job detail plus its place on the account-wide transfer queue.
+    pub fn status_detail(&self, tracks_ahead: usize) -> Value {
+        let mut value = self.detail();
+        value["queue"] = json!({ "tracks_ahead": tracks_ahead });
+        value
+    }
+
     pub fn files(&self) -> impl Iterator<Item = &StoredFile> {
         self.tracks
             .iter()
@@ -691,6 +706,35 @@ impl Meta {
                 since: now,
             });
         Admission::Admitted
+    }
+
+    /// Open jobs that were admitted before `job` and so have their track messages ahead of
+    /// its own on the queue. Empty while `job` has a transfer running (it holds the slot),
+    /// has no open track left, or is not open.
+    pub fn jobs_ahead(&self, job: &Job, now: u64) -> Vec<String> {
+        if job.open_tracks() == 0 || job.count(TaskState::Running) > 0 {
+            return Vec::new();
+        }
+        let live = |open: &&ActiveJob| now.saturating_sub(open.since) < STALE_JOB_MS;
+        let Some(own) = self
+            .active
+            .values()
+            .flatten()
+            .find(|open| open.id == job.id)
+            .filter(|open| live(open))
+        else {
+            return Vec::new();
+        };
+        let mut ahead: Vec<_> = self
+            .active
+            .values()
+            .flatten()
+            .filter(live)
+            .filter(|open| (open.since, &open.id) < (own.since, &own.id))
+            .map(|open| (open.since, open.id.clone()))
+            .collect();
+        ahead.sort();
+        ahead.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Reserve the key's slot and reopen work. Cancellation removed every output.
@@ -2108,6 +2152,79 @@ mod tests {
         // The running transfer keeps its slot until it reports back.
         assert_eq!(meta.in_flight(), 1);
         assert!(meta.active.is_empty());
+    }
+
+    /// Tracks ahead of `target` given the full set of jobs behind the ledger.
+    fn ahead(meta: &Meta, jobs: &[&Job], target: &Job, now: u64) -> usize {
+        meta.jobs_ahead(target, now)
+            .iter()
+            .map(|id| jobs.iter().find(|job| &job.id == id).unwrap().open_tracks())
+            .sum()
+    }
+
+    #[test]
+    fn queue_position_counts_open_tracks_of_earlier_jobs_until_the_job_starts() {
+        let mut meta = Meta::default();
+        let mut first = job("j1", 3, false);
+        let second = job("j2", 2, false);
+        let mut third = job("j3", 4, false);
+        meta.admit(&first, 8, 1_000);
+        meta.admit(&second, 8, 2_000);
+        meta.admit(&third, 8, 3_000);
+        let jobs = |a: &Job, b: &Job, c: &Job| vec![a.clone(), b.clone(), c.clone()];
+        let snapshot = jobs(&first, &second, &third);
+        let refs: Vec<&Job> = snapshot.iter().collect();
+        assert_eq!(ahead(&meta, &refs, &first, 4_000), 0);
+        assert_eq!(ahead(&meta, &refs, &second, 4_000), 3);
+        assert_eq!(ahead(&meta, &refs, &third, 4_000), 5);
+
+        // The first job's running transfer still counts for the jobs behind it.
+        let token = go(&mut meta, &mut first, 0, 5_000);
+        let snapshot = jobs(&first, &second, &third);
+        let refs: Vec<&Job> = snapshot.iter().collect();
+        assert_eq!(first.open_tracks(), 3);
+        assert_eq!(ahead(&meta, &refs, &second, 5_000), 3);
+        // Finishing it leaves two tracks of that job ahead.
+        meta.complete(&mut first, 0, token, stored("01-01.flac"), 5_500);
+        let snapshot = jobs(&first, &second, &third);
+        let refs: Vec<&Job> = snapshot.iter().collect();
+        assert_eq!(ahead(&meta, &refs, &second, 6_000), 2);
+        // A job with a transfer running is at the front, whatever else is open.
+        go(&mut meta, &mut third, 0, 9_000);
+        assert!(meta.jobs_ahead(&third, 9_000).is_empty());
+    }
+
+    #[test]
+    fn queue_position_ignores_finished_cancelled_and_stale_jobs() {
+        let mut meta = Meta::default();
+        let mut first = job("j1", 2, false);
+        let mut second = job("j2", 1, false);
+        let third = job("j3", 1, false);
+        meta.admit(&first, 8, 0);
+        meta.admit(&second, 8, 1);
+        meta.admit(&third, 8, 2);
+        assert_eq!(meta.jobs_ahead(&third, 3), ["j1", "j2"]);
+        // A cancelled job leaves the active list and holds no tracks.
+        assert!(!meta.cancel(&mut first, 3));
+        assert!(first.cancelled);
+        assert_eq!(first.open_tracks(), 0);
+        assert_eq!(meta.jobs_ahead(&third, 4), ["j2"]);
+        // Open jobs that went stale no longer queue anyone.
+        assert!(meta.jobs_ahead(&third, STALE_JOB_MS + 1).is_empty());
+        // A finished job is not on the queue at all.
+        let token = go(&mut meta, &mut second, 0, 5);
+        meta.complete(&mut second, 0, token, stored("01-01.flac"), 5);
+        assert_eq!(second.open_tracks(), 0);
+        assert_eq!(meta.jobs_ahead(&second, 6), Vec::<String>::new());
+    }
+
+    #[test]
+    fn status_detail_reports_the_queue_alongside_the_job() {
+        let queued = job("j1", 2, false);
+        let detail = queued.status_detail(7);
+        assert_eq!(detail["queue"], json!({"tracks_ahead": 7}));
+        assert_eq!(detail["status"], "queued");
+        assert!(queued.detail().get("queue").is_none());
     }
 
     fn claim(meta: &mut Meta, job: &mut Job, now: u64) -> u64 {

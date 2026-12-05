@@ -5,7 +5,7 @@
 
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
-    R2Usage, Retry, StoredFile, TransferCheckpoint, UploadCheckpoint,
+    R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
 };
 use std::time::Duration;
 
@@ -104,6 +104,11 @@ pub(crate) enum Command {
         id: String,
         /// SHA-256 (hex) of the reading credential; `None` for internal reads.
         key_sha256: Option<String>,
+    },
+    /// A job plus the tracks queued ahead of it on the account-wide transfer queue.
+    Status {
+        id: String,
+        key_sha256: String,
     },
     List {
         key_sha256: String,
@@ -232,6 +237,12 @@ pub(super) enum Created {
     Existing(Box<Job>),
     Busy,
     Conflict,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Placed {
+    pub job: Job,
+    pub tracks_ahead: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -410,6 +421,19 @@ impl DurableObject for JobLedger {
                     .await?
                     .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
                 Response::from_json(&job)
+            }
+            Command::Status { id, key_sha256 } => {
+                let placed = match load(&storage, &id)
+                    .await?
+                    .filter(|job| job.owned_by(&key_sha256))
+                {
+                    Some(job) => Some(Placed {
+                        tracks_ahead: tracks_ahead(&storage, &job, now).await?,
+                        job,
+                    }),
+                    None => None,
+                };
+                Response::from_json(&placed)
             }
             Command::List {
                 key_sha256,
@@ -910,6 +934,21 @@ async fn update<T>(
 
 async fn meta(storage: &Storage) -> Result<Meta> {
     Ok(storage.get(META).await?.unwrap_or_default())
+}
+
+/// Open tracks of earlier-admitted jobs, which the queue serves first. Only a job that is
+/// still waiting for its next transfer reads the other jobs.
+async fn tracks_ahead(storage: &Storage, job: &Job, now: u64) -> Result<usize> {
+    if job.open_tracks() == 0 || job.count(TaskState::Running) > 0 {
+        return Ok(0);
+    }
+    let mut total = 0;
+    for id in meta(storage).await?.jobs_ahead(job, now) {
+        if let Some(earlier) = load(storage, &id).await? {
+            total += earlier.open_tracks();
+        }
+    }
+    Ok(total)
 }
 
 pub(super) async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {

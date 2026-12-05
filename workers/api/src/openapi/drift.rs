@@ -326,7 +326,7 @@ fn jobs_and_file_links_match_the_spec() {
     for job in &states {
         let detail = job.detail();
         assert_response("post", "/v1/jobs", 202, &detail);
-        assert_response("get", "/v1/jobs/{id}", 200, &detail);
+        assert_response("get", "/v1/jobs/{id}", 200, &job.status_detail(3));
         assert_response("delete", "/v1/jobs/{id}", 200, &detail);
         assert_response("post", "/v1/jobs/{id}/retry", 202, &detail);
         let files = crate::jobs::file_links(job, &url, 1_700_000_900, |_| true, |_| "sig".into());
