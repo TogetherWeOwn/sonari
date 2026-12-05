@@ -10,7 +10,7 @@ fn tags() -> Tags {
         artists: vec!["Ana Ruiz".into(), "The Övertones".into()],
         album: Some("City Lights".into()),
         album_artists: vec!["Ana Ruiz".into()],
-        composer: Some("Ana Ruiz".into()),
+        composers: vec!["Ana Ruiz".into()],
         isrc: Some("USABC2600001".into()),
         upc: Some("0123456789012".into()),
         label: Some("Example Records".into()),
@@ -148,7 +148,6 @@ fn flac_keeps_audio_and_structure_and_replaces_tags() {
             "ARTISTS=The Övertones",
             "ALBUM=City Lights",
             "ALBUMARTIST=Ana Ruiz",
-            "COMPOSER=Ana Ruiz",
             "ISRC=USABC2600001",
             "BARCODE=0123456789012",
             "UPC=0123456789012",
@@ -160,6 +159,7 @@ fn flac_keeps_audio_and_structure_and_replaces_tags() {
             "TRACKTOTAL=11",
             "DISCNUMBER=1",
             "DISCTOTAL=2",
+            "COMPOSER=Ana Ruiz",
         ]
     );
 

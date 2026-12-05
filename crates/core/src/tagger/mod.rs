@@ -33,7 +33,7 @@ pub struct Tags {
     pub artists: Vec<String>,
     pub album: Option<String>,
     pub album_artists: Vec<String>,
-    pub composer: Option<String>,
+    pub composers: Vec<String>,
     pub isrc: Option<String>,
     pub upc: Option<String>,
     pub label: Option<String>,
@@ -226,11 +226,7 @@ fn is_mpeg_sync(head: &[u8]) -> bool {
 
 impl Tags {
     fn display_artist(list: &[String]) -> Option<String> {
-        let names: Vec<&str> = list
-            .iter()
-            .map(|name| name.trim())
-            .filter(|name| !name.is_empty())
-            .collect();
+        let names: Vec<&str> = Self::names(list).collect();
         (!names.is_empty()).then(|| names.join(", "))
     }
 
@@ -252,7 +248,6 @@ impl Tags {
             Field::AlbumArtist,
             Self::display_artist(&self.album_artists).as_ref(),
         );
-        text(Field::Composer, self.composer.as_ref());
         text(Field::Isrc, self.isrc.as_ref());
         text(Field::Upc, self.upc.as_ref());
         text(Field::Label, self.label.as_ref());
@@ -264,15 +259,18 @@ impl Tags {
         text(Field::TrackTotal, number(self.track_total).as_ref());
         text(Field::DiscNumber, number(self.disc_number).as_ref());
         text(Field::DiscTotal, number(self.disc_total).as_ref());
+        fields.extend(Self::names(&self.composers).map(|name| (Field::Composer, name.to_owned())));
         fields
     }
 
     fn artist_names(&self) -> Vec<&str> {
-        self.artists
-            .iter()
+        Self::names(&self.artists).collect()
+    }
+
+    fn names(list: &[String]) -> impl Iterator<Item = &str> {
+        list.iter()
             .map(|name| name.trim())
             .filter(|name| !name.is_empty())
-            .collect()
     }
 }
 

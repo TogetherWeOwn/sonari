@@ -1,0 +1,21 @@
+{
+  "id": "test-release",
+  "title": "Fixtüre Album",
+  "artist": { "id": 1, "name": "Björk" },
+  "upc": "0123456789012",
+  "label": { "id": 2, "name": "Fixture Records" },
+  "genre": { "id": 3, "name": "Jazz" },
+  "copyright": "© 2026 Fixture Records",
+  "release_date_original": "2026-01-02",
+  "media_count": 2,
+  "tracks_count": 5,
+  "tracks": {
+    "items": [
+      { "id": 1, "title": "First", "media_number": 1 },
+      { "id": 2, "title": "Second", "media_number": 1 },
+      { "id": 3, "title": "Third", "media_number": 1 },
+      { "id": 4, "title": "Fourth", "media_number": 2 },
+      { "id": 5, "title": "ليل — 夜の歌 🎵", "media_number": 2 }
+    ]
+  }
+}
