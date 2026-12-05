@@ -3,6 +3,8 @@
 //! one streamed R2 write, so its bytes never pass through the Worker.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::pin;
 
 use catalog_core::jobs::{
     object_key, single_part_md5, track_cache_key, Job, R2Usage, StoredFile, UploadCheckpoint,
@@ -10,6 +12,7 @@ use catalog_core::jobs::{
 };
 use catalog_core::tagger::{Format, Tags};
 use catalog_core::track_file::FORMATS;
+use futures_util::future::{select, Either};
 use futures_util::StreamExt;
 use worker::{Bucket, Env, FixedLengthStream, HttpMetadata, Object, ResponseBody};
 
@@ -192,32 +195,56 @@ pub(super) async fn store_track(
                 async |usage| read_track(&bucket, &key, job.quality, usage).await,
                 async |usage| {
                     storage::ensure_job_can_write(env, job).await?;
-                    let (_, tags, complete) = cost::timed(
-                        Phase::Tags,
-                        download::prepare_tags(
+                    // The tag lookup (track and album metadata, cover) and the source transfer
+                    // do not depend on each other, so they run together. Their times overlap
+                    // in `phase_ms`.
+                    let query = job_query()?;
+                    let mut tag_usage = R2Usage::default();
+                    let result = overlap(
+                        async {
+                            cost::timed(
+                                Phase::Tags,
+                                download::prepare_tags(
+                                    env,
+                                    &task.track_id,
+                                    &query,
+                                    Some(&mut CoverCache::new(
+                                        env,
+                                        &bucket,
+                                        &job.id,
+                                        Some(index),
+                                        &mut tag_usage,
+                                    )),
+                                ),
+                            )
+                            .await
+                            .map_err(SourceError::from_upstream)
+                        },
+                        Transfer {
                             env,
-                            &task.track_id,
-                            &job_query()?,
-                            Some(&mut CoverCache::new(
-                                env,
-                                &bucket,
-                                &job.id,
-                                Some(index),
-                                usage,
-                            )),
-                        ),
+                            bucket: &bucket,
+                            job,
+                            track: index,
+                            token,
+                        }
+                        .open(usage),
                     )
-                    .await
-                    .map_err(SourceError::from_upstream)?;
-                    let original = Transfer {
-                        env,
-                        bucket: &bucket,
-                        job,
-                        track: index,
-                        token,
-                    }
-                    .open(usage)
-                    .await?;
+                    .await;
+                    usage.add(tag_usage);
+                    let ((_, tags, complete), original) = match result {
+                        Ok(both) => both,
+                        Err((error, original)) => {
+                            // A retryable failure leaves the finished original for the next
+                            // delivery.
+                            if let Some(key) = original
+                                .and_then(|original| original.temporary_key)
+                                .filter(|_| !error.retryable)
+                            {
+                                let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;
+                            }
+                            return Err(error);
+                        }
+                    };
                     let stream_error = if original.temporary_key.is_some() {
                         "storage_error"
                     } else {
@@ -341,6 +368,27 @@ pub(super) async fn store_track(
     )
     .await?;
     Ok((file, false))
+}
+
+/// Run the tag lookup and the source transfer together. Whichever fails first ends the fill
+/// and drops the other, so a failed lookup does not pay for a whole transfer: a transfer cut
+/// off here resumes from its checkpoint on the next delivery. Only a tag failure that arrives
+/// after the transfer finished hands the finished original back for cleanup.
+async fn overlap<T, O>(
+    tags: impl Future<Output = Result<T, SourceError>>,
+    original: impl Future<Output = Result<O, SourceError>>,
+) -> Result<(T, O), (SourceError, Option<O>)> {
+    match select(pin!(tags), pin!(original)).await {
+        Either::Left((Err(error), _)) | Either::Right((Err(error), _)) => Err((error, None)),
+        Either::Left((Ok(tags), original)) => match original.await {
+            Ok(original) => Ok((tags, original)),
+            Err(error) => Err((error, None)),
+        },
+        Either::Right((Ok(original), tags)) => match tags.await {
+            Ok(tags) => Ok((tags, original)),
+            Err(error) => Err((error, Some(original))),
+        },
+    }
 }
 
 /// Write the job copy in one R2 request. The retained object's body is a known-length
@@ -487,6 +535,110 @@ mod tests {
     use futures_util::{stream, FutureExt, TryStreamExt};
 
     use super::*;
+
+    /// Pending on the first poll only.
+    async fn pause() {
+        let mut paused = false;
+        std::future::poll_fn(|_| {
+            if std::mem::replace(&mut paused, true) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    /// Records when it is dropped, so a test can see a future was cancelled.
+    struct Dropped<'a>(&'a Cell<bool>);
+
+    impl Drop for Dropped<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    fn drive<F: Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..10 {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return output;
+            }
+        }
+        panic!("future did not finish");
+    }
+
+    #[test]
+    fn overlapped_fill_starts_both_waits_before_either_finishes() {
+        let started = Cell::new(0);
+        let both = drive(overlap(
+            async {
+                started.set(started.get() + 1);
+                pause().await;
+                Ok::<_, SourceError>(started.get())
+            },
+            async {
+                started.set(started.get() + 1);
+                pause().await;
+                Ok::<_, SourceError>(started.get())
+            },
+        ));
+        assert_eq!(both, Ok((2, 2)));
+    }
+
+    #[test]
+    fn a_tag_failure_cancels_the_transfer_that_is_still_running() {
+        let (started, dropped) = (Cell::new(false), Cell::new(false));
+        let result = drive(overlap(
+            async {
+                pause().await;
+                Err::<u8, _>(SourceError::fatal("tags"))
+            },
+            async {
+                let _guard = Dropped(&dropped);
+                started.set(true);
+                std::future::pending::<()>().await;
+                Ok::<u8, SourceError>(0)
+            },
+        ));
+        assert_eq!(result, Err((SourceError::fatal("tags"), None)));
+        assert!(started.get() && dropped.get());
+    }
+
+    #[test]
+    fn a_transfer_failure_cancels_the_tag_lookup_that_is_still_running() {
+        let (started, dropped) = (Cell::new(false), Cell::new(false));
+        let result = drive(overlap(
+            async {
+                let _guard = Dropped(&dropped);
+                started.set(true);
+                std::future::pending::<()>().await;
+                Ok::<u8, SourceError>(0)
+            },
+            async {
+                pause().await;
+                Err::<u8, _>(SourceError::retryable("open"))
+            },
+        ));
+        assert_eq!(result, Err((SourceError::retryable("open"), None)));
+        assert!(started.get() && dropped.get());
+    }
+
+    #[test]
+    fn a_tag_failure_after_the_transfer_finished_returns_the_original() {
+        let result = drive(overlap(
+            async {
+                pause().await;
+                pause().await;
+                Err::<u8, _>(SourceError::fatal("tags"))
+            },
+            async { Ok::<u8, SourceError>(7) },
+        ));
+        assert_eq!(result, Err((SourceError::fatal("tags"), Some(7))));
+    }
 
     #[test]
     fn jobs_reuse_complete_audio_by_track_and_requested_quality() {
