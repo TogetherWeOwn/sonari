@@ -27,6 +27,8 @@ struct CachedTrack {
     format: Format,
     format_id: u8,
     tags_complete: bool,
+    /// Digest of the tags in the stored file. Absent on files stored before it was recorded.
+    tags_fingerprint: Option<String>,
 }
 
 impl CachedTrack {
@@ -51,8 +53,23 @@ impl CachedTrack {
             format: self.format,
             format_id: self.format_id,
             tags_complete: self.tags_complete,
+            tags_fingerprint: self.tags_fingerprint.unwrap_or_default(),
         })
     }
+
+    /// A complete file already carries exactly these tags, so rewriting it would only
+    /// stream the same bytes back through the Worker.
+    fn has_tags(&self, fingerprint: &str) -> bool {
+        has_tags(
+            self.tags_complete,
+            self.tags_fingerprint.as_deref(),
+            fingerprint,
+        )
+    }
+}
+
+fn has_tags(complete: bool, stored: Option<&str>, fresh: &str) -> bool {
+    complete && stored == Some(fresh)
 }
 
 fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
@@ -170,14 +187,24 @@ pub(super) async fn store_track(
         )
         .await;
         if let Ok((_, tags, true)) = tags {
-            // The tagger reads from R2. The old object survives a failed rewrite, and either
-            // version can serve the job. A vanished object is an error, never a new fill here.
-            if let Ok(track) = retag(cached.into_tagged()?, tags).await {
-                let _ = store_audio(env, job, &bucket, &key, track, usage).await;
+            let skipped = cached.has_tags(&tags.fingerprint());
+            worker::console_log!(
+                "{}",
+                serde_json::json!({
+                    "event": "retag",
+                    "outcome": if skipped { "skipped" } else { "rewritten" },
+                })
+            );
+            if !skipped {
+                // The tagger reads from R2. The old object survives a failed rewrite, and either
+                // version can serve the job. A vanished object is an error, never a new fill here.
+                if let Ok(track) = retag(cached.into_tagged()?, tags).await {
+                    let _ = store_audio(env, job, &bucket, &key, track, usage).await;
+                }
+                cached = read_track(&bucket, &key, job.quality, usage)
+                    .await?
+                    .ok_or_else(|| SourceError::retryable("storage_error"))?;
             }
-            cached = read_track(&bucket, &key, job.quality, usage)
-                .await?
-                .ok_or_else(|| SourceError::retryable("storage_error"))?;
         }
     }
     // A previous lease's upload can still commit. Its object key must stay distinct.
@@ -277,6 +304,7 @@ async fn store_audio(
     let metadata = HashMap::from([
         ("format-id".to_owned(), track.format_id.to_string()),
         ("tags-complete".to_owned(), track.tags_complete.to_string()),
+        ("tags-fingerprint".to_owned(), track.tags_fingerprint),
     ]);
     storage::upload_with_metadata(
         bucket,
@@ -349,6 +377,7 @@ async fn read_track(
         tags_complete: metadata
             .get("tags-complete")
             .is_some_and(|value| value == "true"),
+        tags_fingerprint: metadata.get("tags-fingerprint").cloned(),
         object,
         format,
         format_id,
@@ -409,6 +438,25 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_complete_tags_are_not_rewritten() {
+        let fresh = Tags {
+            title: Some("Song".to_owned()),
+            ..Tags::default()
+        }
+        .fingerprint();
+        let changed = Tags {
+            title: Some("Song (Remaster)".to_owned()),
+            ..Tags::default()
+        }
+        .fingerprint();
+        assert!(has_tags(true, Some(&fresh), &fresh));
+        assert!(!has_tags(true, Some(&changed), &fresh));
+        // Files stored before the fingerprint existed, and incomplete files, are rewritten.
+        assert!(!has_tags(true, None, &fresh));
+        assert!(!has_tags(false, Some(&fresh), &fresh));
+    }
+
+    #[test]
     fn refresh_replaces_tags_using_only_cached_audio() {
         for (format, format_id, bytes) in [
             (
@@ -428,6 +476,7 @@ mod tests {
                     format,
                     format_id,
                     tags_complete: false,
+                    tags_fingerprint: String::new(),
                 };
                 let tags = Tags {
                     title: Some(title.to_owned()),

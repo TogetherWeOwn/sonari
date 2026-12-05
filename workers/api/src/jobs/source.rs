@@ -61,6 +61,8 @@ pub(crate) struct TaggedTrack {
     pub format: Format,
     pub format_id: u8,
     pub tags_complete: bool,
+    /// Digest of the tags written into `body`. Stored with the retained file.
+    pub tags_fingerprint: String,
 }
 
 impl TaggedTrack {
@@ -71,6 +73,7 @@ impl TaggedTrack {
         tags_complete: bool,
         stream_error: &'static str,
     ) -> Result<Self, SourceError> {
+        let tags_fingerprint = tags.fingerprint();
         let source = body
             .map(|chunk| chunk.map_err(|_| worker::Error::RustError("audio read failed".into())));
         let (format, body) = download::start(source, tags)
@@ -84,6 +87,7 @@ impl TaggedTrack {
             format,
             format_id,
             tags_complete,
+            tags_fingerprint,
         })
     }
 }

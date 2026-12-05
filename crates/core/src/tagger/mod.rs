@@ -25,6 +25,8 @@ mod id3;
 
 use std::fmt;
 
+use sha2::{Digest, Sha256};
+
 /// Metadata written into the file. Empty or missing fields are skipped.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tags {
@@ -61,6 +63,13 @@ pub struct Picture {
     pub data: Vec<u8>,
 }
 
+impl Picture {
+    /// The writers skip a cover that is empty or too large for a FLAC picture block.
+    fn is_writable(&self) -> bool {
+        !self.data.is_empty() && self.data.len() <= MAX_PICTURE_BYTES
+    }
+}
+
 impl fmt::Debug for Picture {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -71,6 +80,10 @@ impl fmt::Debug for Picture {
         )
     }
 }
+
+/// Version of the bytes the writers produce for a given tag set. Bump it with any change to
+/// the golden tagged files so retained audio is rewritten once with the new output.
+pub const TAGGER_REVISION: u32 = 1;
 
 /// Largest cover that fits a FLAC PICTURE block (24-bit length) with room for its header.
 pub const MAX_PICTURE_BYTES: usize = (1 << 24) - 1 - 1024;
@@ -140,7 +153,7 @@ impl Tagger {
         if tags
             .cover
             .as_ref()
-            .is_some_and(|cover| cover.data.is_empty() || cover.data.len() > MAX_PICTURE_BYTES)
+            .is_some_and(|cover| !cover.is_writable())
         {
             tags.cover = None;
         }
@@ -291,6 +304,35 @@ impl Tags {
         );
         fields.extend(Self::names(&self.composers).map(|name| (Field::Composer, name.to_owned())));
         fields
+    }
+
+    /// Stable digest of everything the writers emit for these tags: the normalised text
+    /// fields, each artist name, the cover and [`TAGGER_REVISION`]. Two tag sets with the same
+    /// fingerprint produce identical bytes, so a stored file can be kept instead of rewritten.
+    pub fn fingerprint(&self) -> String {
+        let mut hash = Sha256::new();
+        let mut part = |bytes: &[u8]| {
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        };
+        part(&TAGGER_REVISION.to_be_bytes());
+        for (field, value) in self.fields() {
+            part(format!("{field:?}").as_bytes());
+            part(value.as_bytes());
+        }
+        part(b"artists");
+        for name in self.artist_names() {
+            part(name.as_bytes());
+        }
+        part(b"cover");
+        if let Some(cover) = self.cover.as_ref().filter(|cover| cover.is_writable()) {
+            part(cover.mime.as_bytes());
+            part(&cover.data);
+        }
+        hash.finalize()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn artist_names(&self) -> Vec<&str> {
