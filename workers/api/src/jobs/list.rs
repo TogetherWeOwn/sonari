@@ -240,6 +240,14 @@ pub(super) async fn read(
         options,
         items: BTreeMap::new(),
     };
+    visit_jobs(storage, |job| page.consider(job)).await?;
+    Ok(page.finish())
+}
+
+pub(super) async fn visit_jobs(
+    storage: &Storage,
+    mut visit: impl FnMut(Job) -> worker::Result<()>,
+) -> worker::Result<()> {
     // Job keys are UUIDs. Scan the retained records in bounded batches so existing jobs
     // appear on their first request and writes stay on the original job records.
     let mut start = ledger::JOB_PREFIX.to_owned();
@@ -256,7 +264,7 @@ pub(super) async fn read(
             let key = key?;
             let job = serde_wasm_bindgen::from_value(records.get(&key))
                 .map_err(|_| Error::RustError("invalid job ledger record".to_owned()))?;
-            page.consider(job)?;
+            visit(job)?;
             // start is inclusive. Appending a byte advances past this fixed-length key.
             start = format!(
                 "{}!",
@@ -268,7 +276,7 @@ pub(super) async fn read(
             break;
         }
     }
-    Ok(page.finish())
+    Ok(())
 }
 
 pub(crate) async fn handle(

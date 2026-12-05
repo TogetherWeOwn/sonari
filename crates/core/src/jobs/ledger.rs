@@ -163,6 +163,9 @@ pub struct Job {
     /// After cancellation, write to a fresh prefix while the old prefix is swept.
     #[serde(default)]
     pub output_id: Option<String>,
+    /// Keep a job readable until its newest idempotency record expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_until: Option<u64>,
     /// Last ledger activity; reconciliation resends work for jobs that stall.
     pub touched_at: u64,
     pub finished_at: Option<u64>,
@@ -262,6 +265,7 @@ impl Job {
             created_at: now,
             retry_started_at: None,
             output_id: None,
+            replay_until: None,
             touched_at: now,
             finished_at: None,
             cancelled: false,
