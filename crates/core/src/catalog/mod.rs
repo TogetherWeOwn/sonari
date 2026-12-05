@@ -428,12 +428,24 @@ fn track_with_album(track: &Track, parent: Option<&Album>) -> Value {
     })
 }
 
-fn replaygain(track: &Track) -> Value {
+/// `(track gain, track peak)`, preferring `audio_info` over the quality block.
+fn replaygain_values(track: &Track) -> (Option<f64>, Option<f64>) {
     let sources = [track.audio_info.as_ref(), Some(&track.quality)];
-    json!({
-        "track_gain": sources.iter().flatten().find_map(|value| value.replaygain_track_gain),
-        "track_peak": sources.iter().flatten().find_map(|value| value.replaygain_track_peak),
-    })
+    (
+        sources
+            .iter()
+            .flatten()
+            .find_map(|value| value.replaygain_track_gain),
+        sources
+            .iter()
+            .flatten()
+            .find_map(|value| value.replaygain_track_peak),
+    )
+}
+
+fn replaygain(track: &Track) -> Value {
+    let (track_gain, track_peak) = replaygain_values(track);
+    json!({ "track_gain": track_gain, "track_peak": track_peak })
 }
 
 pub fn artist(artist: &Artist) -> Value {

@@ -26,7 +26,7 @@ mod id3;
 use std::fmt;
 
 /// Metadata written into the file. Empty or missing fields are skipped.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tags {
     pub title: Option<String>,
     /// Track artists, main first. Written as one joined display artist plus each name.
@@ -45,6 +45,12 @@ pub struct Tags {
     pub disc_total: Option<u32>,
     /// Release date as `YYYY-MM-DD` (or any prefix of it).
     pub date: Option<String>,
+    /// Classical work the track belongs to.
+    pub work: Option<String>,
+    /// ReplayGain track gain in dB. Written as `-5.93 dB`; non-finite values are skipped.
+    pub replaygain_track_gain: Option<f64>,
+    /// ReplayGain track peak as a linear sample value. Written with six decimals.
+    pub replaygain_track_peak: Option<f64>,
     pub cover: Option<Picture>,
 }
 
@@ -259,6 +265,21 @@ impl Tags {
         text(Field::TrackTotal, number(self.track_total).as_ref());
         text(Field::DiscNumber, number(self.disc_number).as_ref());
         text(Field::DiscTotal, number(self.disc_total).as_ref());
+        text(Field::Work, self.work.as_ref());
+        let finite = |value: Option<f64>| value.filter(|value| value.is_finite());
+        text(
+            Field::ReplayGainTrackGain,
+            finite(self.replaygain_track_gain)
+                .map(|gain| format!("{gain:.2} dB"))
+                .as_ref(),
+        );
+        text(
+            Field::ReplayGainTrackPeak,
+            finite(self.replaygain_track_peak)
+                .filter(|peak| *peak >= 0.0)
+                .map(|peak| format!("{peak:.6}"))
+                .as_ref(),
+        );
         fields.extend(Self::names(&self.composers).map(|name| (Field::Composer, name.to_owned())));
         fields
     }
@@ -291,6 +312,9 @@ enum Field {
     TrackTotal,
     DiscNumber,
     DiscTotal,
+    Work,
+    ReplayGainTrackGain,
+    ReplayGainTrackPeak,
 }
 
 /// Width and height of a JPEG or PNG, when the header says.

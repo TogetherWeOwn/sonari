@@ -279,6 +279,7 @@ fn tag(tags: &Tags) -> Vec<u8> {
         (b"TCOP", Field::Copyright),
         (b"TCON", Field::Genre),
         (b"TDRC", Field::Date),
+        (b"TIT1", Field::Work),
     ] {
         if let Some(value) = value(field) {
             frame(&mut frames, id, &text(value));
@@ -302,6 +303,8 @@ fn tag(tags: &Tags) -> Vec<u8> {
         (Field::Isrc, "ISRC"),
         (Field::Upc, "UPC"),
         (Field::Upc, "BARCODE"),
+        (Field::ReplayGainTrackGain, "REPLAYGAIN_TRACK_GAIN"),
+        (Field::ReplayGainTrackPeak, "REPLAYGAIN_TRACK_PEAK"),
     ] {
         if let Some(value) = value(field) {
             frame(&mut frames, b"TXXX", &user_text(description, &[value]));

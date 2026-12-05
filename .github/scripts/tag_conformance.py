@@ -21,6 +21,9 @@ ARTISTS = ["Björk", "אור"]
 COMPOSERS = ["Zoë", "يوسف", "李"]
 ISRC = "XYABC2600001"
 UPC = "0123456789012"
+WORK = "Fixture Suite No. 1"
+REPLAYGAIN_GAIN = "-5.93 dB"
+REPLAYGAIN_PEAK = "0.987654"
 
 
 def run(*args):
@@ -81,6 +84,8 @@ def check_flac(path, source, cover):
         "isrc": [ISRC], "upc": [UPC], "barcode": [UPC], "label": ["Fixture Records"],
         "copyright": ["© 2026 Fixture Records"], "genre": ["Jazz"], "date": ["2026-01-02"],
         "tracknumber": ["2"], "tracktotal": ["2"], "discnumber": ["2"], "disctotal": ["2"],
+        "work": [WORK], "replaygain_track_gain": [REPLAYGAIN_GAIN],
+        "replaygain_track_peak": [REPLAYGAIN_PEAK],
     }, tags.tags
     if cover:
         picture, = tags.pictures
@@ -107,7 +112,9 @@ def check_mp3(path, source, frames, cover):
         "TALB": ["Fixtüre Album"], "TPE2": ["Björk"], "TCOM": COMPOSERS,
         "TSRC": [ISRC], "TXXX:ISRC": [ISRC], "TXXX:UPC": [UPC], "TXXX:BARCODE": [UPC],
         "TPUB": ["Fixture Records"], "TCOP": ["© 2026 Fixture Records"], "TCON": ["Jazz"],
-        "TRCK": ["2/2"], "TPOS": ["2/2"], "TDRC": ["2026-01-02"],
+        "TRCK": ["2/2"], "TPOS": ["2/2"], "TDRC": ["2026-01-02"], "TIT1": [WORK],
+        "TXXX:REPLAYGAIN_TRACK_GAIN": [REPLAYGAIN_GAIN],
+        "TXXX:REPLAYGAIN_TRACK_PEAK": [REPLAYGAIN_PEAK],
     }
     assert {key: list(map(str, frame.text)) for key, frame in tags.items()
             if frame.FrameID != "APIC"} == expected, tags.pprint()
