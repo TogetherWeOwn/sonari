@@ -9,11 +9,12 @@ use catalog_core::catalog::matching::{rank, same_upc, upc, Credit, Identity, Mat
 use catalog_core::catalog::Resource;
 use catalog_core::resolve::Kind;
 use serde_json::{json, Value};
-use worker::{Env, Url};
+use worker::Url;
 
+use crate::live_catalog::Client;
 use crate::meta::isrc;
 use crate::routes::{cache_key, Call, Query};
-use crate::{catalog, ApiError};
+use crate::ApiError;
 
 const MAX_TERM: usize = 128;
 const STRONG_MATCH: u64 = 98;
@@ -118,20 +119,20 @@ impl Lookup {
         cache_key(url, "match/v2", &args)
     }
 
-    pub(crate) async fn find(&self, env: &Env) -> Result<Value, ApiError> {
+    pub(crate) async fn find(&self, client: &Client<'_>) -> Result<Value, ApiError> {
         let mut items = match &self.mode {
             Mode::Isrc(code) => {
-                let mut items = tracks(env, code, 50).await?;
+                let mut items = tracks(client, code, 50).await?;
                 items.retain(|item| item["isrc"].as_str() == Some(code.as_str()));
                 rank(&mut items, Identity::Isrc, self.preferences);
                 items
             }
             Mode::Upc(code) => {
-                let mut items = album_tracks(env, code).await?;
+                let mut items = album_tracks(client, code).await?;
                 rank(&mut items, Identity::Upc, self.preferences);
                 items
             }
-            Mode::Credit(credit) => credit_tracks(env, credit, self.preferences).await?,
+            Mode::Credit(credit) => credit_tracks(client, credit, self.preferences).await?,
         };
         items.truncate(self.limit as usize);
         Ok(json!({ "items": items }))
@@ -139,12 +140,12 @@ impl Lookup {
 }
 
 async fn credit_tracks(
-    env: &Env,
+    client: &Client<'_>,
     credit: &Credit,
     preferences: Preferences,
 ) -> Result<Vec<Value>, ApiError> {
     let identity = Identity::Credit(credit);
-    let mut candidates = tracks(env, &credit.search_term(), 50).await?;
+    let mut candidates = tracks(client, &credit.search_term(), 50).await?;
     rank(&mut candidates, identity, preferences);
     if candidates
         .first()
@@ -156,7 +157,7 @@ async fn credit_tracks(
     }
     // A broad search can omit the requested recording from its first page. Try one
     // alternate term and retain the original pool if the second search fails.
-    match tracks(env, &credit.fallback_term(), 50).await {
+    match tracks(client, &credit.fallback_term(), 50).await {
         Ok(fallback) => {
             let mut ids: HashSet<_> = candidates
                 .iter()
@@ -185,19 +186,19 @@ fn items(value: Value) -> Vec<Value> {
     }
 }
 
-async fn tracks(env: &Env, term: &str, limit: u32) -> Result<Vec<Value>, ApiError> {
+async fn tracks(client: &Client<'_>, term: &str, limit: u32) -> Result<Vec<Value>, ApiError> {
     let mut call = Call::new("track/search", Resource::Match(Match::Tracks), 0);
     call.arg("query", term);
     call.arg("limit", limit.to_string());
-    Ok(items(catalog(env, &call).await?))
+    Ok(items(client.get(&call).await?))
 }
 
 /// The store's album IDs are not always the UPC, so find the album by UPC first.
-async fn album_tracks(env: &Env, code: &str) -> Result<Vec<Value>, ApiError> {
+async fn album_tracks(client: &Client<'_>, code: &str) -> Result<Vec<Value>, ApiError> {
     let mut search = Call::new("album/search", Resource::Search(Kind::Album), 0);
     search.arg("query", code);
     search.arg("limit", "10");
-    let album_id = items(catalog(env, &search).await?)
+    let album_id = items(client.get(&search).await?)
         .into_iter()
         .find(|album| {
             album["upc"]
@@ -210,7 +211,7 @@ async fn album_tracks(env: &Env, code: &str) -> Result<Vec<Value>, ApiError> {
     };
     let mut album = Call::new("album/get", Resource::Match(Match::Album), 0);
     album.id("album_id", &album_id)?;
-    match catalog(env, &album).await {
+    match client.get(&album).await {
         Ok(value) => Ok(items(value)),
         // A search hit for a release that is gone means no match, not a missing route.
         Err(error) if error.status == 404 => Ok(Vec::new()),
