@@ -22,7 +22,8 @@ LAUNCH_ALERT_PATHS = {
     "docs/launch-alerts.md",
     ".github/scripts/tests/test_launch_alerts.py",
 }
-RELEASE_WORKFLOW_PATHS = {
+CI_WORKFLOW_PATHS = {
+    ".github/dependabot.yml",
     ".github/workflows/ci.yml",
     ".github/scripts/ci_live_checks.py",
     ".github/scripts/release_key_policies.py",
@@ -58,7 +59,7 @@ def needs_live_checks(before, head):
 
     # Reviewed fixture, dependency, audit and release workflow changes can opt
     # out on a single squash commit while retaining the offline checks.
-    if ".github/workflows/ci.yml" in changed and changed <= RELEASE_WORKFLOW_PATHS:
+    if ".github/workflows/ci.yml" in changed and changed <= CI_WORKFLOW_PATHS:
         prefix = "ci: "
     elif ".github/scripts/load_test.py" in changed and changed <= FIXTURE_LOAD_PATHS:
         prefix = "test: "

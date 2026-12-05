@@ -72,6 +72,7 @@ class LiveChecksTest(unittest.TestCase):
         marker = "ci: pin reviewed release [skip live qobuz]"
         for changes, history, subject, expected in (
             (paths, "head base", marker, False),
+            (paths + ".github/dependabot.yml\0", "head base", marker, False),
             (paths, "head base", "ci: pin reviewed release", True),
             (paths, "head parent", marker, True),
             (paths + "workers/api/src/lib.rs\0", "head base", marker, True),
