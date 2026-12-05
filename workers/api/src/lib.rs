@@ -128,11 +128,16 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         Err(error) => (error.response(&log.request_id)?, Some(error.code())),
     };
     if response.status_code() == 405 {
-        response.headers_mut().set("Allow", route.method())?;
+        response
+            .headers_mut()
+            .set("Allow", &route.methods().join(", "))?;
     }
-    response
-        .headers_mut()
-        .set("Cache-Control", "private, no-store")?;
+    let cache_control = if matches!(route, Route::JobFile(..)) {
+        "private, no-store, no-transform"
+    } else {
+        "private, no-store"
+    };
+    response.headers_mut().set("Cache-Control", cache_control)?;
     response
         .headers_mut()
         .set("X-Request-Id", &log.request_id)?;
@@ -189,7 +194,7 @@ async fn handle(
         return Err(ApiError::NOT_FOUND);
     }
     // The raw method: workers-rs reads unknown extension methods as GET.
-    if req.inner().method() != route.method() {
+    if !route.methods().contains(&req.inner().method().as_str()) {
         return Err(ApiError::METHOD_NOT_ALLOWED);
     }
     // Only routed requests spend the key's request budget.
@@ -823,7 +828,7 @@ mod tests {
     fn key_self_authenticates_before_usage_reads() {
         let route = Route::from_path("/v1/keys/self");
         assert_eq!(route.name(), "/v1/keys/self");
-        assert_eq!(route.method(), "GET");
+        assert_eq!(route.methods(), ["GET"]);
         let key = Some("Bearer service-key");
         let revoked = policies(true);
         // A legacy reader entry must not re-enable a revoked service key.
@@ -860,7 +865,7 @@ mod tests {
         }
         let summary = Route::from_path("/v1/keys/usage");
         assert_eq!(summary.name(), "/v1/keys/usage");
-        assert_eq!(summary.method(), "GET");
+        assert_eq!(summary.methods(), ["GET"]);
         assert_eq!(
             authorize(key, "owner-key", "", &active, summary.access())
                 .err()

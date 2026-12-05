@@ -400,20 +400,27 @@ fn disposition(track: &Track, track_id: u64, format: Format) -> String {
         (artist, "") => artist.to_owned(),
         (artist, title) => format!("{artist} - {title}"),
     };
-    let name: String = stem
+    let stem = safe_file_stem(&stem);
+    let name = format!("{}.{}", stem.trim(), format.extension());
+    let ascii: String = name
         .chars()
+        .map(|character| if character.is_ascii() { character } else { '_' })
+        .collect();
+    attachment_disposition(&ascii, &name)
+}
+
+pub(crate) fn safe_file_stem(stem: &str) -> String {
+    stem.chars()
         .map(|character| match character {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             character if character.is_control() => '_',
             character => character,
         })
         .take(200)
-        .collect();
-    let name = format!("{}.{}", name.trim(), format.extension());
-    let ascii: String = name
-        .chars()
-        .map(|character| if character.is_ascii() { character } else { '_' })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn attachment_disposition(ascii: &str, name: &str) -> String {
     let encoded: String = name
         .bytes()
         .map(|byte| match byte {
