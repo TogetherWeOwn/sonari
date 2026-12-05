@@ -159,6 +159,8 @@ pub(crate) enum Command {
     },
     Assets {
         id: String,
+        #[serde(default)]
+        retry_started_at: Option<u64>,
         results: Vec<std::result::Result<StoredFile, String>>,
         usage: R2Usage,
         #[serde(default)]
@@ -516,13 +518,16 @@ impl DurableObject for JobLedger {
             }
             Command::Assets {
                 id,
+                retry_started_at,
                 results,
                 usage,
                 key_traffic,
             } => {
                 add_usage(&storage, usage, key_traffic, now).await?;
                 let notify = update(&storage, &id, false, |meta, job| {
-                    meta.complete_assets(job, results, now)
+                    // A late completion may refer to a cancelled job's old output prefix.
+                    job.retry_started_at == retry_started_at
+                        && meta.complete_assets(job, results, now)
                 })
                 .await?;
                 Response::from_json(&Notify { notify })

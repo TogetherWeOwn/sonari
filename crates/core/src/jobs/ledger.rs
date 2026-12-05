@@ -614,7 +614,7 @@ impl Meta {
         Admission::Admitted
     }
 
-    /// Reopen only unsuccessful tracks and reserve the key's slot in the same transition.
+    /// Reserve the key's slot and reopen work. Cancellation removed every output.
     pub fn retry(
         &mut self,
         job: &mut Job,
@@ -633,7 +633,9 @@ impl Meta {
             .tracks
             .iter()
             .enumerate()
-            .filter_map(|(index, track)| (track.state == TaskState::Failed).then_some(index))
+            .filter_map(|(index, track)| {
+                (job.cancelled || track.state == TaskState::Failed).then_some(index)
+            })
             .collect();
         if tracks.is_empty() {
             return Retry::NotRetryable;
@@ -643,6 +645,10 @@ impl Meta {
         }
         if job.cancelled {
             job.output_id = Some(output_id);
+            for asset in &mut job.assets {
+                asset.state = TaskState::Queued;
+                asset.error = None;
+            }
         }
         for &index in &tracks {
             let track = &mut job.tracks[index];
@@ -1163,20 +1169,24 @@ mod tests {
 
     #[test]
     fn cancelled_retry_isolated_from_cleanup_and_old_lease() {
-        let mut job = job("cancelled", 2, false);
+        let mut job = job("cancelled", 2, true);
         let mut meta = Meta::default();
         assert_eq!(meta.admit(&job, 1, 0), Admission::Admitted);
         let done = go(&mut meta, &mut job, 0, 0);
         meta.complete(&mut job, 0, done, stored("01-01.flac"), 1);
+        meta.complete_assets(&mut job, cover(), 1);
+        assert_eq!(job.files().count(), 2);
         let cancelled = go(&mut meta, &mut job, 1, 2_000);
         meta.cancel(&mut job, 2_001);
         assert_eq!(job.files().count(), 0);
 
         assert_eq!(
             meta.retry(&mut job, 1, "fresh".into(), 2_002),
-            Retry::Started(vec![1])
+            Retry::Started(vec![0, 1])
         );
         assert_eq!(job.output_id(), "fresh");
+        assert_eq!(job.count(TaskState::Queued), 2);
+        assert_eq!(job.assets[0].state, TaskState::Queued);
         assert!(meta.cleanup.contains_key("cancelled"));
         assert!(!meta.cleanup.contains_key(job.output_id()));
         assert_eq!(meta.acquire(&mut job, 1, 1, 4_000), Acquire::Wait);
@@ -1185,12 +1195,19 @@ mod tests {
         assert_eq!(job.files().count(), 0);
         let new = go(&mut meta, &mut job, 1, 4_002);
         meta.complete(&mut job, 1, new, stored("01-02.flac"), 4_003);
+        let new = go(&mut meta, &mut job, 0, 6_002);
+        assert!(
+            !meta
+                .complete(&mut job, 0, new, stored("01-01.flac"), 6_003)
+                .notify
+        );
+        assert!(meta.complete_assets(&mut job, cover(), 6_004));
         assert_eq!(job.status(), JobStatus::Done);
         assert_eq!(
             job.files()
                 .map(|file| file.name.as_str())
                 .collect::<Vec<_>>(),
-            ["01-02.flac"]
+            ["01-01.flac", "01-02.flac", "cover.jpg"]
         );
     }
 
