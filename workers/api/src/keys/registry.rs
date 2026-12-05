@@ -179,15 +179,6 @@ pub(crate) fn valid_id(id: &str) -> bool {
         && unhex32(id).is_some()
 }
 
-pub(crate) fn could_be_owner(key: &str) -> bool {
-    // The deployment secret can change during an overlap. The retired bootstrap
-    // credential may then be recognizable only by its registry entry.
-    (32..=256).contains(&key.len())
-        && key
-            .bytes()
-            .all(|byte| matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
-}
-
 pub(crate) fn key_id(hash: &[u8; 32]) -> String {
     // IDs are safe to return in inventory and differ from the credential hash stored on jobs.
     hex(&Sha256::digest(hash))
@@ -654,7 +645,7 @@ mod tests {
         let (_, retry) = registry.rotation_retry("old", 9).unwrap();
         let (id, key) = minted_owner(&retry.seed, "test-token");
         assert!(valid_id(&id));
-        assert!(could_be_owner(&key));
+        assert!(key.starts_with(PREFIX));
         assert_eq!(minted_owner(&retry.seed, "test-token"), (id, key.clone()));
         assert_ne!(minted_owner(&retry.seed, "another-token").1, key);
         assert!(registry.rotation_retry("new", 9).is_none());

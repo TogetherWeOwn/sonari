@@ -301,10 +301,8 @@ async fn authenticate(
     let hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
     let configured = configured_grant(env, &hash, access)?;
     if configured.is_none() {
-        if !registry::could_be_owner(key) {
-            return Err(denial(access));
-        }
-        // Bound registry traffic from unknown credentials before querying the registry.
+        // A retiring bootstrap credential may only be known to the registry after
+        // the deployment secret changes. Bound unrecognized credentials before lookup.
         let ip = req
             .headers()
             .get("CF-Connecting-IP")
