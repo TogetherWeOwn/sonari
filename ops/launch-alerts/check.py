@@ -105,7 +105,9 @@ class Target:
         if not zone or not re.fullmatch(r"[a-f0-9]{32}", zone):
             raise Unavailable("invalid_zone_id")
         route, = config["routes"]
-        consumer, = config["queues"]["consumers"]
+        # The monitor watches the transfer queue; the copy queue shares its dead letter queue.
+        jobs, = (p["queue"] for p in config["queues"]["producers"] if p["binding"] == "JOBS")
+        consumer, = (c for c in config["queues"]["consumers"] if c["queue"] == jobs)
         if not route["custom_domain"] or config["workers_dev"]:
             raise Unavailable("invalid_production_route")
         return cls(route["pattern"], config["name"], consumer["queue"], consumer["dead_letter_queue"], zone)

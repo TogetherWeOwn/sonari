@@ -557,6 +557,10 @@ pub struct Lease {
     recover_only: bool,
     #[serde(default)]
     discarded: bool,
+    /// Serves a track from retained audio. It makes no upstream request, so it takes no
+    /// account transfer slot and does not advance the transfer start interval.
+    #[serde(default)]
+    copy: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -825,11 +829,34 @@ impl Meta {
             .find(|lease| lease.job == job && lease.track == track && lease.until > now)
     }
 
+    /// Account-wide transfer slots in use. Copies from retained audio do not hold one.
+    fn transfers_in_flight(&self) -> usize {
+        self.leases.iter().filter(|lease| !lease.copy).count()
+    }
+
     pub fn acquire(
         &mut self,
         job: &mut Job,
         index: usize,
         max_concurrency: u32,
+        now: u64,
+    ) -> Acquire {
+        self.acquire_as(job, index, max_concurrency, false, now)
+    }
+
+    /// Lease a track that the caller serves from retained audio. The lease is per track, so
+    /// duplicate deliveries still wait, but it is outside the account transfer cap and the
+    /// transfer start interval: the caller must never open an upstream transfer under it.
+    pub fn acquire_copy(&mut self, job: &mut Job, index: usize, now: u64) -> Acquire {
+        self.acquire_as(job, index, 1, true, now)
+    }
+
+    fn acquire_as(
+        &mut self,
+        job: &mut Job,
+        index: usize,
+        max_concurrency: u32,
+        copy: bool,
         now: u64,
     ) -> Acquire {
         self.leases.retain(|lease| lease.until > now);
@@ -842,16 +869,20 @@ impl Meta {
         if task.retry_at > now {
             return Acquire::Later(seconds_until(task.retry_at, now));
         }
-        let audio_key = track_cache_key(&task.track_id, job.quality);
+        // A copy reads an object that already exists, so it neither waits for nor blocks a
+        // fill of the same audio.
+        let audio_key = track_cache_key(&task.track_id, job.quality).filter(|_| !copy);
         let held = self.leases.iter().any(|lease| {
             (lease.job == job.id && lease.track == index)
                 || (audio_key.is_some() && lease.audio_key == audio_key)
         });
-        if held || self.leases.len() >= max_concurrency.max(1) as usize {
+        if held || (!copy && self.transfers_in_flight() >= max_concurrency.max(1) as usize) {
             return Acquire::Wait;
         }
-        if let Some(seconds) = self.transfer_retry_after(now) {
-            return Acquire::Later(seconds);
+        if !copy {
+            if let Some(seconds) = self.transfer_retry_after(now) {
+                return Acquire::Later(seconds);
+            }
         }
         let recover = !can_attempt(task.attempts, job.retries_used, job.max_retries);
         if recover && task.upload.is_none() {
@@ -865,7 +896,9 @@ impl Meta {
         }
         task.state = TaskState::Running;
         job.touched_at = now;
-        self.next_transfer_at = now + TRANSFER_INTERVAL_MS;
+        if !copy {
+            self.next_transfer_at = now + TRANSFER_INTERVAL_MS;
+        }
         self.next_token += 1;
         let token = self.next_token;
         self.leases.push(Lease {
@@ -876,6 +909,7 @@ impl Meta {
             audio_key,
             recover_only: recover,
             discarded: false,
+            copy,
         });
         if recover {
             Acquire::Recover { token }
@@ -929,7 +963,9 @@ impl Meta {
     /// the cap and start interval with job transfers and expire after [`LEASE_MS`] if never released.
     pub fn acquire_direct(&mut self, max_concurrency: u32, now: u64) -> Option<u64> {
         self.leases.retain(|lease| lease.until > now);
-        if now < self.next_transfer_at || self.leases.len() >= max_concurrency.max(1) as usize {
+        if now < self.next_transfer_at
+            || self.transfers_in_flight() >= max_concurrency.max(1) as usize
+        {
             return None;
         }
         self.next_token += 1;
@@ -943,6 +979,7 @@ impl Meta {
             audio_key: None,
             recover_only: false,
             discarded: false,
+            copy: false,
         });
         Some(token)
     }
@@ -1686,6 +1723,72 @@ mod tests {
         );
         assert_eq!(meta.in_flight(), 2);
         assert_eq!(album.status(), JobStatus::Running);
+    }
+
+    fn copy_go(meta: &mut Meta, job: &mut Job, index: usize, now: u64) -> u64 {
+        match meta.acquire_copy(job, index, now) {
+            Acquire::Go { token } => token,
+            other => panic!("expected a copy lease, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn copies_from_retained_audio_bypass_the_transfer_cap_and_pacing() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 4, false);
+        meta.admit(&album, 1, 0);
+        // One transfer holds the only account slot and the start interval.
+        let transfer = go(&mut meta, &mut album, 0, 0);
+        assert_eq!(meta.acquire(&mut album, 1, 1, 100), Acquire::Wait);
+        // Copies need neither: they run beside it and hold no account slot.
+        let first = copy_go(&mut meta, &mut album, 1, 100);
+        let second = copy_go(&mut meta, &mut album, 2, 101);
+        assert_eq!(meta.in_flight(), 3);
+        assert_eq!(meta.transfers_in_flight(), 1);
+        // A duplicate delivery of a running copy still waits.
+        assert_eq!(meta.acquire_copy(&mut album, 1, 102), Acquire::Wait);
+        // Direct downloads count only transfers against the account cap.
+        assert_eq!(meta.acquire_direct(1, TRANSFER_INTERVAL_MS), None);
+        meta.complete(&mut album, 1, first, stored("01-02.flac"), 150);
+        meta.complete(&mut album, 2, second, stored("01-03.flac"), 151);
+        assert_eq!(meta.in_flight(), 1);
+        assert_eq!(album.status(), JobStatus::Running);
+        meta.complete(&mut album, 0, transfer, stored("01-01.flac"), 3_000);
+        assert_eq!(meta.in_flight(), 0);
+    }
+
+    #[test]
+    fn copies_do_not_advance_the_transfer_start_interval() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 3, false);
+        meta.admit(&album, 1, 0);
+        let copy = copy_go(&mut meta, &mut album, 0, 0);
+        // The copy neither holds the slot nor delays the next transfer start.
+        let transfer = go(&mut meta, &mut album, 1, 1);
+        meta.complete(&mut album, 0, copy, stored("01-01.flac"), 5);
+        // A real transfer still paces the next one.
+        assert_eq!(meta.acquire(&mut album, 2, 1, 2), Acquire::Wait);
+        meta.complete(&mut album, 1, transfer, stored("01-02.flac"), 3);
+        assert_eq!(
+            meta.acquire(&mut album, 2, 1, 4),
+            Acquire::Later(seconds_until(1 + TRANSFER_INTERVAL_MS, 4))
+        );
+    }
+
+    #[test]
+    fn a_copy_lease_does_not_block_a_transfer_of_the_same_audio() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 1, false);
+        let mut other = job("other", 1, false);
+        other.key = "service".into();
+        meta.admit(&album, 1, 0);
+        meta.admit(&other, 1, 0);
+        copy_go(&mut meta, &mut album, 0, 0);
+        // The other job's identical track is not coalesced onto a copy lease.
+        assert!(matches!(
+            meta.acquire(&mut other, 0, 1, 1),
+            Acquire::Go { .. }
+        ));
     }
 
     #[test]

@@ -221,9 +221,45 @@ fn accepted(job: &Job) -> Result<Response, ApiError> {
         .map_err(|_| ApiError::INTERNAL)
 }
 
-/// Send queue messages in batches of at most 100.
+/// Send queue messages in batches of at most 100. Tracks and cover/booklet downloads go to the
+/// copy queue, which never waits on a transfer; its consumer hands tracks that need a transfer to
+/// the main queue. Without that queue (or when it rejects the batch) everything uses the main one.
 pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
-    let queue = env.queue("JOBS")?;
+    let (light, mut main): (Vec<Task>, Vec<Task>) = tasks
+        .iter()
+        .cloned()
+        .partition(|task| matches!(task, Task::Track { .. } | Task::Assets { .. }));
+    if !light.is_empty() {
+        let routed: Vec<Task> = light
+            .iter()
+            .map(|task| match task {
+                Task::Track { job, track } => Task::Copy {
+                    job: job.clone(),
+                    track: *track,
+                },
+                other => other.clone(),
+            })
+            .collect();
+        if send_to(env, COPY_QUEUE, &routed).await.is_err() {
+            main.extend(light);
+        }
+    }
+    if main.is_empty() && !tasks.is_empty() {
+        return Ok(());
+    }
+    send_to(env, QUEUE, &main).await
+}
+
+/// Queue a track for the transfer consumer, which runs one message at a time.
+pub(crate) async fn send_to_transfers(env: &Env, task: Task) -> worker::Result<()> {
+    send_to(env, QUEUE, &[task]).await
+}
+
+const QUEUE: &str = "JOBS";
+const COPY_QUEUE: &str = "JOBS_COPY";
+
+async fn send_to(env: &Env, binding: &str, tasks: &[Task]) -> worker::Result<()> {
+    let queue = env.queue(binding)?;
     for chunk in tasks.chunks(100) {
         let mut batch = BatchMessageBuilder::new();
         for task in chunk {

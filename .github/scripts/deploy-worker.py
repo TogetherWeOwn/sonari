@@ -51,9 +51,11 @@ def worker_config(stage, key=None):
             config["name"] += f"-{key}-api"
             site = config["name"].removesuffix("-api")
             config["r2_buckets"][0]["bucket_name"] = f"{site}-downloads"
-            config["queues"]["producers"][0]["queue"] = f"{site}-jobs"
-            config["queues"]["consumers"][0].update(queue=f"{site}-jobs", max_concurrency=1)
-            config["queues"]["consumers"][0]["dead_letter_queue"] = f"{site}-jobs-dead"
+            for producer, name in zip(config["queues"]["producers"], ("jobs", "jobs-copy")):
+                producer["queue"] = f"{site}-{name}"
+            for consumer, name in zip(config["queues"]["consumers"], ("jobs", "jobs-copy")):
+                consumer.update(queue=f"{site}-{name}", dead_letter_queue=f"{site}-jobs-dead")
+            config["queues"]["consumers"][0]["max_concurrency"] = 1
             config["vars"]["QOBUZ_MAX_CONCURRENCY"] = "1"
             # Rate limit counters are keyed by this numeric ID, even across scripts.
             digest = hashlib.sha256(site.encode()).digest()
