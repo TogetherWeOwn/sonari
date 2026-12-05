@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use futures_util::lock::Mutex;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use worker::{kv::KvStore, Delay, Env, Method, Request, Response, Storage};
+use worker::{console_error, kv::KvStore, Delay, Env, Method, Request, Response, Storage};
 
 use crate::{credentials, jobs::ledger, now_ms, session};
 
@@ -68,16 +68,22 @@ impl Coordinator {
 }
 
 pub(crate) trait Record: Clone + DeserializeOwned + Serialize {
+    const KV_RETENTION_SECONDS: Option<u64>;
+
     fn generation(&self) -> u64;
 }
 
 pub(crate) struct Shared<T> {
     pub(crate) saved: Option<T>,
+    publication_retry_at: Option<u64>,
 }
 
 impl<T> Default for Shared<T> {
     fn default() -> Self {
-        Self { saved: None }
+        Self {
+            saved: None,
+            publication_retry_at: None,
+        }
     }
 }
 
@@ -107,6 +113,9 @@ impl<T: Record> Shared<T> {
                 return Err(());
             }
         }
+        if self.publication_retry_at.is_some_and(|at| now_ms() >= at) {
+            self.write_saved(kv, key).await;
+        }
         Ok(checkpoint)
     }
 
@@ -116,28 +125,41 @@ impl<T: Record> Shared<T> {
         kv: &KvStore,
         key: &str,
         record: T,
-        ttl: Option<u64>,
         checkpoint: &mut Checkpoint<E>,
     ) -> Result<T, ()> {
-        let json = serde_json::to_string(&record).map_err(|_| ())?;
-        let write = async || {
+        // Record the generation first so a restart can detect stale KV even
+        // if publication fails or the object resets during the write.
+        checkpoint.published_at = record.generation();
+        checkpoint.save(storage).await?;
+        self.saved = Some(record.clone());
+        self.write_saved(kv, key).await;
+        if self.publication_retry_at.is_some() {
+            // KV permits one write per second to a key. Retry publication of
+            // this result without repeating the upstream request.
+            Delay::from(Duration::from_secs(1)).await;
+            self.write_saved(kv, key).await;
+            if self.publication_retry_at.is_some() {
+                console_error!("{}", r#"{"event":"credential_refresh_kv_write_failed"}"#);
+            }
+        }
+        Ok(record)
+    }
+
+    async fn write_saved(&mut self, kv: &KvStore, key: &str) {
+        let Some(record) = &self.saved else {
+            return;
+        };
+        let result = async {
+            let json = serde_json::to_string(record).map_err(|_| ())?;
             let put = kv.put(key, &json).map_err(|_| ())?;
-            let put = match ttl {
+            let put = match T::KV_RETENTION_SECONDS {
                 Some(seconds) => put.expiration_ttl(seconds),
                 None => put,
             };
             put.execute().await.map_err(|_| ())
-        };
-        if write().await.is_err() {
-            // KV permits one write per second to a key. Retry publication of
-            // this result without repeating the upstream request.
-            Delay::from(Duration::from_secs(1)).await;
-            write().await?;
         }
-        checkpoint.published_at = record.generation();
-        self.saved = Some(record.clone());
-        checkpoint.save(storage).await?;
-        Ok(record)
+        .await;
+        self.publication_retry_at = result.err().map(|()| now_ms() + FAILURE_BACKOFF_MS);
     }
 }
 

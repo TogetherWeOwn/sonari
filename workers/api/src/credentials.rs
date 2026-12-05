@@ -54,6 +54,8 @@ pub(crate) struct Record {
 }
 
 impl refresh::Record for Record {
+    const KV_RETENTION_SECONDS: Option<u64> = None;
+
     fn generation(&self) -> u64 {
         self.credentials.fetched_at
     }
@@ -213,7 +215,7 @@ pub(crate) async fn coordinate(
                 recovered_configured,
             };
             shared
-                .publish(storage, &kv, KV_KEY, record, None, &mut checkpoint)
+                .publish(storage, &kv, KV_KEY, record, &mut checkpoint)
                 .await
                 .map(|record| record.credentials)
         }

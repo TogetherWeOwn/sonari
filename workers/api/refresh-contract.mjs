@@ -6,6 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 const { Miniflare, Response } = await import(process.env.MINIFLARE_MODULE ?? "miniflare");
 
@@ -25,6 +26,40 @@ function burst() {
     await promise;
   };
 }
+
+// Let only the coordinator see transient writes fail. The test can still
+// inspect the real KV namespace through Miniflare.
+const ledgerEntry = `
+import { JobLedger as ProductionLedger } from "./index.js";
+export { default } from "./index.js";
+
+export class JobLedger {
+  constructor(state, env) {
+    let remainingFailures = 2;
+    const kv = env.CREDENTIALS;
+    const credentials = new Proxy(kv, {
+      get(target, property) {
+        if (property === "put") {
+          return async (...args) => {
+            if (args[0].startsWith("owner-session-v1-") && remainingFailures > 0) {
+              remainingFailures--;
+              throw new Error("Synthetic KV outage");
+            }
+            return target.put(...args);
+          };
+        }
+        const value = target[property];
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    this.ledger = new ProductionLedger(state, { ...env, CREDENTIALS: credentials });
+  }
+
+  fetch(request) {
+    return this.ledger.fetch(request);
+  }
+}
+`;
 
 test("concurrent upstream 401s share each refresh across isolates", { timeout: 45_000 }, async () => {
   const counts = { version: 0, bundle: 0, login: 0, rejectedApp: 0, rejectedToken: 0 };
@@ -83,14 +118,24 @@ test("concurrent upstream 401s share each refresh across isolates", { timeout: 4
 
   const coordinator = "ledger";
   const storageDir = await mkdtemp(resolve(tmpdir(), "refresh-contract-"));
+  const build = resolve("workers/api/build");
   const options = {
     kvPersist: resolve(storageDir, "kv"),
     durableObjectsPersist: resolve(storageDir, "do"),
-    workers: [coordinator, ...edges, "cold-edge"].map((name) => ({
+    workers: [coordinator, ...edges, "cold-edge", "retry-edge", "expired-edge"].map((name) => ({
       name,
-      modules: true,
-      modulesRules: [{ type: "CompiledWasm", include: ["**/*.wasm"] }],
-      scriptPath: resolve("workers/api/build/index.js"),
+      ...name === coordinator ? {
+        modulesRoot: build,
+        modules: [
+          { type: "ESModule", path: resolve(build, "fixture-ledger.js"), contents: ledgerEntry },
+          { type: "ESModule", path: resolve(build, "index.js") },
+          { type: "CompiledWasm", path: resolve(build, "index_bg.wasm") },
+        ],
+      } : {
+        modules: true,
+        modulesRules: [{ type: "CompiledWasm", include: ["**/*.wasm"] }],
+        scriptPath: resolve(build, "index.js"),
+      },
       compatibilityDate: "2026-03-01",
       outboundService,
       bindings: {
@@ -143,11 +188,19 @@ test("concurrent upstream 401s share each refresh across isolates", { timeout: 4
     const generation = sessions[0].refreshed_at_ms;
     assert.ok(generation > refreshed_at);
     assert.ok(sessions.every((session) => session.active && session.refreshed_at_ms === generation));
+    assert.equal((await kv.get(sessionKey, { type: "json" })).refreshed_at, refreshed_at);
+    const coldSession = await get("cold-edge", "/v1/session/status");
+    assert.equal(coldSession.refreshed_at_ms, generation);
+    await delay(5_100);
+    const retried = await get("retry-edge", "/v1/session/status");
+    assert.equal(retried.refreshed_at_ms, generation);
+    assert.equal((await kv.get(sessionKey, { type: "json" })).refreshed_at, generation);
+    assert.equal(counts.login, 1);
 
     expireLogin = true;
     rejectedSessions = burst();
     const expired = await Promise.all(edges.map((edge) => get(edge, "/v1/session/status", 503)));
-    const cold = await get("cold-edge", "/v1/session/status", 503);
+    const cold = await get("expired-edge", "/v1/session/status", 503);
     assert.equal(counts.rejectedToken, edges.length * 2);
     assert.equal(counts.login, 2);
     assert.equal(counts.version, 1);

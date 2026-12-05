@@ -100,6 +100,8 @@ impl Record {
 }
 
 impl refresh::Record for Record {
+    const KV_RETENTION_SECONDS: Option<u64> = Some(RETENTION_SECONDS);
+
     fn generation(&self) -> u64 {
         self.refreshed_at
     }
@@ -398,14 +400,7 @@ pub(crate) async fn coordinate(
     };
     checkpoint.retry_at = 0;
     shared
-        .publish(
-            storage,
-            &kv,
-            &source.kv_key,
-            record,
-            Some(RETENTION_SECONDS),
-            &mut checkpoint,
-        )
+        .publish(storage, &kv, &source.kv_key, record, &mut checkpoint)
         .await
         .map_err(|_| {
             log_error(
