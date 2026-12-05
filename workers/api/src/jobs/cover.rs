@@ -51,6 +51,7 @@ impl<'a> CoverCache<'a> {
         )
         .await;
         self.usage.add(access.usage);
+        crate::cost::cache(access.outcome == Outcome::Hit);
         console_log!(
             "{}",
             json!({
