@@ -230,7 +230,7 @@ impl Policies {
     }
 
     /// Defaults: the owner key holds `catalog` + `download`, other keys only `catalog`;
-    /// one job in flight; no callback URLs.
+    /// one job in flight unless configured (at most 16); no callback URLs.
     pub fn policy(&self, label: &str) -> KeyPolicy {
         let raw = self.entries.get(label);
         let service = raw.is_some_and(|raw| raw.key_sha256.is_some());
@@ -246,14 +246,13 @@ impl Policies {
         if label != OWNER && (!service || self.download_services() > self.download_service_limit) {
             scopes.retain(|scope| *scope != Scope::Download);
         }
-        let job_cap = if service { 1 } else { MAX_JOBS_CAP };
         KeyPolicy {
             label: label.to_owned(),
             scopes,
             max_jobs_in_flight: raw
                 .and_then(|raw| raw.max_jobs_in_flight)
                 .unwrap_or(1)
-                .min(job_cap),
+                .min(MAX_JOBS_CAP),
             callback_urls: raw
                 .map(|raw| {
                     raw.callback_urls
@@ -381,7 +380,7 @@ mod tests {
         let hash = super::super::hex(&sha(7));
         Policies::parse(Some(&format!(
             r#"{{"service-a": {{"key_sha256": "{hash}", "revoked": {revoked},
-                "scopes": ["catalog", "download"], "max_jobs_in_flight": 1}}}}"#
+                "scopes": ["catalog", "download"], "max_jobs_in_flight": 8}}}}"#
         )))
         .unwrap()
     }
@@ -400,7 +399,7 @@ mod tests {
             Ok("service-a".into())
         );
         assert_eq!(policies.authorize(identity, Access::Owner), Err(403));
-        assert_eq!(policies.policy("service-a").max_jobs_in_flight, 1);
+        assert_eq!(policies.policy("service-a").max_jobs_in_flight, 8);
     }
 
     #[test]
@@ -440,12 +439,13 @@ mod tests {
     }
 
     #[test]
-    fn only_one_download_service_key_with_a_cap_of_one() {
+    fn only_one_download_service_key_and_its_configured_cap() {
         let (a, b) = (super::super::hex(&sha(7)), super::super::hex(&sha(8)));
         let raw = |b_revoked: bool| {
             format!(
                 r#"{{"svc-a": {{"key_sha256": "{a}", "scopes": ["catalog", "download"], "max_jobs_in_flight": 5}},
-                    "svc-b": {{"key_sha256": "{b}", "scopes": ["catalog", "download"], "revoked": {b_revoked}}}}}"#
+                    "svc-b": {{"key_sha256": "{b}", "scopes": ["catalog", "download"], "revoked": {b_revoked},
+                    "max_jobs_in_flight": 100}}}}"#
             )
         };
         let two = Policies::parse(Some(&raw(false))).unwrap();
@@ -456,14 +456,15 @@ mod tests {
         #[cfg(feature = "load-fixtures")]
         {
             let fixtures = Policies::parse_load_fixtures(Some(&raw(false))).unwrap();
-            for label in ["svc-a", "svc-b"] {
+            for (label, cap) in [("svc-a", 5), ("svc-b", 16)] {
                 assert!(fixtures.policy(label).allows(Scope::Download));
-                assert_eq!(fixtures.policy(label).max_jobs_in_flight, 1);
+                assert_eq!(fixtures.policy(label).max_jobs_in_flight, cap);
             }
         }
         let one = Policies::parse(Some(&raw(true))).unwrap();
         assert!(one.policy("svc-a").allows(Scope::Download));
-        assert_eq!(one.policy("svc-a").max_jobs_in_flight, 1);
+        assert_eq!(one.policy("svc-a").max_jobs_in_flight, 5);
+        assert_eq!(one.policy("svc-b").max_jobs_in_flight, 16);
     }
 
     #[test]

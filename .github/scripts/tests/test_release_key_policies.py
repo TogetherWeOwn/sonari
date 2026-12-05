@@ -59,7 +59,7 @@ class ReleaseKeyPoliciesTest(unittest.TestCase):
         expected = guard.expected_keys(policies, OWNER, json.dumps([reader, OWNER, reader]))
         self.assertEqual(expected, {
             "owner": (("catalog", "download"), 16, False),
-            "active": (("catalog", "download"), 1, False),
+            "active": (("catalog", "download"), 16, False),
             "revoked": (("download",), 1, True),
             reader_label: (("catalog",), 0, False),
         })

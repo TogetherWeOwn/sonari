@@ -94,7 +94,7 @@ def expected_keys(policies, owner, raw_readers):
         scopes = ("catalog",) if scopes is None else scopes
         scopes = tuple(sorted(scope for scope in scopes if scope != "download" or download_services <= 1))
         cap = policy.get("max_jobs_in_flight")
-        cap = min(1, 1 if cap is None else cap) if "download" in scopes else 0
+        cap = min(16, 1 if cap is None else cap) if "download" in scopes else 0
         expected[label] = (scopes, cap, policy.get("revoked", False))
     for key in readers:
         if not key:

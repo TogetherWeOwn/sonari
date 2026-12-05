@@ -422,7 +422,7 @@ mod tests {
             json!({
                 "label": "service",
                 "scopes": ["catalog", "download"],
-                "max_jobs_in_flight": 1,
+                "max_jobs_in_flight": 10,
                 "revoked": true,
                 "jobs_in_flight": 1,
                 "requests_today": 7,
