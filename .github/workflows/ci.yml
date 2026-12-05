@@ -6,13 +6,15 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      stage_only:
+        description: Stage this main commit and run live checks without deploying to production
+        type: boolean
+        default: false
       staged_run_id:
-        description: Successful main push run that staged the reviewed Worker package
-        required: true
+        description: Successful push or staging dispatch that staged the reviewed Worker package
         type: string
       deploy_sha:
         description: Reviewed and staged main commit SHA
-        required: true
         type: string
 
 permissions:
@@ -26,7 +28,7 @@ concurrency:
 
 jobs:
   rust:
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && inputs.stage_only)
     name: Rust checks
     runs-on: ubuntu-latest
     concurrency:
@@ -34,10 +36,25 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     outputs:
       worker_artifact: ${{ steps.package.outputs.artifact-id }}
+      live_checks: ${{ steps.live-checks.outputs.enabled }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+      - name: Select live Qobuz checks
+        id: live-checks
+        if: github.ref == 'refs/heads/main'
+        env:
+          BEFORE: ${{ github.event.before }}
+          STAGE_ONLY: ${{ inputs.stage_only }}
+        run: |
+          enabled=true
+          if [[ "$STAGE_ONLY" != true ]]; then
+            enabled=$(python3 .github/scripts/ci_live_checks.py "$BEFORE" "$GITHUB_SHA")
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+          echo "Live Qobuz checks enabled: $enabled"
       - name: No own TLS client (PQC)
         run: python3 .github/scripts/pqc_check.py static
       - name: Test deployment scripts
@@ -60,14 +77,14 @@ jobs:
       - name: Build Worker
         run: cargo +stable build -p catalog-api-worker --release --target wasm32-unknown-unknown --locked
       - name: Package Worker
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.live-checks.outputs.enabled == 'true'
         working-directory: workers/api
         run: |
           cargo +stable install worker-build --version 0.9.0 --locked
           RUSTUP_TOOLCHAIN=stable worker-build --release
       - name: Save Worker package
         id: package
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.live-checks.outputs.enabled == 'true'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: worker-${{ github.sha }}-${{ github.run_attempt }}
@@ -78,7 +95,7 @@ jobs:
 
   staging:
     name: Stage and smoke-test Worker
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && needs.rust.outputs.live_checks == 'true'
     needs: rust
     runs-on: ubuntu-latest
     environment: staging
@@ -115,7 +132,7 @@ jobs:
 
   job-contract:
     name: Verify the job contract on a test site
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && needs.rust.outputs.live_checks == 'true'
     needs: rust
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -154,7 +171,7 @@ jobs:
 
   deploy:
     name: Deploy reviewed Worker to production
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.stage_only
     runs-on: ubuntu-latest
     environment: production
     permissions:
@@ -174,7 +191,8 @@ jobs:
           [[ "$DEPLOY_SHA" == "$GITHUB_SHA" && "$DEPLOY_SHA" == "$REVIEWED_DEPLOY_SHA" && "$STAGED_RUN_ID" =~ ^[0-9]+$ ]]
           attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGED_RUN_ID" |
             jq -er --arg sha "$DEPLOY_SHA" '
-              select(.head_sha == $sha and .head_branch == "main" and .event == "push"
+              select(.head_sha == $sha and .head_branch == "main"
+                and (.event == "push" or .event == "workflow_dispatch")
                 and .path == ".github/workflows/ci.yml" and .conclusion == "success")
               | .run_attempt')
           gh run download "$STAGED_RUN_ID" --name "staged-worker-$DEPLOY_SHA-$attempt" --dir workers/api/build
