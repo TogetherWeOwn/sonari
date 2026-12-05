@@ -4,6 +4,7 @@
 mod audio;
 mod consumer;
 mod cover;
+mod dedupe;
 mod file_range;
 pub(crate) mod ledger;
 pub(crate) mod list;
@@ -95,6 +96,22 @@ pub(crate) async fn create(
     log: &mut crate::RequestLog,
 ) -> Result<Response, ApiError> {
     let body = bounded_body(req, MAX_BODY_BYTES).await?;
+    let key_sha256 = caller.key_sha256();
+    let replay = dedupe::ReplayKey::from_request(req, &key_sha256, &body)?;
+    if let Some(key) = &replay {
+        let existing: Option<Created> = ledger::call(
+            env,
+            &Command::Replay {
+                key: key.clone(),
+                key_sha256: key_sha256.clone(),
+                label: caller.label.clone(),
+            },
+        )
+        .await?;
+        if let Some(existing) = existing {
+            return existing_creation(existing, log);
+        }
+    }
     let request = CreateRequest::parse(&body)?;
     if !can_access_kind(&caller.label, request.kind) {
         return Err(ApiError::FORBIDDEN);
@@ -122,22 +139,24 @@ pub(crate) async fn create(
         plan(request.kind, &metadata, request.track_ids.as_ref())?
     };
     let id = crate::random_id().map_err(|_| ApiError::INTERNAL)?;
-    log.job = Some(id.clone());
     let mut job = Job::new(id.clone(), caller.label.clone(), &request, plan, now_ms());
-    job.key_sha256 = caller.key_sha256();
+    job.key_sha256 = key_sha256;
     let tracks = job.tracks.len();
     let has_assets = !job.assets.is_empty();
-    let created: Created = ledger::call(
+    let keyed = replay.is_some();
+    let created = ledger::call(
         env,
         &Command::Create {
             job: Box::new(job),
             max_jobs_in_flight: policy.max_jobs_in_flight,
+            replay,
         },
     )
     .await?;
-    if !created.admitted {
-        return Err(ApiError::JOBS_IN_FLIGHT_LIMIT);
+    if !matches!(created, Created::New) {
+        return existing_creation(created, log);
     }
+    log.job = Some(id.clone());
     let mut tasks: Vec<Task> = (0..tracks)
         .map(|track| Task::Track {
             job: id.clone(),
@@ -148,14 +167,17 @@ pub(crate) async fn create(
         tasks.push(Task::Assets { job: id.clone() });
     }
     if send(env, &tasks).await.is_err() {
-        let _: Result<Notify, _> = ledger::call(
-            env,
-            &Command::Abandon {
-                id,
-                error: "queue_unavailable".into(),
-            },
-        )
-        .await;
+        // A keyed job keeps its original ID and lets the alarm recover missing deliveries.
+        if !keyed {
+            let _: Result<Notify, _> = ledger::call(
+                env,
+                &Command::Abandon {
+                    id,
+                    error: "queue_unavailable".into(),
+                },
+            )
+            .await;
+        }
         return Err(ApiError::QUEUE_UNAVAILABLE);
     }
     let job = read(env, &id, caller).await?;
@@ -163,6 +185,22 @@ pub(crate) async fn create(
         "{}",
         json!({"event": "job_created", "request_id": log.request_id, "key": caller.label, "job": id, "type": request.kind, "tracks": tracks})
     );
+    accepted(&job)
+}
+
+fn existing_creation(created: Created, log: &mut crate::RequestLog) -> Result<Response, ApiError> {
+    match created {
+        Created::Existing(job) => {
+            log.job = Some(job.id.clone());
+            accepted(&job)
+        }
+        Created::Conflict => Err(ApiError::IDEMPOTENCY_CONFLICT),
+        Created::Busy => Err(ApiError::JOBS_IN_FLIGHT_LIMIT),
+        Created::New => Err(ApiError::INTERNAL),
+    }
+}
+
+fn accepted(job: &Job) -> Result<Response, ApiError> {
     Response::from_json(&job.detail())
         .map(|response| response.with_status(202))
         .map_err(|_| ApiError::INTERNAL)

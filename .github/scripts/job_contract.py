@@ -227,8 +227,9 @@ def fixture(api, key, field, code):
     raise ContractError("match response did not contain the expected identifier")
 
 
-def start(api, key, payload):
-    job, _ = api.request(f"create {payload['type']} job", "/v1/jobs", key, (202,), payload=payload)
+def start(api, key, payload, *, send_headers=None):
+    job, _ = api.request(f"create {payload['type']} job", "/v1/jobs", key, (202,),
+                         payload=payload, send_headers=send_headers)
     require(isinstance(job.get("id"), str) and JOB_ID.fullmatch(job["id"])
             and job.get("type") == payload["type"] and job.get("catalog_id") == payload["id"],
             "job creation returned the wrong identity")
@@ -420,7 +421,7 @@ def verify_job_list(api, owner, key, album, cancelled_id, track):
                        "tracks_failed", "tracks_total", "created_at", "updated_at"}
     items = []
     cursor = None
-    for expected in (track["id"], cancelled_id, album["id"]):
+    for expected in (track["id"], album["id"], cancelled_id):
         query = urlencode({"limit": 1, **({"cursor": cursor} if cursor else {})})
         page, _ = api.request("page through service jobs", f"/v1/jobs?{query}", key, (200,),
                               expect_headers={"Cache-Control": "private, no-store"})
@@ -439,12 +440,12 @@ def verify_job_list(api, owner, key, album, cancelled_id, track):
                 "job listing returned invalid timestamps or quality")
         items.append(item)
         cursor = page["next_cursor"]
-        if expected != album["id"]:
+        if expected != cancelled_id:
             require(isinstance(cursor, str) and cursor, "job listing omitted the next cursor")
         else:
             require(cursor is None, "final job page has a cursor")
 
-    done_track, cancelled, done_album = items
+    done_track, done_album, cancelled = items
     for item, detail in ((done_track, track), (done_album, album)):
         require(item["type"] == detail["type"] and item["catalog_id"] == detail["catalog_id"]
                 and item["status"] == "done" and item["tracks_failed"] == 0
@@ -468,20 +469,30 @@ def run(api, owner, key, receiver, receipt_key, revoke):
     track_request = {"type": "track", "id": track["track_id"], "quality": 6,
                      "callback_url": f"{receiver.base}/callback"}
     album_request = {"type": "album", "id": album["album"]["id"], "quality": 6}
-    album_id = start(api, key, album_request)
+    cancelled_id = cancel_album(api, owner, key, album_request, receiver)
+    # The replacement is admitted before waiting for R2 cleanup or the callback.
+    replay = {"Idempotency-Key": "contract-album"}
+    album_id = start(api, key, album_request, send_headers=replay)
+    require(album_id != cancelled_id, "a cancelled job prevented replacement")
+    require(start(api, key, album_request, send_headers=replay) == album_id,
+            "idempotency retry returned a different job")
+    require(start(api, key, album_request) == album_id, "equivalent active job was admitted twice")
+    api.request("same idempotency key with a different body", "/v1/jobs", key, (409,),
+                payload=track_request, send_headers=replay, error="idempotency_conflict")
+    api.request("invalid job idempotency key", "/v1/jobs", key, (400,), payload=album_request,
+                send_headers={"Idempotency-Key": "invalid,key"}, error="invalid_job_idempotency_key")
     api.request("second job while album runs", "/v1/jobs", key, (429,), payload=track_request,
                 error="jobs_in_flight_limit")
+    verify_cancellation(api, key, receiver, receipt_key, cancelled_id)
     album_job = poll(api, key, album_id)
     require(len(album_job["tracks"]) > 1 and str(album_job.get("upc")).zfill(13) == UPC,
             "album job did not contain the matched release")
     signed_file(api, key, owner, album_job)
+    require(start(api, key, album_request) == album_id, "stored album was admitted twice")
 
     api.request("completed job cannot be cancelled", f"/v1/jobs/{album_id}", key, (409,),
                 method="DELETE", error="job_not_cancellable")
-    cancelled_id = cancel_album(api, owner, key, album_request, receiver)
-    # The replacement is admitted before waiting for R2 cleanup or the callback.
     track_id = start(api, key, track_request)
-    verify_cancellation(api, key, receiver, receipt_key, cancelled_id)
     track_job = poll(api, key, track_id, callback=True)
     require(len(track_job["tracks"]) == 1 and obj(track_job["tracks"][0]).get("isrc") == ISRC,
             "track job did not contain the matched recording")

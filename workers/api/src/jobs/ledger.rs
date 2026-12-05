@@ -1,8 +1,7 @@
 //! One Durable Object instance holds every job, the per-key in-flight index, the account-wide
-//! transfer leases, pending callbacks and daily counters. Each command runs inside the
-//! object's input gate (storage only, no outbound fetch) and writes the job and the shared index
-//! in one `put` batch, so a reset can never leave them half-updated. An alarm reconciles jobs
-//! whose queue messages were lost.
+//! transfer leases, pending callbacks and daily counters. Ledger updates atomically write
+//! the job and shared index. A creation lock covers lookups that await R2 or KV. An alarm
+//! reconciles jobs whose queue messages were lost.
 
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
@@ -19,7 +18,7 @@ use worker::{
     Method, Request, RequestInit, Response, Result, State, Storage,
 };
 
-use super::{consumer::Task, cover, list};
+use super::{consumer::Task, cover, dedupe, list};
 use crate::{cost::Traffic, keys::registry, now_ms, ApiError};
 
 const META: &str = "meta";
@@ -94,6 +93,12 @@ pub(crate) enum Command {
     Create {
         job: Box<Job>,
         max_jobs_in_flight: u32,
+        replay: Option<dedupe::ReplayKey>,
+    },
+    Replay {
+        key: dedupe::ReplayKey,
+        key_sha256: String,
+        label: String,
     },
     Get {
         id: String,
@@ -208,9 +213,12 @@ pub(crate) enum Command {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct Created {
-    pub admitted: bool,
-    pub in_flight: usize,
+#[serde(tag = "result", rename_all = "snake_case")]
+pub(super) enum Created {
+    New,
+    Existing(Box<Job>),
+    Busy,
+    Conflict,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -293,6 +301,7 @@ pub struct JobLedger {
     env: Env,
     cover_fill: Mutex<()>,
     credentials: Mutex<()>,
+    creating: Mutex<()>,
 }
 
 impl DurableObject for JobLedger {
@@ -302,6 +311,7 @@ impl DurableObject for JobLedger {
             env,
             cover_fill: Mutex::new(()),
             credentials: Mutex::new(()),
+            creating: Mutex::new(()),
         }
     }
 
@@ -320,31 +330,24 @@ impl DurableObject for JobLedger {
             Command::Create {
                 job,
                 max_jobs_in_flight,
+                replay,
             } => {
-                let mut meta = meta(&storage).await?;
-                let created = match meta.admit(&job, max_jobs_in_flight, now) {
-                    Admission::Admitted => {
-                        // Schedule recovery before the job exists, so an admitted job can
-                        // never be left without a reconciliation alarm.
-                        arm(&storage, now).await?;
-                        let key = key_usage_key(&utc_day(now), &job.key_sha256);
-                        let mut counts = key_counts(&storage, &key).await?;
-                        counts.jobs_today += 1;
-                        save(&storage, &job, &meta, Some((key, counts))).await?;
-                        Created {
-                            admitted: true,
-                            in_flight: 0,
-                        }
-                    }
-                    Admission::Busy { in_flight } => {
-                        storage.put(META, &meta).await?;
-                        Created {
-                            admitted: false,
-                            in_flight,
-                        }
-                    }
-                };
+                let _guard = self.creating.lock().await;
+                let created = self
+                    .create_job(&storage, *job, max_jobs_in_flight, replay)
+                    .await?;
                 Response::from_json(&created)
+            }
+            Command::Replay {
+                key,
+                key_sha256,
+                label,
+            } => {
+                let _guard = self.creating.lock().await;
+                Response::from_json(
+                    &dedupe::replay(&storage, &self.env, &key, &key_sha256, &label, now_ms())
+                        .await?,
+                )
             }
             Command::Get { id, key_sha256 } => {
                 let job = load(&storage, &id)
@@ -661,6 +664,7 @@ impl DurableObject for JobLedger {
             }
             Command::Report { day } => {
                 let usage: R2Usage = storage.get(&usage_key(&day)).await?.unwrap_or_default();
+                let _guard = self.creating.lock().await;
                 prune(&storage, now).await?;
                 Response::from_json(&usage)
             }
@@ -679,6 +683,56 @@ impl DurableObject for JobLedger {
 }
 
 impl JobLedger {
+    async fn create_job(
+        &self,
+        storage: &Storage,
+        mut job: Job,
+        cap: u32,
+        replay: Option<dedupe::ReplayKey>,
+    ) -> Result<Created> {
+        if let Some(key) = &replay {
+            if let Some(existing) =
+                dedupe::replay(storage, &self.env, key, &job.key_sha256, &job.key, now_ms()).await?
+            {
+                return Ok(existing);
+            }
+        }
+        let existing = dedupe::equivalent(storage, &self.env, &job).await?;
+        let now = now_ms();
+        if let Some(mut existing) = existing {
+            if let Some(key) = &replay {
+                let mut record = key.record(&mut existing, now);
+                let batch = job_batch(&existing)?;
+                batch_entry(&batch, &key.storage_key, &record)?;
+                storage.put_multiple_raw(batch).await?;
+                record.mirror(storage, &self.env, key).await?;
+            }
+            return Ok(Created::Existing(Box::new(existing)));
+        }
+        let mut meta = meta(storage).await?;
+        if let Admission::Busy { .. } = meta.admit(&job, cap, now) {
+            storage.put(META, &meta).await?;
+            return Ok(Created::Busy);
+        }
+        // Arm recovery before committing either the job or its replay record.
+        arm(storage, now).await?;
+        let usage_key = key_usage_key(&utc_day(now), &job.key_sha256);
+        let mut counts = key_counts(storage, &usage_key).await?;
+        counts.jobs_today += 1;
+        let mut record = replay.as_ref().map(|key| key.record(&mut job, now));
+        let batch = job_batch(&job)?;
+        batch_entry(&batch, META, &meta)?;
+        batch_entry(&batch, &usage_key, &counts)?;
+        if let Some((key, record)) = replay.as_ref().zip(record.as_ref()) {
+            batch_entry(&batch, &key.storage_key, record)?;
+        }
+        storage.put_multiple_raw(batch).await?;
+        if let Some((key, record)) = replay.as_ref().zip(record.as_mut()) {
+            record.mirror(storage, &self.env, key).await?;
+        }
+        Ok(Created::New)
+    }
+
     async fn sweep(&self, storage: &Storage, now: u64) -> Result<()> {
         let mut meta = meta(storage).await?;
         let watched = meta.watched();
@@ -756,7 +810,7 @@ async fn meta(storage: &Storage) -> Result<Meta> {
     Ok(storage.get(META).await?.unwrap_or_default())
 }
 
-async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
+pub(super) async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
     storage.get(&job_key(id)).await
 }
 
@@ -792,21 +846,27 @@ async fn save(
     meta: &Meta,
     count: Option<(String, KeyCounts)>,
 ) -> Result<()> {
-    let batch = js_sys::Object::new();
-    for (key, value) in [
-        (job_key(&job.id), serde_wasm_bindgen::to_value(job)?),
-        (META.to_owned(), serde_wasm_bindgen::to_value(meta)?),
-    ] {
-        js_sys::Reflect::set(&batch, &JsValue::from_str(&key), &value)?;
-    }
+    let batch = job_batch(job)?;
+    batch_entry(&batch, META, meta)?;
     if let Some((key, counts)) = count {
-        js_sys::Reflect::set(
-            &batch,
-            &JsValue::from_str(&key),
-            &serde_wasm_bindgen::to_value(&counts)?,
-        )?;
+        batch_entry(&batch, &key, &counts)?;
     }
     storage.put_multiple_raw(batch).await
+}
+
+fn job_batch(job: &Job) -> Result<js_sys::Object> {
+    let batch = js_sys::Object::new();
+    batch_entry(&batch, &job_key(&job.id), job)?;
+    Ok(batch)
+}
+
+fn batch_entry(batch: &js_sys::Object, key: &str, value: &impl Serialize) -> Result<()> {
+    js_sys::Reflect::set(
+        batch,
+        &JsValue::from_str(key),
+        &serde_wasm_bindgen::to_value(value)?,
+    )?;
+    Ok(())
 }
 
 /// Make sure a reconciliation alarm is due within one cadence. A missing alarm, or one set
@@ -858,7 +918,13 @@ async fn prune(storage: &Storage, now: u64) -> Result<()> {
     let cutoff = now.saturating_sub(RETENTION_MS);
     for key in keys(storage, JOB_PREFIX).await? {
         let job: Option<Job> = storage.get(&key).await?;
-        if job.is_none_or(|job| job.started_at() < cutoff) {
+        if job.is_none_or(|job| job.started_at() < cutoff && job.replay_until.unwrap_or(0) <= now) {
+            storage.delete(&key).await?;
+        }
+    }
+    for key in keys(storage, dedupe::PREFIX).await? {
+        let record: Option<dedupe::Record> = storage.get(&key).await?;
+        if record.is_none_or(|record| record.expires_at <= now) {
             storage.delete(&key).await?;
         }
     }

@@ -359,7 +359,7 @@
       "post": {
         "operationId": "createDownloadJob",
         "summary": "Create a track, album or playlist download job",
-        "description": "Poll the returned job ID for completion. Album and playlist jobs are limited to 200 tracks per job. Specify track_ids to download only those tracks from an album in release order, with the same cover and booklets. A track outside the album returns 422 when the catalog provides its full track list. Playlist jobs require the owner key. A callback is optional and its URL must be allowlisted for this key.",
+        "description": "Poll the returned job ID for completion. Album and playlist jobs are limited to 200 tracks per job. Specify track_ids to download only those tracks from an album in release order, with the same cover and booklets. A track outside the album returns 422 when the catalog provides its full track list. Playlist jobs require the owner key. A callback is optional and its URL must be allowlisted for this key. For the same bearer credential and requested quality, a matching track or album reuses an active job or a completed job with every expected file still in storage. Tracks match by catalog ID or ISRC. Albums also require the same track selection and match by catalog ID or UPC. The existing job keeps its original callback and retry settings.",
         "x-access": "download",
         "parameters": [
           {
@@ -368,6 +368,13 @@
             "required": true,
             "description": "Length of the JSON body in bytes.",
             "schema": {"type": "integer", "minimum": 0, "maximum": 8192}
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "An opaque value such as a UUID. For 24 hours after acceptance, the same bearer credential and the exact same request body bytes return the original job, even if its status has changed or its files have expired. Reusing the header with different body bytes returns 409. An invalid header returns invalid_job_idempotency_key.",
+            "schema": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-+\\--~]+$"}
           }
         ],
         "requestBody": {
@@ -420,7 +427,7 @@
         },
         "responses": {
           "202": {
-            "description": "Create a track, album or playlist download job.",
+            "description": "A new job or the current state of a matching job owned by this credential.",
             "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}
           },
@@ -428,6 +435,7 @@
           "403": {"$ref": "#/components/responses/Error403"},
           "404": {"$ref": "#/components/responses/Error404"},
           "405": {"$ref": "#/components/responses/Error405"},
+          "409": {"$ref": "#/components/responses/Error409"},
           "411": {"$ref": "#/components/responses/Error411"},
           "413": {"$ref": "#/components/responses/Error413"},
           "422": {"$ref": "#/components/responses/Error422"},
@@ -1738,7 +1746,7 @@
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
       "Error409": {
-        "description": "This job has no callback eligible for redelivery, a rotation is in progress, the current owner cannot be revoked, or the retry differs from the original rotation.",
+        "description": "The job cannot be cancelled or its callback cannot be redelivered, the key state prevents rotation or revocation, or the idempotency key was reused with different request data.",
         "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
@@ -1931,6 +1939,7 @@
                   "invalid_idempotency_key",
                   "invalid_identifier",
                   "invalid_isrc",
+                  "invalid_job_idempotency_key",
                   "invalid_job_status",
                   "invalid_job_type",
                   "invalid_json",
@@ -3164,7 +3173,7 @@
       "meaning": "The credential is missing, invalid, revoked or lacks the required access for this owner or download operation. Callback redelivery also returns this code when the caller cannot see the job.",
       "retryable": false
     },
-    "idempotency_conflict": {"statuses": [409], "meaning": "The same idempotency key was reused with a different overlap.", "retryable": false},
+    "idempotency_conflict": {"statuses": [409], "meaning": "The same idempotency key was reused with different request data.", "retryable": false},
     "internal_error": {"statuses": [500], "meaning": "The Worker could not complete the request due to an internal failure.", "retryable": false},
     "invalid_callback_url": {"statuses": [400], "meaning": "The callback URL is neither a string nor null.", "retryable": false},
     "invalid_catalog_url": {
@@ -3183,6 +3192,7 @@
       "retryable": false
     },
     "invalid_isrc": {"statuses": [400], "meaning": "The value is not a valid ISRC.", "retryable": false},
+    "invalid_job_idempotency_key": {"statuses": [400], "meaning": "Send one Idempotency-Key of 1 to 128 visible ASCII characters excluding commas.", "retryable": false},
     "invalid_job_status": {"statuses": [400], "meaning": "Job status must be queued, running, done, failed or cancelled.", "retryable": false},
     "invalid_job_type": {"statuses": [400], "meaning": "Job type must be track, album or playlist.", "retryable": false},
     "invalid_json": {"statuses": [400], "meaning": "The request could not be read as the expected JSON object.", "retryable": false},
