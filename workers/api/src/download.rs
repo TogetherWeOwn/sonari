@@ -2,6 +2,7 @@
 
 use catalog_core::catalog::tags::{cover_urls, track_tags};
 use catalog_core::catalog::upstream::{Album, Track};
+use catalog_core::jobs::SourceVersion;
 use catalog_core::resolve::Kind;
 use catalog_core::tagger::{Format, Picture, Tagger, Tags, MAX_PICTURE_BYTES};
 use futures_util::{future, stream, Stream, StreamExt};
@@ -12,7 +13,7 @@ use worker::{
     ResponseBody, Url,
 };
 
-use crate::jobs::CoverCache;
+use crate::jobs::{Chunks, CoverCache, SourceError};
 use crate::routes::{Call, Query};
 use crate::session_rejection::SessionRejection;
 use crate::{now_ms, track_file, upstream, upstream_body, ApiError, RequestLog};
@@ -44,7 +45,7 @@ pub(crate) async fn route(
         _ => return Err(ApiError::INVALID_QUALITY),
     };
     let started = now_ms();
-    let tagged = tagged(env, track_id, quality, &query, Some(&log.request_id), None).await?;
+    let tagged = tagged(env, track_id, quality, &query, &log.request_id).await?;
     let (track, format, body) = (tagged.track, tagged.format, tagged.body);
     log.upstream_ms = now_ms().saturating_sub(started);
 
@@ -70,31 +71,37 @@ pub(crate) struct TaggedFile<S> {
     pub track: Track,
     pub format: Format,
     pub format_id: u8,
-    pub tags_complete: bool,
     pub body: S,
 }
 
-/// Resolve the signed file and the track's tags, then start the tagged stream. Shared by the
-/// download route and download jobs.
-pub(crate) async fn tagged(
+/// Resolve the signed file and the track's tags, then start the direct download stream.
+async fn tagged(
     env: &Env,
     track_id: u64,
     quality: u8,
     query: &Query,
-    request_id: Option<&str>,
-    cache: Option<&mut CoverCache<'_>>,
+    request_id: &str,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
-    let queued = cache.is_some();
-    let (track, tags, tags_complete) =
-        prepare_tags(env, &track_id.to_string(), query, cache).await?;
-    let file = track_file::resolve(env, track_id, quality, request_id).await?;
-    let source = open_file(env, file.url.expose(), queued).await?;
+    let (track, tags, _) = prepare_tags(env, &track_id.to_string(), query, None).await?;
+    let file = track_file::resolve(env, track_id, quality, Some(request_id)).await?;
+    let (response, guard) = fetch_file(env, file.url.expose(), None)
+        .await
+        .map_err(|error| {
+            if error.code() == ApiError::UPSTREAM_TIMEOUT.code() {
+                file_unavailable()
+            } else {
+                error
+            }
+        })?;
+    if response.status_code() != 200 {
+        return Err(file_unavailable());
+    }
+    let source = guarded_body(&response, declared_length(&response), guard)?;
     let (format, body) = start(source, tags).await?;
     Ok(TaggedFile {
         track,
         format,
         format_id: file.format_id,
-        tags_complete,
         body,
     })
 }
@@ -162,16 +169,22 @@ pub(crate) async fn fetch_cover(env: &Env, url: &Url) -> Option<Picture> {
     Some(Picture { mime, data })
 }
 
-async fn open_file(
+async fn fetch_file(
     env: &Env,
     url: &str,
-    queued: bool,
-) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
+    offset: Option<u64>,
+) -> Result<(Response, AbortFile), ApiError> {
     let url = Url::parse(url).map_err(|_| ApiError::UPSTREAM)?;
     let headers = Headers::new();
     headers
         .set("Accept", "*/*")
         .map_err(|_| ApiError::INTERNAL)?;
+    if let Some(offset) = offset {
+        headers
+            .set("Range", &format!("bytes={offset}-"))
+            .and_then(|_| headers.set("Accept-Encoding", "identity"))
+            .map_err(|_| ApiError::INTERNAL)?;
+    }
     let mut init = RequestInit::new();
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
@@ -189,21 +202,22 @@ async fn open_file(
     )));
     let response = match future::select(send, timeout).await {
         future::Either::Left((Ok(response), _)) => response,
-        future::Either::Right(_) if queued => return Err(ApiError::UPSTREAM_TIMEOUT),
+        future::Either::Right(_) => return Err(ApiError::UPSTREAM_TIMEOUT),
         _ => return Err(file_unavailable()),
     };
     upstream::observe(env, &response).await?;
     if let Some(error) = cdn_session_rejection(&response).await {
         return Err(error);
     }
-    match response.status_code() {
-        200 => {}
-        408 if queued => return Err(ApiError::UPSTREAM_TIMEOUT),
-        404 | 410 if queued => return Err(ApiError::NOT_FOUND),
-        _ => return Err(file_unavailable()),
-    }
-    let expected = declared_length(&response);
-    let body = body_stream(&response).map_err(|_| file_unavailable())?;
+    Ok((response, guard))
+}
+
+fn guarded_body(
+    response: &Response,
+    expected: Option<u64>,
+    guard: AbortFile,
+) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
+    let body = body_stream(response)?;
     Ok(Box::pin(checked(body, expected).map(move |chunk| {
         // Keep the abort guard alive until the stream ends or the client drops it.
         let _guard = &guard;
@@ -234,6 +248,91 @@ async fn cdn_session_rejection(response: &Response) -> Option<ApiError> {
     // The CDN sees a signed URL. Only a token rejection from the signing API
     // should trigger a login. Retry at the queue boundary with a fresh URL.
     Some(SessionRejection::retry_later(response.headers()))
+}
+
+pub(crate) struct JobFile {
+    pub body: Chunks,
+    pub format_id: u8,
+    pub version: Option<SourceVersion>,
+}
+
+/// Open the exact remaining source bytes. Signed URLs stay inside this function
+/// and are resolved again on CDN authorization failure.
+pub(crate) async fn open_job_file(
+    env: &Env,
+    track_id: u64,
+    quality: u8,
+    offset: u64,
+    previous: Option<&SourceVersion>,
+) -> Result<JobFile, SourceError> {
+    let quality = previous.map_or(quality, |source| source.format_id);
+    let open = async || {
+        let file = track_file::resolve(env, track_id, quality, None).await?;
+        let (response, guard) = fetch_file(env, file.url.expose(), Some(offset)).await?;
+        Ok::<_, ApiError>((file.format_id, response, guard))
+    };
+    let (mut format_id, mut response, mut guard) =
+        open().await.map_err(SourceError::from_upstream)?;
+    if matches!(response.status_code(), 401 | 403) {
+        drop(response);
+        drop(guard);
+        (format_id, response, guard) = open().await.map_err(SourceError::from_upstream)?;
+    }
+    let invalid_range = || SourceError::fatal("invalid_source_range");
+    let total = match response.status_code() {
+        206 if identity_encoding(&response) => {
+            let range = header(&response, "Content-Range").ok_or_else(invalid_range)?;
+            let total = range_total(&range, offset).ok_or_else(invalid_range)?;
+            if declared_length(&response).is_some_and(|length| length != total - offset) {
+                return Err(invalid_range());
+            }
+            Some(total)
+        }
+        200 if offset == 0 => declared_length(&response),
+        200 | 206 | 412 | 416 => return Err(invalid_range()),
+        404 | 410 => return Err(SourceError::fatal("not_found")),
+        408 => return Err(SourceError::from_upstream(ApiError::UPSTREAM_TIMEOUT)),
+        _ => return Err(SourceError::retryable("file_unavailable")),
+    };
+    let version = total
+        .filter(|_| response.status_code() == 206)
+        .zip(strong_etag(&response))
+        .map(|(bytes, etag)| SourceVersion {
+            bytes,
+            etag,
+            format_id,
+        });
+    if previous.is_some() && previous != version.as_ref() {
+        return Err(SourceError::fatal("source_changed"));
+    }
+    let body = guarded_body(&response, total.map(|total| total - offset), guard)
+        .map_err(SourceError::from_upstream)?
+        .map(|chunk| chunk.map_err(|_| SourceError::retryable("file_fetch_failed")))
+        .boxed_local();
+    Ok(JobFile {
+        body,
+        format_id,
+        version,
+    })
+}
+
+fn range_total(header: &str, offset: u64) -> Option<u64> {
+    let (range, total) = header.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = start.parse::<u64>().ok()?;
+    let end = end.parse::<u64>().ok()?;
+    let total = total.parse::<u64>().ok()?;
+    (start == offset && start <= end && end.checked_add(1) == Some(total)).then_some(total)
+}
+
+fn header(response: &Response, name: &str) -> Option<String> {
+    response.headers().get(name).ok().flatten()
+}
+
+fn strong_etag(response: &Response) -> Option<String> {
+    // The CDN also sends bare opaque tags. Compare these verbatim across responses.
+    header(response, "ETag")
+        .filter(|etag| !etag.is_empty() && etag.len() <= 128 && !etag.starts_with("W/"))
 }
 
 struct AbortFile(Option<AbortController>);
@@ -300,22 +399,15 @@ fn body_stream(
 
 /// Body length the host promised, when the body is not content-encoded.
 fn declared_length(response: &Response) -> Option<u64> {
-    let headers = response.headers();
-    let encoded = headers
-        .get("Content-Encoding")
-        .ok()
-        .flatten()
-        .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"));
-    if encoded {
+    if !identity_encoding(response) {
         return None;
     }
-    headers
-        .get("Content-Length")
-        .ok()
-        .flatten()?
-        .trim()
-        .parse()
-        .ok()
+    header(response, "Content-Length")?.trim().parse().ok()
+}
+
+fn identity_encoding(response: &Response) -> bool {
+    header(response, "Content-Encoding")
+        .is_none_or(|encoding| encoding.eq_ignore_ascii_case("identity"))
 }
 
 /// Reads a whole body, giving up (and dropping the stream) once it passes `cap` bytes.
@@ -343,10 +435,18 @@ where
     stream::unfold(Some((source, 0u64)), move |state| async move {
         let (mut source, received) = state?;
         match source.next().await {
-            Some(Ok(chunk)) => {
+            Some(Ok(chunk))
+                if expected.is_none_or(|length| received + chunk.len() as u64 <= length) =>
+            {
                 let received = received + chunk.len() as u64;
                 Some((Ok(chunk), Some((source, received))))
             }
+            Some(Ok(_)) => Some((
+                Err(worker::Error::RustError(
+                    "file stream exceeded its length".into(),
+                )),
+                None,
+            )),
             Some(Err(error)) => Some((Err(error), None)),
             None if expected.is_some_and(|expected| expected != received) => Some((
                 Err(worker::Error::RustError("file stream ended early".into())),
@@ -599,6 +699,24 @@ mod tests {
     }
 
     #[test]
+    fn a_resumed_range_covers_exactly_the_remaining_bytes() {
+        assert_eq!(range_total("bytes 6-14/15", 6), Some(15));
+        assert_eq!(range_total("bytes 14-14/15", 14), Some(15));
+        for header in [
+            "bytes 0-14/15",
+            "bytes 5-14/15",
+            "bytes 6-13/15",
+            "bytes 6-15/15",
+            "bytes 6-14/*",
+            "bytes 6-5/6",
+            "bytes 6-18446744073709551615/15",
+            "bytes 6-14/15, 20-30/31",
+        ] {
+            assert_eq!(range_total(header, 6), None, "{header}");
+        }
+    }
+
+    #[test]
     fn short_file_bodies_fail_instead_of_ending_cleanly() {
         let whole = || source(vec![Ok(vec![1; 10]), Ok(vec![2; 5])]);
         let parts: Vec<Vec<u8>> =
@@ -607,6 +725,8 @@ mod tests {
         assert!(ready(checked(Box::pin(whole()), None).try_collect::<Vec<Vec<u8>>>()).is_ok());
         let short = ready(checked(Box::pin(whole()), Some(20)).try_collect::<Vec<Vec<u8>>>());
         assert!(short.is_err());
+        let long = ready(checked(Box::pin(whole()), Some(14)).try_collect::<Vec<Vec<u8>>>());
+        assert!(long.is_err());
 
         let chunks = FLAC[..FLAC.len() - 10]
             .chunks(100)

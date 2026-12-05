@@ -11,6 +11,7 @@ pub(crate) mod list;
 mod playlist;
 mod source;
 mod storage;
+mod transfer;
 
 use catalog_core::jobs::{
     link_signature, object_key, plan, valid_file_name, valid_job_id, verify_link, CreateRequest,
@@ -27,6 +28,7 @@ use worker::{
 
 pub(crate) use consumer::Task;
 pub(crate) use cover::CoverCache;
+pub(crate) use source::{Chunks, SourceError};
 
 use crate::download::{attachment_disposition, safe_file_stem};
 use crate::routes::{Query, Route};

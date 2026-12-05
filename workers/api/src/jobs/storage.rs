@@ -11,7 +11,7 @@ use super::ledger::{self, Command};
 use super::source::{Chunks, SourceError};
 
 /// Largest object a job may store (a 24/192 album track is a few hundred MB).
-const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub(super) const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
 pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), SourceError> {
