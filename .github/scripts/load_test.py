@@ -321,19 +321,23 @@ def telemetry(account, token, script, start, end, cpulimit, track_count):
     def where(key, value):
         return {"key": key, "type": "string", "operation": "eq", "value": value}
 
-    def aggregate(filters, calculations):
+    def query(view, filters, parameters=None, **options):
         status, body = http("POST", f"{CF}/accounts/{account}/workers/observability/telemetry/query", token, {
-            "queryId": "catalog-fixture-load", "dry": True, "view": "calculations",
+            "queryId": "catalog-fixture-load", "dry": True, "view": view,
             "timeframe": {"from": start, "to": end},
+            **options,
             "parameters": {
                 "filters": [where("$metadata.service", script), *filters],
-                "calculations": calculations,
+                **(parameters or {}),
             },
         })
         require(status == 200 and body.get("success") is True,
                 f"Workers Observability query failed (HTTP {status})")
+        return body["result"]
+
+    def aggregate(filters, calculations):
         result = {}
-        for row in body["result"]["calculations"]:
+        for row in query("calculations", filters, {"calculations": calculations})["calculations"]:
             groups = row["aggregates"]
             require(len(groups) <= 1, "Unexpected telemetry groups")
             result[row["calculation"]] = groups[0] if groups else {}
@@ -367,28 +371,42 @@ def telemetry(account, token, script, start, end, cpulimit, track_count):
                 "messages": int(rows.get(f"sum({field})", {}).get("value") or 0),
                 "max_batch_size": int(rows.get(f"max({field})", {}).get("value") or 0)}
 
+    def transfers():
+        # A track log is emitted when storage finishes. Subtract the storage
+        # duration to estimate its start from the same clock.
+        result = query("events", [where("event", "job_track")], limit=track_count + 1)
+        rows = result["events"]["events"]
+        times = sorted((row["timestamp"] - row["source"]["ms"], row["timestamp"]) for row in rows)
+        adjacent = list(zip(times, times[1:]))
+        return {
+            "tracks": len(times),
+            "min_start_gap_ms": min((start_b - start_a for (start_a, _), (start_b, _) in adjacent),
+                                    default=None),
+            "overlapping_transfers": sum(start_b < end_a for (_, end_a), (start_b, _) in adjacent),
+        }
+
     for attempt in range(5):
         if attempt:
             time.sleep(15)
         result = {
             "cpu_limit_ms": cpulimit,
             "cpu_ms": {handler: cpu(handler) for handler in ("fetch", "queue")},
-            "queue": batches() | {"pace_retries": count("load_queue_backpressure"),
-                                  "tracks": count("job_track")},
+            "queue": batches() | transfers() | {"pace_retries": count("load_queue_backpressure")},
             "fixture_logins": count("load_fixture_login"),
             "kv_write_errors": count("session_cache_write"),
         }
         if (all(cpu["samples"] for cpu in result["cpu_ms"].values())
-                and result["queue"]["tracks"] >= track_count and result["fixture_logins"]):
+                and result["queue"]["tracks"] >= track_count
+                and result["queue"]["batches"] >= track_count and result["fixture_logins"]):
             break
     return result
 
 
 def verify_telemetry(result, track_count):
     queue = result["queue"]
-    require(queue["tracks"] == track_count and queue["batches"] == queue["messages"]
-            and queue["max_batch_size"] == 1 and queue["pace_retries"] > 0,
-            "Queue telemetry did not confirm one-message batches and transfer backpressure")
+    require(queue["tracks"] == track_count <= queue["batches"] == queue["messages"]
+            and queue["max_batch_size"] == 1 and queue["overlapping_transfers"] == 0,
+            "Queue telemetry did not confirm one-message batches and serial transfers")
     require(result["fixture_logins"] > 0 and result["kv_write_errors"] == 0,
             "KV telemetry did not confirm a cold synthetic login without write errors")
     for handler, cpu in result["cpu_ms"].items():

@@ -35,3 +35,19 @@ class RateProbeTest(unittest.TestCase):
             report = load_test.rate_probe(client)
         self.assertEqual(report["hot_key"]["http"], {200: 120})
         self.assertEqual(report["control_key"]["http"], {200: 1})
+
+
+class QueueTelemetryTest(unittest.TestCase):
+    def test_serial_transfers_pass_without_retries(self):
+        result = {
+            "queue": {"tracks": 60, "batches": 60, "messages": 60, "max_batch_size": 1,
+                      "overlapping_transfers": 0, "pace_retries": 0},
+            "cpu_ms": {"queue": {"samples": 60, "p50": 4, "p95": 6}},
+            "cpu_limit_ms": 300_000,
+            "fixture_logins": 1,
+            "kv_write_errors": 0,
+        }
+        load_test.verify_telemetry(result, 60)
+        result["queue"]["overlapping_transfers"] = 1
+        with self.assertRaisesRegex(load_test.ContractError, "serial transfers"):
+            load_test.verify_telemetry(result, 60)
