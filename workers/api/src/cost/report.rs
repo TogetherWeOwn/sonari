@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
 use catalog_core::jobs::{daily_usage_entry, utc_day, R2Inventory, R2Usage};
-use futures_util::{stream, StreamExt};
+use futures_util::{future::join, stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use worker::*;
 
-use crate::{jobs, routes::Route};
+use crate::{catalog_cache::REVALIDATE_EVENT, jobs, routes::Route};
 
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
@@ -25,6 +25,7 @@ const COUNTERS: [&str; 6] = [
 struct DailyActivity {
     invocations: f64,
     upstream_calls: f64,
+    background_upstream_calls: f64,
     cache_lookups: f64,
     cache_hits: f64,
     r2_class_a_ops: f64,
@@ -120,7 +121,7 @@ fn write_points(
     for (&route, activity) in routes {
         let result = AnalyticsEngineDataPointBuilder::new()
             .indexes([route])
-            .blobs([day, route, "route", &report])
+            .blobs([day, route, "route", &report, "v2"])
             .doubles([
                 activity.invocations,
                 activity.upstream_calls,
@@ -133,6 +134,7 @@ fn write_points(
                 activity.cpu.cpu_samples.map_or(-1.0, |count| count as f64),
                 activity.cpu.cpu_ms_p50.unwrap_or(-1.0),
                 activity.cpu.cpu_ms_p95.unwrap_or(-1.0),
+                activity.background_upstream_calls,
             ])
             .write_to(dataset);
         route_result = route_result.and(result);
@@ -210,18 +212,28 @@ impl Observability {
     async fn routes(&self) -> Option<BTreeMap<&'static str, DailyActivity>> {
         let mut calculations = vec![json!({"operator": "count"})];
         calculations.extend(COUNTERS.map(|field| calculation("sum", &format!("cost.{field}"))));
-        let rows = self
-            .query(json!({
-                "filters": [
-                    filter("$metadata.service", "string", "eq", &self.script),
-                    {"key": "cost.upstream_calls", "type": "number", "operation": "exists"}
-                ],
-                "calculations": calculations,
-                "groupBys": [{"value": "route", "type": "string"}],
-                "limit": 50,
-            }))
-            .await?;
-        let routes = activity_by_route(rows)?;
+        let activity = self.query(json!({
+            "filters": [
+                filter("$metadata.service", "string", "eq", &self.script),
+                {"key": "cost.upstream_calls", "type": "number", "operation": "exists"}
+            ],
+            "calculations": calculations,
+            "groupBys": [{"value": "route", "type": "string"}],
+            "limit": 50,
+        }));
+        // Group routed revalidations separately from invocation and cache counters.
+        let revalidations = self.query(json!({
+            "filters": [
+                filter("$metadata.service", "string", "eq", &self.script),
+                filter("event", "string", "eq", REVALIDATE_EVENT),
+                {"key": "route", "type": "string", "operation": "exists"}
+            ],
+            "calculations": [calculation("sum", "upstream_calls")],
+            "groupBys": [{"value": "route", "type": "string"}],
+            "limit": 50,
+        }));
+        let (activity, revalidations) = join(activity, revalidations).await;
+        let routes = activity_by_route(activity?, revalidations?)?;
         // Keep some connection slots free for the runtime. An unavailable
         // percentile query leaves just that route's CPU values null.
         Some(
@@ -331,6 +343,7 @@ fn canonical_route(route: &str) -> Option<&'static str> {
 
 fn activity_by_route(
     calculations: Vec<Calculation>,
+    revalidations: Vec<Calculation>,
 ) -> Option<BTreeMap<&'static str, DailyActivity>> {
     let mut routes: BTreeMap<_, DailyActivity> = BTreeMap::new();
     let mut completed_calculations = 0;
@@ -362,6 +375,13 @@ fn activity_by_route(
     if completed_calculations != COUNTERS.len() + 1 {
         return None;
     }
+    let background = revalidations
+        .into_iter()
+        .find(|calc| calc.calculation == "sum(upstream_calls)")?;
+    for data in background.aggregates {
+        let route = canonical_route(data.group_key.as_deref()?)?;
+        routes.entry(route).or_default().background_upstream_calls = data.value?;
+    }
     for activity in routes.values_mut() {
         if activity.cache_lookups > 0.0 {
             activity.cache_hit_ratio = Some(activity.cache_hits / activity.cache_lookups);
@@ -375,7 +395,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activity_uses_only_cache_lookups_and_canonical_routes() {
+    fn activity_separates_revalidations_from_invocations_and_cache_lookups() {
         let rows = serde_json::from_value(json!([
             {"calculation": "count", "aggregates": [
                 {"groupKey": "/v1/tracks/:id", "value": 8, "count": 8},
@@ -395,9 +415,30 @@ mod tests {
             {"calculation": "sum(cost.r2_bytes_written)", "aggregates": []}
         ]))
         .unwrap();
-        let activity = activity_by_route(rows).unwrap();
-        assert_eq!(activity["/v1/tracks/:id"].cache_hit_ratio, Some(0.75));
-        assert_eq!(activity["queue"].cache_hit_ratio, None);
+        let revalidations = serde_json::from_value(json!([
+            {"calculation": "sum(upstream_calls)", "aggregates": [
+                {"groupKey": "/v1/tracks/:id", "value": 5, "count": 2},
+                {"groupKey": "/v1/albums/:id", "value": 2, "count": 1}
+            ]}
+        ]))
+        .unwrap();
+        let activity = activity_by_route(rows, revalidations).unwrap();
+        let tracks = &activity["/v1/tracks/:id"];
+        assert_eq!(tracks.invocations, 8.0);
+        assert_eq!(tracks.upstream_calls, 3.0);
+        assert_eq!(tracks.background_upstream_calls, 5.0);
+        assert_eq!(tracks.cache_lookups, 4.0);
+        assert_eq!(tracks.cache_hits, 3.0);
+        assert_eq!(tracks.cache_hit_ratio, Some(0.75));
+        let albums = &activity["/v1/albums/:id"];
+        assert_eq!(albums.background_upstream_calls, 2.0);
+        assert_eq!(albums.invocations, 0.0);
+        assert_eq!(albums.cache_hit_ratio, None);
+        assert_eq!(activity["queue"].background_upstream_calls, 0.0);
+    }
+
+    #[test]
+    fn canonical_routes_exclude_raw_paths() {
         assert_eq!(
             canonical_route("/v1/jobs/private-id/files/private-name"),
             None

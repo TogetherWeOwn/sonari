@@ -16,7 +16,7 @@ CONFIG = Path(__file__).resolve().parents[1] / "workers/api/wrangler.toml"
 ROUTE_FIELDS = (
     "invocations", "upstream_calls", "cache_lookups", "cache_hits",
     "r2_class_a_ops", "r2_class_b_ops", "r2_bytes_written", "cache_hit_ratio",
-    "cpu_samples", "cpu_ms_p50", "cpu_ms_p95",
+    "cpu_samples", "cpu_ms_p50", "cpu_ms_p95", "background_upstream_calls",
 )
 R2_FIELDS = ("objects", "stored_bytes", "class_a_ops", "class_b_ops", "bytes_written")
 
@@ -44,7 +44,7 @@ def query(dataset, start, end):
         raise SystemExit("Invalid dataset in Worker configuration")
     columns = ", ".join(f"double{i}" for i in range(1, len(ROUTE_FIELDS) + 1))
     sql = f"""
-        SELECT timestamp, blob1, blob2, blob3, blob4, {columns}
+        SELECT timestamp, blob1, blob2, blob3, blob4, blob5, {columns}
         FROM {dataset}
         WHERE timestamp >= toDateTime('{start} 00:00:00')
           AND blob1 >= '{start}' AND blob1 < '{end}'
@@ -91,7 +91,11 @@ def reports(rows, start, end):
             routes = {}
             for point in points:
                 if point["blob3"] == "route" and point["blob4"] == summary["blob4"]:
-                    routes.setdefault(point["blob2"], numbers(point, ROUTE_FIELDS))
+                    # Analytics Engine defaults unused numeric columns to zero.
+                    fields = ROUTE_FIELDS if point.get("blob5") == "v2" else ROUTE_FIELDS[:-1]
+                    activity = numbers(point, fields)
+                    activity.setdefault("background_upstream_calls", None)
+                    routes.setdefault(point["blob2"], activity)
             yield {
                 "day": stamp,
                 "routes_complete": bool(summary["double1"]),

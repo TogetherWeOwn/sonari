@@ -303,7 +303,7 @@ async fn handle(
     let (key, ttl) = request
         .cache_entry(&url, &caller.hash)
         .ok_or(ApiError::INTERNAL)?;
-    catalog_cache::respond(ctx, log, env, request, key, ttl).await
+    catalog_cache::respond(ctx, log, env, route.name(), request, key, ttl).await
 }
 
 fn health(env: &Env, version: Option<&str>) -> std::result::Result<Response, ApiError> {
