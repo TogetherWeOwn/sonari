@@ -11,6 +11,7 @@ use worker::{console_log, Bucket, Env, FixedLengthStream, MultipartUpload, Objec
 use super::ledger::{self, Checkpointed, Command};
 use super::source::{Chunks, SourceError};
 use super::storage::MAX_OBJECT_BYTES;
+use crate::cost::{self, Phase};
 use crate::download::{self, JobFile};
 
 pub(super) struct Transfer<'a> {
@@ -64,7 +65,11 @@ impl Transfer<'_> {
             body,
             version,
             format_id,
-        } = download::open_job_file(self.env, track_id, self.job.quality, 0, None).await?;
+        } = cost::timed(
+            Phase::SourceOpen,
+            download::open_job_file(self.env, track_id, self.job.quality, 0, None),
+        )
+        .await?;
         let Some(source) = version.filter(|version| version.bytes > PART_BYTES as u64) else {
             // Only confirmed ranges with a strong validator can be spliced safely.
             return Ok(OriginalAudio {
@@ -78,12 +83,12 @@ impl Transfer<'_> {
         }
         let key = self.key(self.token);
         usage.class_a += 1;
-        let upload = self
-            .bucket
-            .create_multipart_upload(&key)
-            .execute()
-            .await
-            .map_err(|_| storage_error())?;
+        let upload = cost::timed(
+            Phase::MultipartCreate,
+            self.bucket.create_multipart_upload(&key).execute(),
+        )
+        .await
+        .map_err(|_| storage_error())?;
         let mut checkpoint = TransferCheckpoint {
             generation: self.token,
             upload_id: upload.upload_id().await,
@@ -116,12 +121,15 @@ impl Transfer<'_> {
             return self.finish(key, checkpoint, None, usage).await;
         }
         let upload = self.resume(&key, &checkpoint)?;
-        let file = download::open_job_file(
-            self.env,
-            track_id,
-            self.job.quality,
-            offset,
-            Some(&checkpoint.source),
+        let file = cost::timed(
+            Phase::SourceOpen,
+            download::open_job_file(
+                self.env,
+                track_id,
+                self.job.quality,
+                offset,
+                Some(&checkpoint.source),
+            ),
         )
         .await?;
         console_log!(
@@ -157,7 +165,7 @@ impl Transfer<'_> {
     ) -> Result<(), SourceError> {
         let mut buffer = PartBuffer::new(PART_BYTES);
         let mut last_full_part = None;
-        while let Some(chunk) = body.next().await {
+        while let Some(chunk) = cost::timed(Phase::SourceRead, body.next()).await {
             for part in buffer.push(&chunk?) {
                 if checkpoint.source.bytes - checkpoint.offset() == PART_BYTES as u64 {
                     // Await a clean EOF before checkpointing the final part, even
@@ -182,26 +190,28 @@ impl Transfer<'_> {
         bytes: Vec<u8>,
         usage: &mut R2Usage,
     ) -> Result<(), SourceError> {
-        self.ensure_lease().await?;
+        self.ensure_lease(Phase::PartLease).await?;
         let number = u16::try_from(checkpoint.parts.len() + 1).map_err(|_| storage_error())?;
         usage.class_a += 1;
         usage.bytes_written += bytes.len() as u64;
-        let part = upload
-            .upload_part(number, bytes)
+        let part = cost::timed(Phase::PartWrite, upload.upload_part(number, bytes))
             .await
             .map_err(multipart_error)?;
         checkpoint.parts.push(part.etag());
         self.save_checkpoint(Some(checkpoint.clone())).await
     }
 
-    async fn ensure_lease(&self) -> Result<(), SourceError> {
-        let active = ledger::call_idempotent(
-            self.env,
-            &Command::CanWriteTransfer {
-                id: self.job.id.clone(),
-                track: self.track,
-                token: self.token,
-            },
+    async fn ensure_lease(&self, phase: Phase) -> Result<(), SourceError> {
+        let active = cost::timed(
+            phase,
+            ledger::call_idempotent(
+                self.env,
+                &Command::CanWriteTransfer {
+                    id: self.job.id.clone(),
+                    track: self.track,
+                    token: self.token,
+                },
+            ),
         )
         .await
         .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
@@ -216,14 +226,17 @@ impl Transfer<'_> {
         &self,
         transfer: Option<TransferCheckpoint>,
     ) -> Result<(), SourceError> {
-        let result: Checkpointed = ledger::call_idempotent(
-            self.env,
-            &Command::CheckpointTransfer {
-                id: self.job.id.clone(),
-                track: self.track,
-                token: self.token,
-                transfer,
-            },
+        let result: Checkpointed = cost::timed(
+            Phase::PartCheckpoint,
+            ledger::call_idempotent(
+                self.env,
+                &Command::CheckpointTransfer {
+                    id: self.job.id.clone(),
+                    track: self.track,
+                    token: self.token,
+                    transfer,
+                },
+            ),
         )
         .await
         .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
@@ -265,14 +278,13 @@ impl Transfer<'_> {
                 .enumerate()
                 .map(|(index, etag)| UploadedPart::new((index + 1) as u16, etag))
                 .collect();
-            self.ensure_lease().await?;
+            self.ensure_lease(Phase::MultipartComplete).await?;
             usage.class_a += 1;
-            upload.complete(parts).await.map_err(multipart_error)?;
+            cost::timed(Phase::MultipartComplete, upload.complete(parts))
+                .await
+                .map_err(multipart_error)?;
             usage.class_b += 1;
-            object = self
-                .bucket
-                .get(&key)
-                .execute()
+            object = cost::timed(Phase::MultipartComplete, self.bucket.get(&key).execute())
                 .await
                 .map_err(|_| storage_error())?;
         }

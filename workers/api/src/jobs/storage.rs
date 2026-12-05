@@ -9,6 +9,7 @@ use worker::{Bucket, Env, Error, HttpMetadata};
 
 use super::ledger::{self, Command};
 use super::source::{Chunks, SourceError};
+use crate::cost::{self, Phase};
 
 /// Largest object a job may store (a 24/192 album track is a few hundred MB).
 pub(super) const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -18,12 +19,15 @@ const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
 pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), SourceError> {
-    let active = ledger::call_idempotent::<bool>(
-        env,
-        &Command::CanWrite {
-            id: job.id.clone(),
-            retry_started_at: job.retry_started_at,
-        },
+    let active = cost::timed(
+        Phase::JobCheck,
+        ledger::call_idempotent::<bool>(
+            env,
+            &Command::CanWrite {
+                id: job.id.clone(),
+                retry_started_at: job.retry_started_at,
+            },
+        ),
     )
     .await
     .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
@@ -48,10 +52,13 @@ pub(super) fn job_body<'a>(
         } else {
             remaining
         };
-        Ok(body.next().await.transpose()?.map(|chunk| {
-            let remaining = remaining.saturating_sub(chunk.len());
-            (chunk, (body, remaining))
-        }))
+        Ok(cost::timed(Phase::TagRead, body.next())
+            .await
+            .transpose()?
+            .map(|chunk| {
+                let remaining = remaining.saturating_sub(chunk.len());
+                (chunk, (body, remaining))
+            }))
     })
     .boxed_local()
 }
@@ -157,13 +164,16 @@ pub(super) async fn upload_with_checkpoint(
                 if upload.is_none() {
                     usage.class_a += 1;
                     upload = Some(
-                        bucket
-                            .create_multipart_upload(key)
-                            .http_metadata(metadata())
-                            .custom_metadata(custom.clone())
-                            .execute()
-                            .await
-                            .map_err(|_| storage())?,
+                        cost::timed(
+                            Phase::TagWrite,
+                            bucket
+                                .create_multipart_upload(key)
+                                .http_metadata(metadata())
+                                .custom_metadata(custom.clone())
+                                .execute(),
+                        )
+                        .await
+                        .map_err(|_| storage())?,
                     );
                 }
                 let multipart = upload.as_ref().ok_or_else(storage)?;
@@ -171,8 +181,7 @@ pub(super) async fn upload_with_checkpoint(
                 usage.class_a += 1;
                 usage.bytes_written += part.len() as u64;
                 parts.push(
-                    multipart
-                        .upload_part(number, part)
+                    cost::timed(Phase::TagWrite, multipart.upload_part(number, part))
                         .await
                         .map_err(|_| storage())?,
                 );
@@ -199,15 +208,18 @@ pub(super) async fn upload_with_checkpoint(
             checkpoint(total, etag.clone()).await?;
             usage.class_a += 1;
             usage.bytes_written += total;
-            let object = bucket
-                .put(key, tail)
-                .http_metadata(metadata())
-                .custom_metadata(custom)
-                .md5(checksum)
-                .execute()
-                .await
-                .map_err(|_| storage())?
-                .ok_or_else(storage)?;
+            let object = cost::timed(
+                Phase::TagWrite,
+                bucket
+                    .put(key, tail)
+                    .http_metadata(metadata())
+                    .custom_metadata(custom)
+                    .md5(checksum)
+                    .execute(),
+            )
+            .await
+            .map_err(|_| storage())?
+            .ok_or_else(storage)?;
             (object, etag)
         }
         Some(multipart) => {
@@ -215,7 +227,7 @@ pub(super) async fn upload_with_checkpoint(
                 let number = u16::try_from(parts.len() + 1).map_err(|_| storage())?;
                 usage.class_a += 1;
                 usage.bytes_written += tail.len() as u64;
-                match multipart.upload_part(number, tail).await {
+                match cost::timed(Phase::TagWrite, multipart.upload_part(number, tail)).await {
                     Ok(part) => parts.push(part),
                     Err(_) => {
                         let _ = multipart.abort().await;
@@ -239,7 +251,7 @@ pub(super) async fn upload_with_checkpoint(
             };
             let upload_id = multipart.upload_id().await;
             usage.class_a += 1;
-            match multipart.complete(parts).await {
+            match cost::timed(Phase::TagWrite, multipart.complete(parts)).await {
                 Ok(object) => (object, etag),
                 Err(_) => {
                     // `complete` consumes the handle; reopen it to release the stored parts.
