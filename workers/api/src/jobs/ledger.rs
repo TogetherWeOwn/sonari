@@ -263,7 +263,7 @@ impl DurableObject for JobLedger {
             Command::InstallCanary => {
                 let job = crate::canary::fixture_job(now);
                 storage.put(&job_key(&job.id), &job).await?;
-                Response::from_json(&true)
+                Response::from_json(&())
             }
             Command::Acquire {
                 id,

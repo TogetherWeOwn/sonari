@@ -47,55 +47,61 @@ async fn check(name: &'static str, probe: impl Future<Output = Result<(), ApiErr
 }
 
 pub(super) async fn scheduled(env: &Env, scheduled_at_ms: u64) {
-    run(env, Some(scheduled_at_ms)).await;
+    run(env, Some(scheduled_at_ms), load_key(env)).await;
 }
 
 /// Called through the owner-only POST during deployment. The key is published only
 /// after both fixtures exist. Subsequent deploys probe the persisted fixtures.
 pub(super) async fn prepare(env: &Env) -> Result<Response, ApiError> {
-    let kv = env
-        .kv("CREDENTIALS")
-        .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?;
-    if kv
-        .get(KEY)
-        .text()
-        .await
-        .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?
-        .is_none()
-    {
-        let key = format!(
-            "{}{}",
-            random_id().map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?,
-            random_id().map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?,
-        );
-        env.bucket("DOWNLOADS")
-            .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?
-            .put(OBJECT, CONTENT.to_owned())
-            .http_metadata(worker::HttpMetadata {
-                content_type: Some("text/plain".into()),
-                ..Default::default()
-            })
-            .execute()
-            .await
-            .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?;
-        let installed: bool = jobs::ledger::call(env, &Command::InstallCanary).await?;
-        if !installed {
-            return Err(ApiError::CANARY_STORAGE_UNAVAILABLE);
-        }
-        kv.put(KEY, key)
-            .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?
-            .execute()
-            .await
-            .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?;
-    }
-    let report = run(env, None).await;
+    let key = prepare_key(env).await?;
+    let report = run(env, None, async { Ok(key) }).await;
     let status = if report["ok"] == true { 200 } else { 503 };
     Response::from_json(&report)
         .map(|response| response.with_status(status))
         .map_err(|_| ApiError::INTERNAL)
 }
 
-async fn run(env: &Env, scheduled_at_ms: Option<u64>) -> Value {
+async fn prepare_key(env: &Env) -> Result<String, ApiError> {
+    let kv = env
+        .kv("CREDENTIALS")
+        .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?;
+    if let Some(key) = kv
+        .get(KEY)
+        .text()
+        .await
+        .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?
+    {
+        return Ok(key);
+    }
+    let key = format!(
+        "{}{}",
+        random_id().map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?,
+        random_id().map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?,
+    );
+    env.bucket("DOWNLOADS")
+        .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?
+        .put(OBJECT, CONTENT.to_owned())
+        .http_metadata(worker::HttpMetadata {
+            content_type: Some("text/plain".into()),
+            ..Default::default()
+        })
+        .execute()
+        .await
+        .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?;
+    jobs::ledger::call::<()>(env, &Command::InstallCanary).await?;
+    kv.put(KEY, key.as_str())
+        .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?
+        .execute()
+        .await
+        .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?;
+    Ok(key)
+}
+
+async fn run(
+    env: &Env,
+    scheduled_at_ms: Option<u64>,
+    key: impl Future<Output = Result<String, ApiError>>,
+) -> Value {
     let started = now_ms();
     let version = env.var("DEPLOY_COMMIT").ok().map(|value| value.to_string());
     let mut checks = vec![
@@ -107,7 +113,7 @@ async fn run(env: &Env, scheduled_at_ms: Option<u64>) -> Value {
         .await,
     ];
     let key_start = now_ms();
-    match load_caller(env).await {
+    match key.await.and_then(caller) {
         Ok(caller) => {
             checks.push(Check {
                 name: "canary_key",
@@ -145,28 +151,28 @@ async fn run(env: &Env, scheduled_at_ms: Option<u64>) -> Value {
     report
 }
 
-async fn load_caller(env: &Env) -> Result<Caller, ApiError> {
-    let key = env
-        .kv("CREDENTIALS")
+async fn load_key(env: &Env) -> Result<String, ApiError> {
+    env.kv("CREDENTIALS")
         .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?
         .get(KEY)
         .text()
         .await
         .map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?
-        .filter(|key| {
-            key.split_at_checked(36)
-                .is_some_and(|(first, second)| valid_job_id(first) && valid_job_id(second))
-        })
-        .ok_or(ApiError::CANARY_KEY_UNAVAILABLE)?;
-    Ok(caller(key))
+        .ok_or(ApiError::CANARY_KEY_UNAVAILABLE)
 }
 
-fn caller(key: String) -> Caller {
-    Caller {
+fn caller(key: String) -> Result<Caller, ApiError> {
+    let valid = key
+        .split_at_checked(36)
+        .is_some_and(|(first, second)| valid_job_id(first) && valid_job_id(second));
+    if !valid {
+        return Err(ApiError::CANARY_KEY_UNAVAILABLE);
+    }
+    Ok(Caller {
         label: LABEL.to_owned(),
         hash: Sha256::digest(key.as_bytes()).into(),
         key,
-    }
+    })
 }
 
 async fn probe_health(env: &Env, version: Option<&str>) -> Result<(), ApiError> {
@@ -175,11 +181,22 @@ async fn probe_health(env: &Env, version: Option<&str>) -> Result<(), ApiError> 
         .json()
         .await
         .map_err(|_| ApiError::CANARY_RESPONSE_MISMATCH)?;
+    let route = Route::from_path("/health");
+    let valid_sha = version.is_some_and(|sha| {
+        sha.len() == 40
+            && sha
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && body["commit"] == sha
+    });
     (response.status_code() == 200
         && body["ok"] == true
-        && version.is_some_and(|sha| !sha.is_empty() && body["commit"] == sha))
-    .then_some(())
-    .ok_or(ApiError::CANARY_RESPONSE_MISMATCH)
+        && body["name"].as_str().is_some_and(|name| !name.is_empty())
+        && matches!(route, Route::Health)
+        && route.method() == "GET"
+        && valid_sha)
+        .then_some(())
+        .ok_or(ApiError::CANARY_RESPONSE_MISMATCH)
 }
 
 fn expect_denied(env: &Env, key: &str, access: Access, status: u16) -> Result<(), ApiError> {
@@ -190,7 +207,7 @@ fn expect_denied(env: &Env, key: &str, access: Access, status: u16) -> Result<()
     let request =
         Request::new_with_init("https://canary.invalid/", &init).map_err(|_| ApiError::INTERNAL)?;
     match authenticate(&request, env, access) {
-        Err(error) if error.status == status => Ok(()),
+        Err(error) if error.status() == status => Ok(()),
         _ => Err(ApiError::CANARY_RESPONSE_MISMATCH),
     }
 }

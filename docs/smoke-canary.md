@@ -1,6 +1,6 @@
 # Production smoke canary
 
-The Worker runs the canary at minutes 07, 22, 37 and 52 UTC. It checks the health response, rejection of a generated bad key, catalog search parsing and normalization with a fixed response, a completed job read from the ledger, and signed HEAD metadata for a synthetic object in private R2. The probes run inside the Worker and use its KV, Durable Object and R2 bindings.
+The Worker runs the canary at minutes 07, 22, 37 and 52 UTC. It checks the health response, rejection of a generated bad key, catalog search parsing and normalization with a fixed response, a completed job read from the ledger, and signature verification followed by an R2 HEAD for a synthetic object. The probes run inside the Worker and use its KV, Durable Object and R2 bindings. The protected deploy separately checks the public health endpoint.
 
 The protected deploy calls the owner-only `POST /v1/ops/smoke-canary` on staging and production. On first use it seeds the fixture job, the seven-byte `canary/probe.txt` object and a randomly generated dedicated key. Later calls check what is already stored. The fixture job has a reserved ID outside the public job-ID format and no pending work. The key stays in the credentials KV entry `smoke_canary_key` and has no API scopes. The canary probes never call the upstream catalog or submit jobs.
 
@@ -12,4 +12,4 @@ Use the same filter in the reconcile or n8n watcher. Alert on `ok = false` for a
 
 ## Revoke or rotate the key
 
-Set `smoke_canary_key` to `revoked` in the production credentials KV namespace. Once the value propagates, the next run reports `canary_key_unavailable`; the provisioner preserves that value. To rotate it, delete the revoked value and call the owner-only provisioner as part of the protected deployment. It installs a fresh random key and re-seeds the fixed fixtures.
+Set `smoke_canary_key` to `revoked` in the production credentials KV namespace. Once the value propagates, the next run reports `canary_key_unavailable`. The provisioner preserves that value and the canary release check fails until a fresh key is installed. To rotate the key or restore a missing fixture, delete the KV entry through the release gate and run the protected deployment. The owner-only provisioner installs a fresh random key and re-seeds the fixed fixtures.
