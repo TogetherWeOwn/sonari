@@ -29,7 +29,10 @@ A private Rust Worker API over a music store's catalog: search, album/track/arti
 
 ## Engineering discipline
 - Follow `/home/ubuntu/t3-handoff/T3-WORKING-MODEL.md` for task execution, reviews and the release gate.
-- Run `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` and the wasm32 build locally before pushing. Keep PR checks lean by cancelling superseded runs.
+- Run `bash scripts/setup.sh` once per clone to install the required pre-push hook. Linked worktrees share the installation. Rerun setup after changes to `scripts/prepush.sh`.
+- Commit first, then run `scripts/prepush.sh` before pushing. Push only when it passes. The hook checks the outgoing Git refs and scans their commit patches with redacted Gitleaks output.
+- For Rust changes the check runs workspace format and Clippy (host and wasm32), package unit tests for the changed crates and their dependents, and the release Worker build. It checks the CI package files and the 10 MiB compressed Workers Paid upload limit. Deployment script changes run their local unit tests. Budget about three minutes with a warm Cargo cache.
+- Install Gitleaks 8.30.1 or later, Node.js, Python 3, and the CI Rust tools with `rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown` and `cargo +stable install worker-build --version 0.9.0 --locked`. Keep PR checks lean by cancelling superseded runs.
 
 ## Production key policy
 
