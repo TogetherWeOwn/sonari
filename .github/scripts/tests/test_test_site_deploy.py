@@ -12,6 +12,27 @@ deploy = importlib.import_module("deploy-worker")
 
 
 class TestSiteDeploy(unittest.TestCase):
+    def test_rehearsal_allowlist_preserves_existing_credential_policy(self):
+        signing_key = "fixture-callback-signing-key-with-unique-bytes"
+        rules = {
+            "owner": {"max_jobs_in_flight": 2},
+            "rehearsal-client": {
+                "key_sha256": "a" * 64, "scopes": ["catalog", "download"],
+                "callback_urls": ["https://work.example/callback"], "callback_signing_key": signing_key,
+            },
+        }
+        _, base = deploy.rehearsal_endpoint("ts-sonari-rehearsalprod", "5150")
+        callback = f"{base}/callback"
+        raw = json.dumps(rules).encode()
+        result = deploy.rehearsal_policy(raw, "rehearsal-client", callback, signing_key)
+        rules["rehearsal-client"]["callback_urls"].append(callback)
+        self.assertEqual(json.loads(result), rules)
+        self.assertEqual(deploy.rehearsal_policy(result, "rehearsal-client", callback, signing_key), result)
+        with self.assertRaises(ValueError):
+            deploy.rehearsal_policy(raw, "rehearsal-client", callback, "different-signing-key")
+        with self.assertRaises(ValueError):
+            deploy.rehearsal_policy(raw, "missing-client", callback, signing_key)
+
     @patch.dict(os.environ, {"OWNER_API_KEY": "configured-owner", "QOBUZ_APP_SECRET": "configured-app"})
     def test_load_credentials_are_generated_or_synthetic(self):
         keys, fixture = deploy.fixture_keys()
