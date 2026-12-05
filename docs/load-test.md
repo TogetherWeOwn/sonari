@@ -49,17 +49,19 @@ retest used the same fixture Worker package and the updated client. Cloudflare
 applies the request limit per location and synchronizes counts in the
 background. [Original run](https://github.com/TogetherWeOwn/sonari/actions/runs/47482161756) · [Unchanged retry](https://github.com/TogetherWeOwn/sonari/actions/runs/47483513254) · [Rate limit behavior](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/#accuracy)
 
-The corrected runner passed against `ts-sonari-load1796449579281x1-api` using
-fixture Worker commit `af07550b9db8f471ef3356330704fcf677465c20`. It finished in
-382.99 seconds including the cooldowns. The cleanup sweep removed the Worker,
-credential KV namespace, both queues and the private R2 bucket, then reported
-zero resources remaining.
+The corrected workflow passed on main at
+`59bd303f7df673049ebc7ceb03260f68da8f2e01`. The first attempt completed the
+workload and received HTTP 403 when reading Workers Observability. The second
+attempt collected telemetry and finished the workload in 354.90 seconds,
+including the cooldowns. Both attempts removed their Worker, credential KV
+namespace, both queues and private R2 bucket. Each cleanup inventory reported
+zero resources remaining. [First attempt](https://github.com/TogetherWeOwn/sonari/actions/runs/47486885809/attempts/1) · [Passing attempt and artifacts](https://github.com/TogetherWeOwn/sonari/actions/runs/47486885809/attempts/2)
 
 | Workload | Result | Wall time p50 / p95 |
 | --- | --- | ---: |
-| 54 simultaneous catalog requests, 27 search and 27 match | 54 HTTP 200 | 107.42 / 233.94 ms |
-| Album jobs across five waves | 20 complete, 60 tracks stored | 21.33 / 32.55 s |
-| 60 simultaneous signed file HEADs | 60 HTTP 200, cross-key HEAD HTTP 403 | 120.33 / 160.13 ms |
+| 54 simultaneous catalog requests, 27 search and 27 match | 54 HTTP 200 | 120.25 / 173.43 ms |
+| Album jobs across five waves | 20 complete, 60 tracks stored | 20.90 / 30.60 s |
+| 60 simultaneous signed file HEADs | 60 HTTP 200, cross-key HEAD HTTP 403 | 134.41 / 192.62 ms |
 
 The first wave submitted 20 album requests simultaneously. Four were admitted
 and 16 returned `jobs_in_flight_limit` 429s. Across all five waves, 48
@@ -71,20 +73,20 @@ submissions produced 20 admissions and 28 job-cap 429s.
 | `load-a` | 1 | 5 | 8 |
 | `load-b` | 1 | 5 | 8 |
 
-Over one connection at AMS, the hot key received 63 HTTP 200s and then
+Over one connection at IAD, the hot key received 61 HTTP 200s and then
 `rate_limit_exceeded` with `Retry-After: 60`. The control key received HTTP 200
 on the same connection.
 
 The first status burst returned 18 queued snapshots. The single consumer
-processed 60 single-message batches. The minimum estimated gap between
-transfer starts was 2.480 seconds. Cloudflare logged zero overlapping transfers
-and zero pacing retries. The active session produced one synthetic login and
-zero session-cache write errors.
+received 162 single-message batches. The transfer pacing check deferred work
+102 times before all 60 tracks completed. The minimum estimated gap between
+transfer starts was 2.008 seconds, with zero observed overlaps. The active
+session produced one synthetic login and zero session-cache write errors.
 
 | Cloudflare CPU sample | Samples | p50 | p95 |
 | --- | ---: | ---: | ---: |
-| Public HTTP fetch | 302 | 3 ms | 23 ms |
-| Queue invocation | 60 | 8 ms | 10 ms |
+| Public HTTP fetch | 296 | 2 ms | 24 ms |
+| Queue invocation, including pacing retries | 162 | 1 ms | 8 ms |
 
 ### KV write limit
 
