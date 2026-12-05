@@ -2364,7 +2364,7 @@
                   "tracks_ahead": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Tracks that are queued or running in other open jobs admitted before this one, which the single transfer queue serves first. 0 once one of this job's tracks is running, and for finished or cancelled jobs. Reads the ledger as it stands and can change between polls."
+                    "description": "Tracks that are queued or running in other open jobs admitted before this one, which the single transfer queue serves first. 0 once one of this job's tracks is running, and for finished or cancelled jobs. Counts jobs of every key, because they share the one transfer queue. The value is an estimate read from the ledger as it stands: it can change between polls, and a retried track rejoins the queue behind later jobs."
                   }
                 },
                 "required": ["tracks_ahead"]
