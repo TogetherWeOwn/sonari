@@ -228,8 +228,8 @@
             "name": "type",
             "in": "query",
             "required": false,
-            "description": "Featured album category, such as new-releases.",
-            "schema": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,80}$", "default": "new-releases"}
+            "description": "Featured album category. Matching is case-insensitive. Other values return invalid_featured_type without an upstream call.",
+            "schema": {"type": "string", "enum": ["most-streamed", "best-sellers", "new-releases", "press-awards", "editor-picks", "most-featured"], "default": "new-releases"}
           },
           {"$ref": "#/components/parameters/Limit"},
           {"$ref": "#/components/parameters/Offset"}

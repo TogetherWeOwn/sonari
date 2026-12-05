@@ -274,7 +274,14 @@ impl<'a> Route<'a> {
             }
             Self::Featured => {
                 let mut call = Call::new("album/getFeatured", Resource::Featured, 21600);
-                call.id("type", query.get("type").unwrap_or("new-releases"))?;
+                let kind = query
+                    .get("type")
+                    .unwrap_or("new-releases")
+                    .to_ascii_lowercase();
+                if !FEATURED_ALBUM_TYPES.contains(&kind.as_str()) {
+                    return Err(ApiError::INVALID_FEATURED_TYPE);
+                }
+                call.arg("type", kind);
                 call.page(&query)?;
                 call
             }
@@ -315,6 +322,17 @@ impl<'a> Route<'a> {
         Ok((call, resolved))
     }
 }
+
+/// Featured album categories the upstream accepts. Anything else is rejected here so an
+/// unknown value never costs an upstream call.
+const FEATURED_ALBUM_TYPES: [&str; 6] = [
+    "most-streamed",
+    "best-sellers",
+    "new-releases",
+    "press-awards",
+    "editor-picks",
+    "most-featured",
+];
 
 pub(crate) enum CatalogRequest {
     Upstream(Call, Option<CatalogRef>),
@@ -497,6 +515,44 @@ mod tests {
         cache_entry(path, &CALLER)
             .expect("catalog route has a cache entry")
             .0
+    }
+
+    #[test]
+    fn featured_albums_reject_unknown_types_before_any_upstream_call() {
+        let request = |path: &str| {
+            let url = Url::parse(&format!("https://example.test{path}")).unwrap();
+            Route::from_path(url.path()).catalog_request(&url)
+        };
+        for kind in [
+            "most-streamed",
+            "best-sellers",
+            "new-releases",
+            "press-awards",
+            "editor-picks",
+            "most-featured",
+            "Best-Sellers",
+        ] {
+            assert!(
+                request(&format!("/v1/featured?type={kind}")).is_ok(),
+                "{kind}"
+            );
+        }
+        assert!(request("/v1/featured").is_ok());
+        for kind in [
+            "bogus",
+            "albums",
+            "new_releases",
+            "",
+            "a%2Fb",
+            "new-releases%20",
+        ] {
+            let error = request(&format!("/v1/featured?type={kind}")).err();
+            assert_eq!(
+                error.map(|e| (e.status(), e.code())),
+                Some((400, "invalid_featured_type")),
+                "{kind}"
+            );
+        }
     }
 
     #[test]
