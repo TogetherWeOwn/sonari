@@ -7,6 +7,7 @@ mod error;
 mod jobs;
 mod keys;
 mod live_catalog;
+mod match_batch;
 mod matching;
 mod meta;
 mod openapi;
@@ -106,7 +107,7 @@ impl RequestLog {
 }
 
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
+async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     let started = now_ms();
     let path = req.path();
     let route = Route::from_path(&path);
@@ -115,7 +116,10 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         version: env.var("DEPLOY_COMMIT").ok().map(|value| value.to_string()),
         ..RequestLog::default()
     };
-    let (result, activity) = cost::measure(handle(&req, &env, &ctx, route, &mut log)).await;
+    let (result, activity) = cost::measure(handle(&mut req, &env, &ctx, route, &mut log)).await;
+    if matches!(route, Route::MatchBatch) {
+        log.cache_hit = activity.traffic.cache_hits > 0 && activity.traffic.cache_misses == 0;
+    }
     if let Some(hash) = log.usage_hash.take() {
         let traffic = if matches!(route, Route::TlsTrace) {
             cost::Traffic::default()
@@ -186,7 +190,7 @@ async fn queue(batch: MessageBatch<jobs::Task>, env: Env, _ctx: Context) -> Resu
 }
 
 async fn handle(
-    req: &Request,
+    req: &mut Request,
     env: &Env,
     ctx: &Context,
     route: Route<'_>,
@@ -260,6 +264,10 @@ async fn handle(
         return openapi::response(catalog_core::app_name(configured.as_deref()));
     }
     let url = req.url().map_err(|_| ApiError::INVALID_REQUEST_URL)?;
+    if matches!(route, Route::MatchBatch) {
+        let caller = caller.ok_or(ApiError::INTERNAL)?;
+        return match_batch::respond(req, env, &url, &caller.hash, log).await;
+    }
     // Direct transfers share the account-wide cap with job transfers.
     if let Route::TrackDownload(id) = route {
         let slot = jobs::TransferSlot::acquire(env).await?;

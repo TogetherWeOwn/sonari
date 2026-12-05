@@ -76,21 +76,6 @@ async fn handle(message: &Message<Task>, env: &Env) -> Next {
     }
 }
 
-pub(crate) fn max_concurrency(env: &Env) -> u32 {
-    let value = env
-        .var("QOBUZ_MAX_CONCURRENCY")
-        .ok()
-        .map(|value| value.to_string());
-    concurrency(value.as_deref())
-}
-
-fn concurrency(value: Option<&str>) -> u32 {
-    value
-        .and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(1)
-        .clamp(1, 2)
-}
-
 async fn run_track(
     env: &Env,
     source: &impl TrackSource,
@@ -103,7 +88,7 @@ async fn run_track(
         &Command::Acquire {
             id: id.to_owned(),
             track: index,
-            max_concurrency: max_concurrency(env),
+            max_concurrency: upstream::max_concurrency(env),
         },
     )
     .await
@@ -601,17 +586,7 @@ async fn post_callback(
 
 #[cfg(test)]
 mod tests {
-    use super::{concurrency, Task};
-
-    #[test]
-    fn account_concurrency_defaults_to_one_and_is_clamped_to_two() {
-        assert_eq!(concurrency(None), 1);
-        assert_eq!(concurrency(Some("invalid")), 1);
-        assert_eq!(concurrency(Some("0")), 1);
-        assert_eq!(concurrency(Some("1")), 1);
-        assert_eq!(concurrency(Some(" 2 ")), 2);
-        assert_eq!(concurrency(Some("16")), 2);
-    }
+    use super::Task;
 
     #[test]
     fn queue_messages_have_a_stable_shape() {

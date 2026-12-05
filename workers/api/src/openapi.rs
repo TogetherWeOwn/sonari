@@ -104,6 +104,48 @@ mod tests {
     }
 
     #[test]
+    fn match_batch_publishes_the_single_lookup_result_and_item_errors() {
+        let spec = document("Example").unwrap();
+        let schemas = &spec["components"]["schemas"];
+        let paths = &spec["paths"];
+        let result = &paths["/v1/match"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"];
+        let outcomes = &schemas["MatchBatchResult"]["properties"]["items"]["items"]["oneOf"];
+        assert_eq!(&outcomes[0]["$ref"], result);
+        assert_eq!(
+            outcomes[1]["$ref"],
+            "#/components/schemas/MatchBatchItemError"
+        );
+        let inputs = &schemas["MatchBatchRequest"]["properties"]["items"];
+        assert_eq!(inputs["minItems"], 1);
+        assert_eq!(inputs["maxItems"], 50);
+
+        let typescript = include_str!("../match-contract.ts");
+        let (_, error_types) = typescript
+            .split_once("export type MatchBatchItemErrorCode =")
+            .unwrap();
+        let codes: BTreeSet<_> = error_types
+            .split(';')
+            .next()
+            .unwrap()
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .collect();
+        let published: BTreeSet<_> = schemas["MatchBatchItemError"]["properties"]["error"]
+            ["properties"]["code"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|code| code.as_str().unwrap())
+            .collect();
+        assert_eq!(codes, published);
+        for code in codes {
+            assert!(spec["x-error-codes"].get(code).is_some(), "{code}");
+        }
+    }
+
+    #[test]
     fn every_worker_error_matches_the_openapi_contract() {
         let spec = document("Example").unwrap();
         let catalog = spec["x-error-codes"].as_object().unwrap();

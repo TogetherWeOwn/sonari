@@ -8,15 +8,17 @@ use std::collections::{BTreeMap, HashSet};
 use catalog_core::catalog::matching::{rank, same_upc, upc, Credit, Identity, Match, Preferences};
 use catalog_core::catalog::Resource;
 use catalog_core::resolve::Kind;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use worker::Url;
+use worker::{Env, Url};
 
 use crate::live_catalog::Client;
 use crate::meta::isrc;
-use crate::routes::{cache_key, Call, Query};
-use crate::ApiError;
+use crate::routes::{cache_key, Call, Query, SEARCH_TTL};
+use crate::{cost, now_ms, ApiError};
 
 const MAX_TERM: usize = 128;
+const DEFAULT_LIMIT: u32 = 10;
 const STRONG_MATCH: u64 = 98;
 
 pub(crate) struct Lookup {
@@ -34,29 +36,12 @@ enum Mode {
 impl Lookup {
     pub(crate) fn parse(url: &Url) -> Result<Self, ApiError> {
         let query = Query::parse(url)?;
-        let text = |key| {
-            query
-                .get(key)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        };
-        let limit = query.number("limit", 10)?;
+        let text = |key| query.get(key).and_then(nonblank);
+        let limit = query.number("limit", DEFAULT_LIMIT)?;
         if !(1..=50).contains(&limit) {
             return Err(ApiError::INVALID_PAGINATION);
         }
-        let mode = match (text("isrc"), text("upc"), text("artist"), text("title")) {
-            (Some(input), None, None, None) => {
-                Mode::Isrc(isrc(input).ok_or(ApiError::INVALID_ISRC)?)
-            }
-            (None, Some(input), None, None) => Mode::Upc(upc(input).ok_or(ApiError::INVALID_UPC)?),
-            (None, None, Some(artist), Some(title)) => {
-                if artist.len() > MAX_TERM || title.len() > MAX_TERM {
-                    return Err(ApiError::INVALID_SEARCH_QUERY);
-                }
-                Mode::Credit(Credit::new(artist, title))
-            }
-            _ => return Err(ApiError::INVALID_MATCH_QUERY),
-        };
+        let mode = Mode::parse(text("isrc"), text("upc"), text("artist"), text("title"))?;
         let duration = query
             .get("duration")
             .map(|value| {
@@ -76,18 +61,34 @@ impl Lookup {
                 _ => Err(ApiError::INVALID_EXPLICIT),
             })
             .transpose()?;
+        Ok(Self::new(mode, limit, duration, explicit))
+    }
+
+    pub(crate) fn from_item(item: Value) -> Result<Self, ApiError> {
+        let invalid = ApiError::INVALID_MATCH_QUERY;
+        let object = item.as_object().ok_or(invalid.clone())?;
+        let text = |key| object.get(key).and_then(Value::as_str);
+        let mode = match object.len() {
+            1 => Mode::parse(text("isrc"), text("upc"), None, None)?,
+            2 => Mode::parse(None, None, text("artist"), text("title"))?,
+            _ => return Err(invalid),
+        };
+        Ok(Self::new(mode, DEFAULT_LIMIT, None, None))
+    }
+
+    fn new(mode: Mode, limit: u32, duration: Option<u32>, explicit: Option<bool>) -> Self {
         let inferred_explicit = match &mode {
             Mode::Credit(credit) => credit.explicit(),
             _ => None,
         };
-        Ok(Self {
+        Self {
             mode,
             limit,
             preferences: Preferences {
                 duration,
                 explicit: explicit.or(inferred_explicit),
             },
-        })
+        }
     }
 
     pub(crate) fn cache_key(&self, url: &Url, caller_hash: &[u8; 32]) -> String {
@@ -117,7 +118,7 @@ impl Lookup {
         cache_key(url, caller_hash, "match/v2", &args)
     }
 
-    pub(crate) async fn find(&self, client: &Client<'_>) -> Result<Value, ApiError> {
+    async fn find(&self, client: &Client<'_>) -> Result<Value, ApiError> {
         let mut items = match &self.mode {
             Mode::Isrc(code) => {
                 let mut items = tracks(client, code, 50).await?;
@@ -135,6 +136,76 @@ impl Lookup {
         items.truncate(self.limit as usize);
         Ok(json!({ "items": items }))
     }
+}
+
+impl Mode {
+    fn parse(
+        isrc_input: Option<&str>,
+        upc_input: Option<&str>,
+        artist: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<Self, ApiError> {
+        match (isrc_input, upc_input, artist, title) {
+            (Some(input), None, None, None) => Ok(Self::Isrc(
+                isrc(input.trim()).ok_or(ApiError::INVALID_ISRC)?,
+            )),
+            (None, Some(input), None, None) => {
+                Ok(Self::Upc(upc(input.trim()).ok_or(ApiError::INVALID_UPC)?))
+            }
+            (None, None, Some(artist), Some(title)) => {
+                let (artist, title) = nonblank(artist)
+                    .zip(nonblank(title))
+                    .filter(|(artist, title)| artist.len() <= MAX_TERM && title.len() <= MAX_TERM)
+                    .ok_or(ApiError::INVALID_SEARCH_QUERY)?;
+                Ok(Self::Credit(Credit::new(artist, title)))
+            }
+            _ => Err(ApiError::INVALID_MATCH_QUERY),
+        }
+    }
+}
+
+fn nonblank(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct CachedMatch {
+    pub value: Value,
+    pub fresh_until: u64,
+}
+
+/// Reuse the caller-isolated canonical edge key for both match entry points.
+/// The prefix keeps match results separate from the credential entries in KV.
+pub(crate) async fn load(
+    lookup: &Lookup,
+    key: &str,
+    env: &Env,
+    client: &Client<'_>,
+) -> Result<(CachedMatch, bool), ApiError> {
+    let kv = env.kv("CREDENTIALS").ok();
+    let key = format!("match:v1:{}", key.rsplit('/').next().unwrap_or(key));
+    if let Some(kv) = &kv {
+        if let Ok(Some(entry)) = kv.get(&key).json::<CachedMatch>().await {
+            if entry.fresh_until > now_ms() {
+                cost::cache(true);
+                return Ok((entry, true));
+            }
+        }
+    }
+
+    cost::cache(false);
+    let value = lookup.find(client).await?;
+    let entry = CachedMatch {
+        value,
+        fresh_until: now_ms() + u64::from(SEARCH_TTL) * 1_000,
+    };
+    if let Some(kv) = kv.filter(|_| client.cacheable()) {
+        if let Ok(put) = kv.put(&key, &entry) {
+            let _ = put.expiration_ttl(u64::from(SEARCH_TTL)).execute().await;
+        }
+    }
+    Ok((entry, false))
 }
 
 async fn credit_tracks(

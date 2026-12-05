@@ -699,7 +699,7 @@ impl TransferSlot {
     /// Wait briefly for a free slot under the account-wide cap shared with job transfers.
     pub(crate) async fn acquire(env: &Env) -> Result<Self, ApiError> {
         let command = Command::Slot {
-            max_concurrency: consumer::max_concurrency(env),
+            max_concurrency: crate::upstream::max_concurrency(env),
         };
         for attempt in 0..DIRECT_SLOT_TRIES {
             if attempt > 0 {

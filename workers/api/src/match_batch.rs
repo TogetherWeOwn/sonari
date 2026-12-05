@@ -1,0 +1,253 @@
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+
+use futures_util::{stream, StreamExt};
+use serde_json::{json, Value};
+use worker::{Env, Request, Response, Url};
+
+use crate::live_catalog::Client;
+use crate::matching::{self, Lookup};
+use crate::{now_ms, upstream, ApiError, RequestLog};
+
+const MAX_ITEMS: usize = 50;
+// Allow 50 pairs of 128-byte terms even if ASCII characters are JSON-escaped.
+const MAX_BODY_BYTES: usize = 96 * 1024;
+
+struct Batch {
+    positions: Vec<Result<String, ApiError>>,
+    lookups: BTreeMap<String, Lookup>,
+}
+
+impl Batch {
+    fn parse(body: &[u8], url: &Url, caller_hash: &[u8; 32]) -> Result<Self, ApiError> {
+        let value = serde_json::from_slice(body).map_err(|_| ApiError::INVALID_JSON)?;
+        let Value::Object(mut object) = value else {
+            return Err(ApiError::INVALID_JSON);
+        };
+        let Some(Value::Array(items)) = object.remove("items").filter(|_| object.is_empty()) else {
+            return Err(ApiError::INVALID_JSON);
+        };
+        if !(1..=MAX_ITEMS).contains(&items.len()) {
+            return Err(ApiError::INVALID_MATCH_BATCH_SIZE);
+        }
+
+        let mut lookups = BTreeMap::new();
+        let positions = items
+            .into_iter()
+            .map(|item| {
+                let lookup = Lookup::from_item(item)?;
+                let key = lookup.cache_key(url, caller_hash);
+                lookups.entry(key.clone()).or_insert(lookup);
+                Ok(key)
+            })
+            .collect();
+        Ok(Self { positions, lookups })
+    }
+
+    async fn resolve<F>(self, concurrency: usize, lookup: impl Fn(String, Lookup) -> F) -> Value
+    where
+        F: Future<Output = Result<Value, ApiError>>,
+    {
+        // Each lookup may itself need multiple sequential upstream calls. Keep
+        // only this many lookups active and collapse duplicates within the batch.
+        let results: HashMap<_, _> = stream::iter(self.lookups)
+            .map(|(key, item)| {
+                let result = lookup(key.clone(), item);
+                async move { (key, result.await.unwrap_or_else(item_error)) }
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+        let items: Vec<_> = self
+            .positions
+            .into_iter()
+            .map(|position| match position {
+                Ok(key) => results[&key].clone(),
+                Err(error) => item_error(error),
+            })
+            .collect();
+        json!({ "items": items })
+    }
+}
+
+fn item_error(error: ApiError) -> Value {
+    json!({ "error": { "code": error.code() } })
+}
+
+pub(crate) async fn respond(
+    req: &mut Request,
+    env: &Env,
+    url: &Url,
+    caller_hash: &[u8; 32],
+    log: &mut RequestLog,
+) -> Result<Response, ApiError> {
+    let mut body = Vec::new();
+    let mut chunks = req.stream().map_err(|_| ApiError::INVALID_JSON)?;
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|_| ApiError::INVALID_JSON)?;
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(ApiError::BODY_TOO_LARGE);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let batch = Batch::parse(&body, url, caller_hash)?;
+    let started = now_ms();
+    let request_id = log.request_id.as_str();
+    let result = batch
+        .resolve(
+            upstream::max_concurrency(env) as usize,
+            |key, lookup| async move {
+                // A degraded lookup must never suppress caching for a different item.
+                let client = Client::new(env, request_id);
+                matching::load(&lookup, &key, env, &client)
+                    .await
+                    .map(|(entry, _)| entry.value)
+            },
+        )
+        .await;
+    log.upstream_ms = now_ms().saturating_sub(started);
+    Response::from_json(&result).map_err(|_| ApiError::INTERNAL)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::future::{pending, Future};
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    const CALLER: [u8; 32] = [1; 32];
+
+    fn url(path: &str) -> Url {
+        Url::parse(&format!("https://example.test{path}")).unwrap()
+    }
+
+    fn batch(items: Value) -> Batch {
+        Batch::parse(
+            json!({ "items": items }).to_string().as_bytes(),
+            &url("/v1/match/batch"),
+            &CALLER,
+        )
+        .ok()
+        .unwrap()
+    }
+
+    #[test]
+    fn batch_envelope_accepts_one_to_fifty_items() {
+        for value in [
+            b"null".as_slice(),
+            b"[]",
+            b"[[{}]]",
+            b"{}",
+            b"{\"items\":{}}",
+            b"{\"items\":[],\"other\":1}",
+        ] {
+            let result = Batch::parse(value, &url("/v1/match/batch"), &CALLER);
+            assert_eq!(result.err().unwrap().code(), "invalid_json");
+        }
+        for count in [0, 51] {
+            let body = json!({ "items": vec![json!({"isrc":"USSM19900543"}); count] });
+            let result = Batch::parse(
+                body.to_string().as_bytes(),
+                &url("/v1/match/batch"),
+                &CALLER,
+            );
+            assert_eq!(result.err().unwrap().code(), "invalid_match_batch_size");
+        }
+        let large_batch = batch(json!(vec![json!({"isrc":"USSM19900543"}); MAX_ITEMS]));
+        assert_eq!(large_batch.positions.len(), MAX_ITEMS);
+        assert_eq!(large_batch.lookups.len(), 1);
+    }
+
+    #[test]
+    fn same_normalized_lookup_shares_the_get_key_for_the_same_caller() {
+        for (item, query) in [
+            (json!({"isrc":"us-sm1-99-00543"}), "isrc=USSM19900543"),
+            (json!({"upc":"0886443927087"}), "upc=886443927087"),
+            (
+                json!({"artist":" Björk ", "title":"Jóga [Clean]"}),
+                "artist=Bj%C3%B6rk&title=J%C3%B3ga+%5BClean%5D",
+            ),
+        ] {
+            let batch = batch(json!([item]));
+            let get = url(&format!("/v1/match?{query}"));
+            let lookup = Lookup::parse(&get).ok().unwrap();
+            let key = batch.lookups.keys().next().unwrap();
+            assert_eq!(*key, lookup.cache_key(&get, &CALLER));
+            assert_ne!(*key, lookup.cache_key(&get, &[2; 32]));
+            let get = url(&format!("/v1/match?{query}&limit=11"));
+            assert_ne!(
+                *key,
+                Lookup::parse(&get).ok().unwrap().cache_key(&get, &CALLER)
+            );
+        }
+    }
+
+    #[test]
+    fn retains_positions_and_codes_for_duplicates_and_failed_items() {
+        let batch = batch(json!([
+            {"isrc":"USSM19900543"},
+            {"isrc":"invalid"},
+            {"upc":"886443927087"},
+            {"isrc":"us-sm1-99-00543"},
+            {"upc":"invalid"},
+            {"isrc":"USSM19900543","artist":null},
+            {"artist":"Björk","title":" "},
+            {"artist":"Björk","title":"Jóga"},
+            null,
+            {"isrc":7}
+        ]));
+        let isrc = batch.positions[0].as_ref().ok().unwrap().clone();
+        let upc = batch.positions[2].as_ref().ok().unwrap().clone();
+        let calls = Cell::new(0);
+        let result = pin!(batch.resolve(2, |key, _| {
+            calls.set(calls.get() + 1);
+            let result = if key == isrc {
+                Ok(json!({ "items": [{"track_id":"1"}] }))
+            } else if key == upc {
+                Err(ApiError::UPSTREAM_UNAVAILABLE)
+            } else {
+                Ok(json!({ "items": [] }))
+            };
+            std::future::ready(result)
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(
+            result.poll(&mut cx),
+            Poll::Ready(json!({"items":[
+                {"items":[{"track_id":"1"}]},
+                {"error":{"code":"invalid_isrc"}},
+                {"error":{"code":"upstream_unavailable"}},
+                {"items":[{"track_id":"1"}]},
+                {"error":{"code":"invalid_upc"}},
+                {"error":{"code":"invalid_match_query"}},
+                {"error":{"code":"invalid_search_query"}},
+                {"items":[]},
+                {"error":{"code":"invalid_match_query"}},
+                {"error":{"code":"invalid_match_query"}}
+            ]}))
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn respects_the_configured_in_flight_limit() {
+        for limit in [1, 2] {
+            let batch = batch(json!([
+                {"isrc":"USSM19900543"},
+                {"isrc":"USSM19900544"},
+                {"isrc":"USSM19900545"},
+            ]));
+            let started = Cell::new(0);
+            let mut result = pin!(batch.resolve(limit, |_, _| {
+                started.set(started.get() + 1);
+                pending::<Result<Value, ApiError>>()
+            }));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(result.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(started.get(), limit);
+        }
+    }
+}

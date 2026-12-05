@@ -1006,11 +1006,7 @@
             "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
             "content": {
               "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/MatchCandidate"}}},
-                  "required": ["items"]
-                }
+                "schema": {"$ref": "#/components/schemas/MatchResult"}
               }
             }
           },
@@ -1021,6 +1017,32 @@
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
           "502": {"$ref": "#/components/responses/Error502"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/match/batch": {
+      "post": {
+        "operationId": "matchTracksBatch",
+        "summary": "Find candidate catalog tracks for up to 50 lookups",
+        "description": "Supply 1 to 50 lookups in items. The response has one entry per input in the same order, including duplicates. A successful entry contains up to 10 candidates, as in GET /v1/match with default options. No candidates is a success with an empty items array. An invalid or failed lookup returns an error code at its position while other lookups continue. The request accepts up to 96 KiB of JSON.",
+        "x-access": "catalog",
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MatchBatchRequest"}}}
+        },
+        "responses": {
+          "200": {
+            "description": "Ordered lookup outcomes, including per-item errors.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/MatchBatchResult"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "401": {"$ref": "#/components/responses/Error401"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
         }
       }
@@ -1892,6 +1914,7 @@
                   "invalid_key_id",
                   "invalid_key_label",
                   "invalid_library_type",
+                  "invalid_match_batch_size",
                   "invalid_match_query",
                   "invalid_max_retries",
                   "invalid_overlap",
@@ -2499,6 +2522,99 @@
         },
         "required": ["albums", "tracks", "artists"]
       },
+      "MatchBatchLookup": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["isrc"],
+            "properties": {"isrc": {"type": "string", "description": "Track ISRC. Case and hyphens are ignored."}}
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["upc"],
+            "properties": {"upc": {"type": "string", "description": "12 or 13 digits, or 14 digits starting with zero."}}
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["artist", "title"],
+            "properties": {
+              "artist": {"type": "string", "minLength": 1, "description": "Up to 128 UTF-8 bytes after trimming."},
+              "title": {"type": "string", "minLength": 1, "description": "Up to 128 UTF-8 bytes after trimming."}
+            }
+          }
+        ]
+      },
+      "MatchBatchRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"$ref": "#/components/schemas/MatchBatchLookup"}}
+        }
+      },
+      "MatchBatchResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "oneOf": [
+                {"$ref": "#/components/schemas/MatchResult"},
+                {"$ref": "#/components/schemas/MatchBatchItemError"}
+              ]
+            }
+          }
+        }
+      },
+      "MatchBatchItemError": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code"],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "internal_error",
+                  "invalid_identifier",
+                  "invalid_isrc",
+                  "invalid_match_query",
+                  "invalid_search_query",
+                  "invalid_upc",
+                  "job_ledger_unavailable",
+                  "not_found",
+                  "session_expired",
+                  "upstream_authentication_required",
+                  "upstream_catalog_timeout",
+                  "upstream_circuit_open",
+                  "upstream_credentials_unavailable",
+                  "upstream_error",
+                  "upstream_rate_limited",
+                  "upstream_rejected_query",
+                  "upstream_unavailable"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "MatchResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["items"],
+        "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/MatchCandidate"}}}
+      },
       "MatchCandidate": {
         "type": "object",
         "properties": {
@@ -3037,6 +3153,7 @@
     "invalid_key_id": {"statuses": [400], "meaning": "The credential ID must be the 64 lowercase hex characters returned by inventory.", "retryable": false},
     "invalid_key_label": {"statuses": [400], "meaning": "The callback policy label must be between 1 and 64 UTF-8 bytes.", "retryable": false},
     "invalid_library_type": {"statuses": [400], "meaning": "The requested library filter is unsupported for this route.", "retryable": false},
+    "invalid_match_batch_size": {"statuses": [400], "meaning": "A match batch must contain between 1 and 50 items.", "retryable": false},
     "invalid_match_query": {
       "statuses": [400],
       "meaning": "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together.",
