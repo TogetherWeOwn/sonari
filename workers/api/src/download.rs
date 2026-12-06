@@ -13,6 +13,7 @@ use worker::{
     ResponseBody, Url,
 };
 
+use crate::cost::{self, Phase};
 use crate::jobs::{Chunks, CoverCache, SourceError};
 use crate::routes::{Call, Query};
 use crate::session_rejection::SessionRejection;
@@ -267,8 +268,16 @@ pub(crate) async fn open_job_file(
 ) -> Result<JobFile, SourceError> {
     let quality = previous.map_or(quality, |source| source.format_id);
     let open = async || {
-        let file = track_file::resolve(env, track_id, quality, None).await?;
-        let (response, guard) = fetch_file(env, file.url.expose(), Some(offset)).await?;
+        let file = cost::timed(
+            Phase::FileUrl,
+            track_file::resolve(env, track_id, quality, None),
+        )
+        .await?;
+        let (response, guard) = cost::timed(
+            Phase::SourceConnect,
+            fetch_file(env, file.url.expose(), Some(offset)),
+        )
+        .await?;
         Ok::<_, ApiError>((file.format_id, response, guard))
     };
     let (mut format_id, mut response, mut guard) =

@@ -64,11 +64,7 @@ impl Transfer<'_> {
             body,
             version,
             format_id,
-        } = cost::timed(
-            Phase::SourceOpen,
-            download::open_job_file(self.env, track_id, self.job.quality, 0, None),
-        )
-        .await?;
+        } = download::open_job_file(self.env, track_id, self.job.quality, 0, None).await?;
         let Some(source) = version.filter(|version| version.bytes > PART_BYTES as u64) else {
             // Only confirmed ranges with a strong validator can be spliced safely.
             return Ok(OriginalAudio {
@@ -120,15 +116,12 @@ impl Transfer<'_> {
             return self.finish(key, checkpoint, None, usage).await;
         }
         let upload = self.resume(&key, &checkpoint)?;
-        let file = cost::timed(
-            Phase::SourceOpen,
-            download::open_job_file(
-                self.env,
-                track_id,
-                self.job.quality,
-                offset,
-                Some(&checkpoint.source),
-            ),
+        let file = download::open_job_file(
+            self.env,
+            track_id,
+            self.job.quality,
+            offset,
+            Some(&checkpoint.source),
         )
         .await?;
         console_log!(
