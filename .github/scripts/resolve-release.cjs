@@ -31,7 +31,7 @@ const STABLE_TAG = new RegExp(`^${PREFIX}v${CORE}$`);
 const PRERELEASE_TAG = (channel) =>
   VERSION_SCHEME === "calver-yyyy.mmdd.n" && channel === "nightly"
     ? new RegExp(`^${PREFIX}v${CORE}-nightly\\.(\\d+)$`)
-    : new RegExp(`^${PREFIX}v${CORE}-${channel}\\.(\\d{8})\\.(\\d+)$`);
+    : new RegExp(`^${PREFIX}v${CORE}-${escapeRegExp(channel)}\\.(\\d{8})\\.(\\d+)$`);
 
 const LABELS = {
   nightly: "Nightly",
@@ -195,6 +195,7 @@ function main(argv) {
     );
   } else if (command === "previous") {
     const channel = flags.channel ?? "stable";
+    if (channel !== "stable" && !(channel in LABELS)) throw new Error(`Unsupported release channel: ${channel}`);
     emit(
       { previous_tag: resolvePreviousTag(listTags(), channel, flags["current-tag"] ?? "") },
       githubOutput,
