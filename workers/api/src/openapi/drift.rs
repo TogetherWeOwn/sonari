@@ -9,7 +9,8 @@
 use catalog_core::catalog::matching::{rank, Identity, Match, Preferences};
 use catalog_core::catalog::Resource;
 use catalog_core::jobs::{
-    plan, CallbackState, CreateRequest, Job, JobKind, JobStatus, Meta, StoredFile, TaskState,
+    plan, CallbackState, CreateRequest, Job, JobKind, JobStatus, Meta, SourceVersion, StoredFile,
+    TaskState, TransferCheckpoint, UploadCheckpoint, PART_BYTES,
 };
 use catalog_core::resolve::Kind;
 use serde_json::{json, Value};
@@ -248,6 +249,16 @@ fn job_states() -> Vec<Job> {
     let mut running = job(true);
     running.tracks[0].state = TaskState::Running;
     running.tracks[0].attempts = 1;
+    running.tracks[0].transfer = Some(TransferCheckpoint {
+        generation: 1,
+        upload_id: "upload".to_owned(),
+        source: SourceVersion {
+            bytes: PART_BYTES as u64 * 3,
+            etag: "source".to_owned(),
+            format_id: 27,
+        },
+        parts: vec!["one".to_owned()],
+    });
     running.callback.state = CallbackState::Pending;
     running.callback.next_at = Some(1_700_000_060_000);
 
@@ -304,7 +315,24 @@ fn job_states() -> Vec<Job> {
     cancelled.tracks[0].state = TaskState::Done;
     cancelled.tracks[0].file = Some(stored("01 - Track.flac", "audio/flac", Some(27)));
     assert!(Meta::default().cancel(&mut cancelled, 1_700_000_100_000));
-    vec![queued, running, done, partial, failed, cancelled]
+    // Every stage a running track reports, and a track still waiting for its first part.
+    let mut stages = job(false);
+    for (track, stage) in stages.tracks.iter_mut().zip(0..) {
+        track.state = TaskState::Running;
+        if stage > 0 {
+            track.transfer = running.tracks[0].transfer.clone().map(|mut transfer| {
+                transfer.parts = vec!["part".to_owned(); if stage == 1 { 3 } else { 1 }];
+                transfer
+            });
+        }
+        if stage > 1 {
+            track.upload = Some(UploadCheckpoint {
+                file: stored("01 - Track.flac", "audio/flac", Some(27)),
+                etag: "retained".to_owned(),
+            });
+        }
+    }
+    vec![queued, running, done, partial, failed, cancelled, stages]
 }
 
 #[test]

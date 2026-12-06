@@ -131,6 +131,68 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+/// Where a track is in its transfer, as reported on job status.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackStage {
+    Queued,
+    Downloading,
+    Tagging,
+    Copying,
+    Done,
+}
+
+impl TrackTask {
+    /// The stage and byte counters read from state the ledger already holds. Nothing here
+    /// needs a ledger write: a running track's stage follows the checkpoints it saves.
+    /// Failed tracks report no stage. `bytes_total` stays unknown until the first part
+    /// of a fresh transfer is checkpointed.
+    pub fn progress(&self) -> TrackProgress {
+        let (stage, bytes_done, bytes_total) = match self.state {
+            TaskState::Failed => (None, None, None),
+            TaskState::Queued => (Some(TrackStage::Queued), None, None),
+            TaskState::Done => {
+                let bytes = self.file.as_ref().map(|file| file.bytes);
+                (Some(TrackStage::Done), bytes, bytes)
+            }
+            TaskState::Running => {
+                let source = self.transfer.as_ref();
+                let complete = source
+                    .map(|transfer| transfer.source.bytes)
+                    .or_else(|| self.upload.as_ref().map(|upload| upload.file.bytes));
+                if self.upload.is_some() {
+                    (Some(TrackStage::Copying), complete, complete)
+                } else if let Some(transfer) = source {
+                    let total = transfer.source.bytes;
+                    if transfer.offset() >= total {
+                        (Some(TrackStage::Tagging), Some(total), Some(total))
+                    } else {
+                        (
+                            Some(TrackStage::Downloading),
+                            Some(transfer.offset()),
+                            Some(total),
+                        )
+                    }
+                } else {
+                    (Some(TrackStage::Downloading), Some(0), None)
+                }
+            }
+        };
+        TrackProgress {
+            stage,
+            bytes_done,
+            bytes_total,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrackProgress {
+    pub stage: Option<TrackStage>,
+    pub bytes_done: Option<u64>,
+    pub bytes_total: Option<u64>,
+}
+
 /// Identifies the immutable CDN representation across signed URLs. The URL itself
 /// never enters the ledger.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -438,6 +500,7 @@ impl Job {
             .tracks
             .iter()
             .map(|track| {
+                let progress = track.progress();
                 json!({
                     "track_id": track.track_id,
                     "disc_number": track.disc,
@@ -445,6 +508,9 @@ impl Job {
                     "title": track.title,
                     "isrc": track.isrc,
                     "status": track.state,
+                    "stage": progress.stage,
+                    "bytes_done": progress.bytes_done,
+                    "bytes_total": progress.bytes_total,
                     "attempts": track.attempts,
                     "retry_count": track.retry_count,
                     "last_error_code": track.last_error_code.as_ref().or(track.error.as_ref()),
@@ -1318,6 +1384,88 @@ fn seconds_until(time: u64, now: u64) -> u32 {
 mod tests {
     use super::super::{CreateRequest, JobKind, Plan, PlannedTrack};
     use super::*;
+
+    #[test]
+    fn a_running_track_reports_its_stage_and_bytes_from_its_checkpoints() {
+        let part = super::super::PART_BYTES as u64;
+        let mut job = job("progress", 2, false);
+        let mut meta = Meta::default();
+        meta.admit(&job, 1, 0);
+        let fields = |job: &Job, index: usize| {
+            let track = &job.detail()["tracks"][index];
+            (
+                track["stage"].clone(),
+                track["bytes_done"].clone(),
+                track["bytes_total"].clone(),
+            )
+        };
+        assert_eq!(fields(&job, 0), (json!("queued"), Value::Null, Value::Null));
+        let token = go(&mut meta, &mut job, 0, 0);
+        assert_eq!(
+            fields(&job, 0),
+            (json!("downloading"), json!(0), Value::Null)
+        );
+        let mut checkpoint = TransferCheckpoint {
+            generation: token,
+            upload_id: "multipart-id".into(),
+            source: SourceVersion {
+                bytes: part * 2 + 5,
+                etag: "source-etag".into(),
+                format_id: 7,
+            },
+            parts: vec!["one".into()],
+        };
+        assert!(meta.checkpoint_transfer(&mut job, 0, token, Some(checkpoint.clone()), 1));
+        assert_eq!(
+            fields(&job, 0),
+            (json!("downloading"), json!(part), json!(part * 2 + 5))
+        );
+        checkpoint.parts.push("two".into());
+        assert!(meta.checkpoint_transfer(&mut job, 0, token, Some(checkpoint.clone()), 2));
+        assert_eq!(
+            fields(&job, 0),
+            (json!("downloading"), json!(part * 2), json!(part * 2 + 5))
+        );
+        checkpoint.parts.push("three".into());
+        assert!(meta.checkpoint_transfer(&mut job, 0, token, Some(checkpoint), 3));
+        let total = json!(part * 2 + 5);
+        assert_eq!(
+            fields(&job, 0),
+            (json!("tagging"), total.clone(), total.clone())
+        );
+        let upload = UploadCheckpoint {
+            file: StoredFile {
+                name: "01-01.flac".into(),
+                bytes: part * 2 + 9,
+                content_type: "audio/flac".into(),
+                format_id: Some(7),
+            },
+            etag: "etag".into(),
+        };
+        assert!(meta.checkpoint_upload(&mut job, 0, token, upload.clone(), 4));
+        assert_eq!(fields(&job, 0), (json!("copying"), total.clone(), total));
+        // A retained track copies without a transfer checkpoint of its own.
+        let second = go(&mut meta, &mut job, 1, 10_000);
+        assert!(meta.checkpoint_upload(&mut job, 1, second, upload, 10_001));
+        let size = json!(part * 2 + 9);
+        assert_eq!(fields(&job, 1), (json!("copying"), size.clone(), size));
+        meta.complete(&mut job, 1, second, stored("01-02.flac"), 10_002);
+        assert_eq!(fields(&job, 1), (json!("done"), json!(10), json!(10)));
+        assert!(!job.detail().to_string().contains("multipart-id"));
+    }
+
+    #[test]
+    fn a_failed_track_reports_no_stage() {
+        let mut job = job("failed-progress", 1, false);
+        let mut meta = Meta::default();
+        meta.admit(&job, 1, 0);
+        let token = go(&mut meta, &mut job, 0, 0);
+        meta.complete(&mut job, 0, token, failure(false), 1);
+        let track = &job.detail()["tracks"][0];
+        assert!(track["stage"].is_null());
+        assert!(track["bytes_done"].is_null());
+        assert!(track["bytes_total"].is_null());
+    }
 
     #[test]
     fn restricted_tracks_keep_the_store_reason_until_retried() {

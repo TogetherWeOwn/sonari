@@ -2389,6 +2389,21 @@
                     "title": {"type": ["string", "null"]},
                     "isrc": {"type": ["string", "null"]},
                     "status": {"type": "string", "enum": ["queued", "running", "done", "failed"]},
+                    "stage": {
+                      "type": ["string", "null"],
+                      "enum": ["queued", "downloading", "tagging", "copying", "done", null],
+                      "description": "Where the track is in its transfer. queued: waiting for a transfer or retry. downloading: running and still receiving the source audio. This also covers the short start before the first part is recorded, and the check of audio the service already holds. tagging: the source audio is complete and the tags are being written. copying: the finished file is being written into the job. done: the file is stored. Null for failed tracks. Read from the track's saved progress, so it can lag the transfer by up to one part."
+                    },
+                    "bytes_done": {
+                      "type": ["integer", "null"],
+                      "minimum": 0,
+                      "description": "Source audio bytes received so far. It advances one 6 MiB part at a time and equals bytes_total from tagging onward. Null for queued and failed tracks. For a done track it is the stored file size."
+                    },
+                    "bytes_total": {
+                      "type": ["integer", "null"],
+                      "minimum": 0,
+                      "description": "Size of the source audio, known once the first part is recorded. Null until then, and for queued and failed tracks. For a done track it is the stored file size."
+                    },
                     "attempts": {
                       "type": "integer",
                       "minimum": 0,
@@ -2420,6 +2435,9 @@
                     "title",
                     "isrc",
                     "status",
+                    "stage",
+                    "bytes_done",
+                    "bytes_total",
                     "attempts",
                     "retry_count",
                     "last_error_code",
