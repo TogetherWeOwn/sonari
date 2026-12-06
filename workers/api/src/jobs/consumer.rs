@@ -724,7 +724,7 @@ mod tests {
             track: 0,
         };
         let callback = Task::Callback { job: "j".into() };
-        assert_eq!(batch_concurrency(&[track.clone()]), 1);
+        assert_eq!(batch_concurrency(std::slice::from_ref(&track)), 1);
         assert_eq!(batch_concurrency(&[copy(0), track]), 1);
         assert_eq!(batch_concurrency(&[callback, copy(1)]), 1);
         assert_eq!(batch_concurrency(&[]), 1);
