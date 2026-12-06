@@ -765,7 +765,7 @@ mod tests {
     fn only_audio_that_stays_servable_is_handed_to_the_copy_queue() {
         // A fresh object with complete tags serves a copy for a day; one with incomplete
         // tags needs a repair within a minute, which the copy queue would send back.
-        assert!(HANDOFF_FRESH_MS >= TAG_REPAIR_AGE_MS);
+        const { assert!(HANDOFF_FRESH_MS >= TAG_REPAIR_AGE_MS) };
         assert!(!refresh_due(true, 10, 10 + HANDOFF_FRESH_MS));
         assert!(refresh_due(false, 10, 10 + HANDOFF_FRESH_MS));
     }
