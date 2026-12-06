@@ -110,7 +110,9 @@ pub(crate) async fn timed<F: Future>(phase: Phase, future: F) -> F::Output {
 const TRACK_PHASES_POINT: &str = "job_phases";
 
 /// One Analytics Engine point per finished track delivery: wall and byte totals, then one
-/// column per phase in `Phase` order. Deployments without the dataset skip it.
+/// column per phase in `Phase` order. Deployments without the dataset skip it. Blob 3 is
+/// the column layout: `v2` turned the combined `source_open` column into `file_url`
+/// and appended `source_connect` (`v1` had neither).
 pub(crate) fn write_track_phases(
     env: &worker::Env,
     outcome: &str,
@@ -128,7 +130,7 @@ pub(crate) fn write_track_phases(
         .collect();
     let written = worker::AnalyticsEngineDataPointBuilder::new()
         .indexes([TRACK_PHASES_POINT])
-        .blobs([TRACK_PHASES_POINT, outcome, "v1"])
+        .blobs([TRACK_PHASES_POINT, outcome, "v2"])
         .doubles(doubles)
         .write_to(&dataset);
     if written.is_err() {

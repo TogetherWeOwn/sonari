@@ -29,8 +29,9 @@ phases! {
     Acquire => "acquire",
     // Upstream track metadata, cover and tag assembly.
     Tags => "tags",
-    // Upstream signed file URL and the file request, up to the response headers.
-    SourceOpen => "source_open",
+    // Upstream signed file URL call, including its upstream pacing wait and any session or
+    // credential retry. Together with `source_connect` it replaces the old `source_open`.
+    FileUrl => "file_url",
     // Temporary multipart upload creation in R2.
     MultipartCreate => "mp_create",
     // Waiting for the next upstream body chunk.
@@ -59,6 +60,8 @@ phases! {
     TmpDelete => "tmp_delete",
     // Ledger completion at the end of the delivery.
     Complete => "complete",
+    // The file request on the signed URL, from its pacing wait up to the response headers.
+    SourceConnect => "source_connect",
 }
 
 #[derive(Clone, Copy, Default)]
@@ -121,7 +124,15 @@ mod tests {
         for (slot, phase) in ALL.into_iter().enumerate() {
             assert_eq!(phase as usize, slot);
         }
-        assert_eq!(ALL.len(), 17);
+        assert_eq!(ALL.len(), 18);
+    }
+
+    #[test]
+    fn source_open_is_split_into_the_signed_url_call_and_the_file_request() {
+        assert_eq!(Phase::FileUrl.name(), "file_url");
+        assert_eq!(Phase::SourceConnect.name(), "source_connect");
+        assert!(ALL.iter().all(|phase| phase.name() != "source_open"));
+        assert_eq!(ALL[ALL.len() - 1], Phase::SourceConnect);
     }
 
     #[test]
