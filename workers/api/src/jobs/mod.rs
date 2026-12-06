@@ -8,6 +8,7 @@ mod dedupe;
 mod file_range;
 pub(crate) mod ledger;
 pub(crate) mod list;
+mod parts;
 mod playlist;
 mod source;
 mod storage;
