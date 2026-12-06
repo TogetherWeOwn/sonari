@@ -25,6 +25,8 @@ use crate::cost::{self, Phase};
 use crate::{now_ms, upstream};
 
 const ASSET_ATTEMPTS: u32 = 3;
+/// The copy queue's `max_batch_size`: one job's retained tracks and its cover copy together.
+const COPY_BATCH_CONCURRENCY: usize = 8;
 const PDF: &str = "application/pdf";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -69,20 +71,42 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
             return;
         }
     };
+    let concurrency = batch_concurrency(messages.iter().map(|message| message.body()));
+    // The copy queue's batches are not transfer batches; the load test counts only the latter.
     #[cfg(feature = "load-fixtures")]
-    console_log!(
-        "{}",
-        json!({"event": "load_queue_batch", "batch_size": messages.len()})
-    );
-    for message in messages {
-        match handle(&message, env).await {
-            Next::Ack => message.ack(),
-            Next::Retry(delay) => message.retry_with_options(
-                &QueueRetryOptionsBuilder::new()
-                    .with_delay_seconds(delay)
-                    .build(),
-            ),
-        }
+    if concurrency == 1 {
+        console_log!(
+            "{}",
+            json!({"event": "load_queue_batch", "batch_size": messages.len()})
+        );
+    }
+    stream::iter(messages)
+        .for_each_concurrent(concurrency, |message| async move {
+            match handle(&message, env).await {
+                Next::Ack => message.ack(),
+                Next::Retry(delay) => message.retry_with_options(
+                    &QueueRetryOptionsBuilder::new()
+                        .with_delay_seconds(delay)
+                        .build(),
+                ),
+            }
+        })
+        .await;
+}
+
+/// How many messages of one batch run at once. A batch made only of copy and asset messages
+/// moves bytes inside R2 or hands a track on, so its messages overlap instead of waiting for
+/// each other: the platform starts extra consumers slowly, which left a job of retained tracks
+/// copying one track at a time. Any other batch, including every transfer batch, runs its
+/// messages one by one.
+fn batch_concurrency<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> usize {
+    let mut tasks = tasks.into_iter().peekable();
+    let light = tasks.peek().is_some()
+        && tasks.all(|task| matches!(task, Task::Copy { .. } | Task::Assets { .. }));
+    if light {
+        COPY_BATCH_CONCURRENCY
+    } else {
+        1
     }
 }
 
@@ -678,7 +702,33 @@ async fn post_callback(
 
 #[cfg(test)]
 mod tests {
-    use super::Task;
+    use super::{batch_concurrency, Task, COPY_BATCH_CONCURRENCY};
+
+    fn copy(track: usize) -> Task {
+        Task::Copy {
+            job: "j".into(),
+            track,
+        }
+    }
+
+    #[test]
+    fn copy_and_asset_batches_overlap_their_messages() {
+        let batch = [copy(0), copy(1), Task::Assets { job: "j".into() }];
+        assert_eq!(batch_concurrency(&batch), COPY_BATCH_CONCURRENCY);
+    }
+
+    #[test]
+    fn a_batch_with_any_transfer_or_callback_message_runs_one_at_a_time() {
+        let track = Task::Track {
+            job: "j".into(),
+            track: 0,
+        };
+        let callback = Task::Callback { job: "j".into() };
+        assert_eq!(batch_concurrency(&[track.clone()]), 1);
+        assert_eq!(batch_concurrency(&[copy(0), track]), 1);
+        assert_eq!(batch_concurrency(&[callback, copy(1)]), 1);
+        assert_eq!(batch_concurrency(&[]), 1);
+    }
 
     #[test]
     fn queue_messages_have_a_stable_shape() {
