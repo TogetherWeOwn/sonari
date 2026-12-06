@@ -174,7 +174,7 @@ mod tests {
         for total in [8, 6] {
             let (result, written) = run(vec![Ok(b"abcdefghi")], total);
             assert_eq!(result, Err(SourceError::retryable("file_fetch_failed")));
-            assert!(written.len() <= 1, "{written:?}");
+            assert_eq!(written, [b"abcd".to_vec()], "total {total}");
         }
     }
 
@@ -240,20 +240,20 @@ mod tests {
 
     #[test]
     fn a_write_that_is_running_finishes_before_a_read_error_is_returned() {
-        let finished = Cell::new(false);
-        let body = chunks(vec![Ok(b"abcdefgh"), Err(SourceError::retryable("reset"))]);
+        let finished = Cell::new(0);
+        let body = chunks(vec![Ok(b"abcd"), Err(SourceError::retryable("reset"))]);
         let result = drive(store_parts(body, 4, 12, async |_| {
             pause().await;
-            finished.set(true);
+            finished.set(finished.get() + 1);
             Ok(())
         }));
         assert_eq!(result, Err(SourceError::retryable("reset")));
-        assert!(finished.get());
+        assert_eq!(finished.get(), 1);
     }
 
     #[test]
     fn a_write_failure_is_returned_before_the_read_result() {
-        let body = chunks(vec![Ok(b"abcdefgh"), Err(SourceError::retryable("reset"))]);
+        let body = chunks(vec![Ok(b"abcd"), Err(SourceError::retryable("reset"))]);
         let result = drive(store_parts(body, 4, 12, async |_| {
             Err(SourceError::retryable("storage_error"))
         }));

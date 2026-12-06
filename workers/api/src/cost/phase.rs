@@ -1,8 +1,10 @@
 //! Wall-clock phases of one queue track delivery. Each phase is a leaf wait, so the
 //! phase times add up to (almost) the delivery wall time. The Workers clock only moves
 //! at I/O, so pure CPU work shows up in whichever phase's await ends next. The tag lookup
-//! runs alongside the source transfer, so `tags` overlaps the source phases and the sum
-//! can exceed the wall time by up to that overlap.
+//! runs alongside the source transfer, so `tags` overlaps the source phases. The next source
+//! part is also read while the previous one is stored, so `source_read` overlaps
+//! `part_lease`, `part_write` and `part_checkpoint`. The sum can exceed the wall time by
+//! the length of those overlaps.
 
 use serde_json::{json, Map, Value};
 
