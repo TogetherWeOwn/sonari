@@ -63,6 +63,9 @@ phases! {
     Handoff => "handoff",
 }
 
+// Wall time and bytes plus one column per phase must fit one Analytics Engine data point.
+const _: () = assert!(ALL.len() + 2 <= 20);
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Phases {
     ms: [u64; ALL.len()],

@@ -565,6 +565,10 @@ pub struct Lease {
     /// account transfer slot and does not advance the transfer start interval.
     #[serde(default)]
     copy: bool,
+    /// The first copy lease after a handoff spent no transfer attempt, so a ledger outage
+    /// has none to return.
+    #[serde(default)]
+    uncharged: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -919,6 +923,7 @@ impl Meta {
             recover_only: recover,
             discarded: false,
             copy,
+            uncharged: handed_off,
         });
         if recover {
             Acquire::Recover { token }
@@ -1017,6 +1022,7 @@ impl Meta {
             recover_only: false,
             discarded: false,
             copy: false,
+            uncharged: false,
         });
         Some(token)
     }
@@ -1086,6 +1092,7 @@ impl Meta {
                 if retryable
                     && error == LEDGER_UNAVAILABLE_CODE
                     && !lease.recover_only
+                    && !lease.uncharged
                     && task.ledger_retries < MAX_LEDGER_RETRIES
                 {
                     // The outage was ours, not the store's. Return the attempt so a
@@ -1878,6 +1885,31 @@ mod tests {
         assert_eq!(finished, Completion::default());
         assert_eq!(album.tracks[0].state, TaskState::Done);
         assert!(album.tracks[0].upload.is_none());
+    }
+
+    #[test]
+    fn a_ledger_outage_in_a_handed_off_copy_returns_no_attempt() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 1, false);
+        meta.admit(&album, 1, 0);
+        let transfer = go(&mut meta, &mut album, 0, 0);
+        album.tracks[0].attempts = 2;
+        album.retries_used = 1;
+        assert!(meta.checkpoint_upload(&mut album, 0, transfer, handed_off_upload(true), 1));
+        assert!(meta.handoff(&mut album, 0, transfer, 2));
+        let copy = copy_go(&mut meta, &mut album, 0, 3);
+        let outage = Outcome::Failed {
+            error: LEDGER_UNAVAILABLE_CODE.into(),
+            retryable: true,
+            retry_delay: 0,
+            restriction: None,
+        };
+        let done = meta.complete(&mut album, 0, copy, outage, 4);
+        assert!(done.retry);
+        // The copy spent nothing, so nothing comes back.
+        assert_eq!(album.tracks[0].attempts, 2);
+        assert_eq!(album.retries_used, 1);
+        assert_eq!(album.tracks[0].ledger_retries, 0);
     }
 
     #[test]
