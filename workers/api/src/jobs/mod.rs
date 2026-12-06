@@ -776,11 +776,13 @@ fn record_usage(env: &Env, ctx: &Context, usage: R2Usage) {
     });
 }
 
-/// Read the previous day's operation totals and scan the current inventory.
+/// Read the previous day's operation totals and scan the current inventory. The third value is
+/// the retained-audio bytes recorded for `previous_day`.
 pub(crate) async fn daily_r2_report(
     env: &Env,
     day: &str,
-) -> (Option<R2Inventory>, Option<R2Usage>) {
+    previous_day: &str,
+) -> (Option<R2Inventory>, Option<R2Usage>, Option<u64>) {
     let usage = ledger::call(
         env,
         &Command::Report {
@@ -824,7 +826,22 @@ pub(crate) async fn daily_r2_report(
         )
         .await;
     }
-    (inventory, usage)
+    // Only a complete inventory has a retained total worth recording.
+    let previous = match &inventory {
+        Some(inventory) => ledger::call::<Option<u64>>(
+            env,
+            &Command::RetainedSnapshot {
+                day: day.to_owned(),
+                previous_day: previous_day.to_owned(),
+                bytes: inventory.retained_bytes(),
+            },
+        )
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    (inventory, usage, previous)
 }
 
 struct InventoryPage {
@@ -1047,7 +1064,7 @@ mod inventory_tests {
             let (inventory, lists) = scan_two_pages(second);
             assert_eq!(lists, 2);
             assert_eq!(
-                catalog_core::jobs::daily_usage_entry("2026-12-03", inventory, Some(usage)),
+                catalog_core::jobs::daily_usage_entry("2026-12-03", inventory, Some(usage), None),
                 json!({
                     "event": "r2_daily_usage",
                     "day": "2026-12-03",
@@ -1055,6 +1072,9 @@ mod inventory_tests {
                     "objects": null,
                     "stored_bytes": null,
                     "prefixes": null,
+                    "retained_bytes": null,
+                    "retained_growth_bytes": null,
+                    "days_to_8gb": null,
                     "class_a_ops": 12,
                     "class_b_ops": 3,
                     "bytes_written": 52,
@@ -1071,11 +1091,13 @@ mod inventory_tests {
             cursor: None,
         }));
         assert_eq!(lists, 2);
-        let entry = catalog_core::jobs::daily_usage_entry("2026-12-03", inventory, None);
+        let entry = catalog_core::jobs::daily_usage_entry("2026-12-03", inventory, None, None);
         assert_eq!(entry["inventory_complete"], true);
         assert_eq!(entry["objects"], 3);
         assert_eq!(entry["stored_bytes"], 109);
         assert_eq!(entry["prefixes"]["tmp/"]["stored_bytes"], 12);
+        assert_eq!(entry["retained_bytes"], 0);
+        assert_eq!(entry["retained_growth_bytes"], Value::Null);
         assert_eq!(entry["class_a_ops"], Value::Null);
         assert_eq!(entry["class_b_ops"], Value::Null);
         assert_eq!(entry["bytes_written"], Value::Null);
