@@ -421,7 +421,7 @@ async fn hand_off_copy(
     index: usize,
     token: u64,
 ) -> Result<bool, SourceError> {
-    cost::timed(Phase::Handoff, async {
+    cost::timed(Phase::Complete, async {
         let task = Task::Copy {
             job: job.id.clone(),
             track: index,

@@ -13,7 +13,7 @@ macro_rules! phases {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub(crate) enum Phase { $($variant),+ }
 
-        /// Order is the Analytics Engine double order. Append only.
+        /// Order is the Analytics Engine double order. Append only, or bump the blob 3 layout tag.
         pub(crate) const ALL: [Phase; [$(Phase::$variant),+].len()] = [$(Phase::$variant),+];
 
         impl Phase {
@@ -29,8 +29,9 @@ phases! {
     Acquire => "acquire",
     // Upstream track metadata, cover and tag assembly.
     Tags => "tags",
-    // Upstream signed file URL and the file request, up to the response headers.
-    SourceOpen => "source_open",
+    // Upstream signed file URL call, including its upstream pacing wait and any session or
+    // credential retry. Together with `source_connect` it replaces the old `source_open`.
+    FileUrl => "file_url",
     // Temporary multipart upload creation in R2.
     MultipartCreate => "mp_create",
     // Waiting for the next upstream body chunk.
@@ -57,10 +58,11 @@ phases! {
     Copy => "copy",
     // Deleting the temporary original.
     TmpDelete => "tmp_delete",
-    // Ledger completion at the end of the delivery.
+    // Ledger completion at the end of the delivery, or the handoff that ends a fill's transfer
+    // lease and queues its job copy.
     Complete => "complete",
-    // Passing the job copy to the copy queue and freeing the transfer slot.
-    Handoff => "handoff",
+    // The file request on the signed URL, from its pacing wait up to the response headers.
+    SourceConnect => "source_connect",
 }
 
 // Wall time and bytes plus one column per phase must fit one Analytics Engine data point.
@@ -127,6 +129,14 @@ mod tests {
             assert_eq!(phase as usize, slot);
         }
         assert_eq!(ALL.len(), 18);
+    }
+
+    #[test]
+    fn source_open_is_split_into_the_signed_url_call_and_the_file_request() {
+        assert_eq!(Phase::FileUrl.name(), "file_url");
+        assert_eq!(Phase::SourceConnect.name(), "source_connect");
+        assert!(ALL.iter().all(|phase| phase.name() != "source_open"));
+        assert_eq!(ALL[ALL.len() - 1], Phase::SourceConnect);
     }
 
     #[test]
