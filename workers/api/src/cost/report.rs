@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use catalog_core::jobs::{daily_usage_entry, utc_day, R2Inventory, R2Usage};
+use catalog_core::jobs::{daily_usage_entry, utc_day, R2Inventory, R2Usage, RetainedWatch};
 use futures_util::{future::join, stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -76,7 +76,8 @@ pub(crate) async fn daily(env: &Env, scheduled_ms: u64) {
     let end = scheduled_ms / DAY * DAY;
     let start = end.saturating_sub(DAY);
     let day = utc_day(start);
-    let (inventory, usage) = jobs::daily_r2_report(env, &day).await;
+    let (inventory, usage, previous_retained) =
+        jobs::daily_r2_report(env, &day, &utc_day(start.saturating_sub(DAY))).await;
     let route_result = match Observability::new(env, start, end) {
         Some(source) => source.routes().await,
         None => None,
@@ -89,6 +90,7 @@ pub(crate) async fn daily(env: &Env, scheduled_ms: u64) {
             &day,
             inventory.as_ref(),
             usage,
+            previous_retained,
             routes_complete,
             &routes,
         )
@@ -101,7 +103,7 @@ pub(crate) async fn daily(env: &Env, scheduled_ms: u64) {
             "day": day,
             "routes_complete": routes_complete,
             "analytics_complete": analytics_complete,
-            "r2": daily_usage_entry(&day, inventory, usage),
+            "r2": daily_usage_entry(&day, inventory, usage, previous_retained),
             "routes": routes,
         })
     );
@@ -114,6 +116,7 @@ fn write_points(
     day: &str,
     inventory: Option<&R2Inventory>,
     usage: Option<R2Usage>,
+    previous_retained: Option<u64>,
     routes_complete: bool,
     routes: &BTreeMap<&str, DailyActivity>,
 ) -> Result<()> {
@@ -141,9 +144,11 @@ fn write_points(
         route_result = route_result.and(result);
     }
     let totals = inventory.map(R2Inventory::totals);
+    let watch = inventory
+        .map(|inventory| RetainedWatch::new(inventory.retained_bytes(), previous_retained));
     let summary_result = AnalyticsEngineDataPointBuilder::new()
         .indexes(["summary"])
-        .blobs([day, "summary", "summary", &report])
+        .blobs([day, "summary", "summary", &report, "v2"])
         .doubles([
             if routes_complete && route_result.is_ok() {
                 1.0
@@ -155,6 +160,15 @@ fn write_points(
             usage.map_or(-1.0, |usage| usage.class_a as f64),
             usage.map_or(-1.0, |usage| usage.class_b as f64),
             usage.map_or(-1.0, |usage| usage.bytes_written as f64),
+            watch.map_or(-1.0, |watch| watch.retained_bytes as f64),
+            // Growth can be negative, so a separate flag marks it as known.
+            watch
+                .and_then(|watch| watch.retained_growth_bytes)
+                .map_or(0.0, |growth| growth as f64),
+            watch
+                .and_then(|watch| watch.retained_growth_bytes)
+                .map_or(0.0, |_| 1.0),
+            watch.and_then(|watch| watch.days_to_8gb).unwrap_or(-1.0),
         ])
         .write_to(dataset);
     route_result.and(summary_result)

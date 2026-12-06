@@ -82,13 +82,59 @@ impl R2Inventory {
     }
 }
 
-/// The daily log line Finance reads.
+/// Retained audio (`audio/`) is kept indefinitely. The R2 free tier is 10 GB (decimal); the
+/// watch line counts the days left until this part of it.
+pub const RETAINED_WATCH_BYTES: u64 = 8_000_000_000;
+
+/// How the retained audio (`audio/`) changed since the previous day's snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct RetainedWatch {
+    pub retained_bytes: u64,
+    /// Signed: refreshing tags can rewrite an object smaller. Absent without a previous snapshot.
+    pub retained_growth_bytes: Option<i64>,
+    /// Days until `RETAINED_WATCH_BYTES` at the day's growth, to one decimal. Absent when the
+    /// growth is unknown or not positive. Zero once the bound is reached.
+    pub days_to_8gb: Option<f64>,
+}
+
+impl RetainedWatch {
+    pub fn new(retained_bytes: u64, previous: Option<u64>) -> Self {
+        let growth = previous.map(|previous| retained_bytes as i64 - previous as i64);
+        let days_to_8gb = match growth {
+            _ if retained_bytes >= RETAINED_WATCH_BYTES => Some(0.0),
+            Some(growth) if growth > 0 => {
+                let days = (RETAINED_WATCH_BYTES - retained_bytes) as f64 / growth as f64;
+                Some((days * 10.0).round() / 10.0)
+            }
+            _ => None,
+        };
+        Self {
+            retained_bytes,
+            retained_growth_bytes: growth,
+            days_to_8gb,
+        }
+    }
+}
+
+impl R2Inventory {
+    /// Bytes under the retained-audio prefix.
+    pub fn retained_bytes(&self) -> u64 {
+        self.audio.stored_bytes
+    }
+}
+
+/// The daily log line Finance reads. `previous_retained` is the retained-audio byte count the
+/// previous day's report saw, if any.
 pub fn daily_usage_entry(
     day: &str,
     inventory: Option<R2Inventory>,
     usage: Option<R2Usage>,
+    previous_retained: Option<u64>,
 ) -> Value {
     let totals = inventory.as_ref().map(R2Inventory::totals);
+    let watch = inventory
+        .as_ref()
+        .map(|inventory| RetainedWatch::new(inventory.retained_bytes(), previous_retained));
     json!({
         "event": "r2_daily_usage",
         "day": day,
@@ -96,6 +142,9 @@ pub fn daily_usage_entry(
         "objects": totals.map(|(objects, _)| objects),
         "stored_bytes": totals.map(|(_, stored_bytes)| stored_bytes),
         "prefixes": inventory,
+        "retained_bytes": watch.map(|watch| watch.retained_bytes),
+        "retained_growth_bytes": watch.and_then(|watch| watch.retained_growth_bytes),
+        "days_to_8gb": watch.and_then(|watch| watch.days_to_8gb),
         "class_a_ops": usage.map(|usage| usage.class_a),
         "class_b_ops": usage.map(|usage| usage.class_b),
         "bytes_written": usage.map(|usage| usage.bytes_written),
@@ -137,7 +186,7 @@ mod tests {
         ] {
             inventory.record(key, bytes);
         }
-        let entry = daily_usage_entry("2026-12-02", Some(inventory), Some(usage));
+        let entry = daily_usage_entry("2026-12-02", Some(inventory), Some(usage), Some(20));
         assert_eq!(entry["inventory_complete"], true);
         assert_eq!(entry["objects"], 4);
         assert_eq!(entry["stored_bytes"], 169);
@@ -164,5 +213,41 @@ mod tests {
         assert_eq!(entry["class_a_ops"], 4);
         assert_eq!(entry["bytes_written"], 15);
         assert_eq!(entry["event"], "r2_daily_usage");
+        assert_eq!(entry["retained_bytes"], 70);
+        assert_eq!(entry["retained_growth_bytes"], 50);
+        assert_eq!(entry["days_to_8gb"], 8_000_000_000_f64 / 50.0 - 70.0 / 50.0);
+    }
+
+    #[test]
+    fn retained_watch_projects_days_to_the_bound() {
+        let gb = 1_000_000_000;
+        // The 12-05 figures: 0.25 GB to 1.37 GB is about 1.12 GB a day.
+        let watch = RetainedWatch::new(1_372_715_007, Some(250_000_000));
+        assert_eq!(watch.retained_growth_bytes, Some(1_122_715_007));
+        assert_eq!(watch.days_to_8gb, Some(5.9));
+        assert_eq!(RetainedWatch::new(gb, None).days_to_8gb, None);
+        assert_eq!(RetainedWatch::new(gb, None).retained_growth_bytes, None);
+        assert_eq!(RetainedWatch::new(gb, Some(gb)).days_to_8gb, None);
+        let shrunk = RetainedWatch::new(gb, Some(gb + 5));
+        assert_eq!(shrunk.retained_growth_bytes, Some(-5));
+        assert_eq!(shrunk.days_to_8gb, None);
+        assert_eq!(RetainedWatch::new(8 * gb, Some(0)).days_to_8gb, Some(0.0));
+        assert_eq!(RetainedWatch::new(9 * gb, None).days_to_8gb, Some(0.0));
+    }
+
+    #[test]
+    fn retained_bytes_match_the_audio_prefix_only() {
+        let mut inventory = R2Inventory::default();
+        for (key, bytes) in [
+            ("audio/v1/1/6", 5),
+            ("audio/v1/1/6.checked", 1),
+            ("jobs/j/t", 99),
+        ] {
+            inventory.record(key, bytes);
+        }
+        assert_eq!(inventory.retained_bytes(), 6);
+        let entry = daily_usage_entry("2026-12-06", None, None, Some(1));
+        assert!(entry["retained_bytes"].is_null());
+        assert!(entry["days_to_8gb"].is_null());
     }
 }

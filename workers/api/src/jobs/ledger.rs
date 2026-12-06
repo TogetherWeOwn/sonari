@@ -237,6 +237,13 @@ pub(crate) enum Command {
     Report {
         day: String,
     },
+    /// Record the retained-audio bytes the inventory found on `day`, and return the bytes
+    /// recorded for `previous_day`. A repeat for the same day replaces the record.
+    RetainedSnapshot {
+        day: String,
+        previous_day: String,
+        bytes: u64,
+    },
     Sweep,
 }
 
@@ -828,6 +835,15 @@ impl DurableObject for JobLedger {
                 prune(&storage, now).await?;
                 Response::from_json(&usage)
             }
+            Command::RetainedSnapshot {
+                day,
+                previous_day,
+                bytes,
+            } => {
+                let previous: Option<u64> = storage.get(&retained_key(&previous_day)).await?;
+                storage.put(&retained_key(&day), bytes).await?;
+                Response::from_json(&previous)
+            }
             Command::Sweep => {
                 self.sweep(&storage, now).await?;
                 Response::from_json(&json!({}))
@@ -1104,7 +1120,7 @@ async fn prune(storage: &Storage, now: u64) -> Result<()> {
         }
     }
     let oldest_day = utc_day(cutoff);
-    for prefix in ["usage:", "key-usage:"] {
+    for prefix in ["usage:", "key-usage:", RETAINED_PREFIX] {
         let oldest = format!("{prefix}{oldest_day}");
         for key in keys(storage, prefix).await? {
             if key < oldest {
@@ -1131,6 +1147,12 @@ fn job_key(id: &str) -> String {
         return "smoke_canary_job".to_owned();
     }
     format!("{JOB_PREFIX}{id}")
+}
+
+const RETAINED_PREFIX: &str = "retained:";
+
+fn retained_key(day: &str) -> String {
+    format!("{RETAINED_PREFIX}{day}")
 }
 
 fn usage_key(day: &str) -> String {
