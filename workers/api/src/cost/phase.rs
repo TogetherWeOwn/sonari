@@ -13,7 +13,7 @@ macro_rules! phases {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub(crate) enum Phase { $($variant),+ }
 
-        /// Order is the Analytics Engine double order. Append only.
+        /// Order is the Analytics Engine double order. Append only, or bump the blob 3 layout tag.
         pub(crate) const ALL: [Phase; [$(Phase::$variant),+].len()] = [$(Phase::$variant),+];
 
         impl Phase {
