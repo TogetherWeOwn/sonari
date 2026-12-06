@@ -25,8 +25,10 @@ use crate::cost::{self, Phase};
 use crate::{now_ms, upstream};
 
 const ASSET_ATTEMPTS: u32 = 3;
-/// The copy queue's `max_batch_size`: one job's retained tracks and its cover copy together.
-const COPY_BATCH_CONCURRENCY: usize = 8;
+/// How many copy or asset messages of one batch run together. Each copy holds the retained
+/// object's open read while its write starts, i.e. two of the invocation's six simultaneous
+/// connections, so three at once keeps every copy able to open its write.
+const COPY_BATCH_CONCURRENCY: usize = 3;
 const PDF: &str = "application/pdf";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
