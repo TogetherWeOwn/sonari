@@ -1,14 +1,13 @@
 //! Checkpoint original CDN bytes before tagging. Rewriting metadata changes the
 //! offsets and MP3 tagging carries state through to the last frame.
 
-use catalog_core::jobs::{
-    multipart_etag, Job, PartBuffer, R2Usage, TransferCheckpoint, PART_BYTES,
-};
-use futures_util::StreamExt;
+use catalog_core::jobs::{multipart_etag, Job, R2Usage, TransferCheckpoint, PART_BYTES};
+use futures_util::{stream, StreamExt};
 use serde_json::json;
 use worker::{console_log, Bucket, Env, FixedLengthStream, MultipartUpload, Object, UploadedPart};
 
 use super::ledger::{self, Checkpointed, Command};
+use super::parts;
 use super::source::{Chunks, SourceError};
 use super::storage::MAX_OBJECT_BYTES;
 use crate::cost::{self, Phase};
@@ -163,24 +162,17 @@ impl Transfer<'_> {
         mut body: Chunks,
         usage: &mut R2Usage,
     ) -> Result<(), SourceError> {
-        let mut buffer = PartBuffer::new(PART_BYTES);
-        let mut last_full_part = None;
-        while let Some(chunk) = cost::timed(Phase::SourceRead, body.next()).await {
-            for part in buffer.push(&chunk?) {
-                if checkpoint.source.bytes - checkpoint.offset() == PART_BYTES as u64 {
-                    // Await a clean EOF before checkpointing the final part, even
-                    // when it is full-sized.
-                    last_full_part = Some(part);
-                } else {
-                    self.write_part(upload, checkpoint, part, usage).await?;
-                }
-            }
-        }
-        let tail = last_full_part.unwrap_or_else(|| buffer.finish());
-        if tail.is_empty() || tail.len() as u64 != checkpoint.source.bytes - checkpoint.offset() {
-            return Err(SourceError::retryable("file_fetch_failed"));
-        }
-        self.write_part(upload, checkpoint, tail, usage).await
+        let total = checkpoint.source.bytes - checkpoint.offset();
+        let timed_body = stream::unfold(&mut body, |body| async move {
+            cost::timed(Phase::SourceRead, body.next())
+                .await
+                .map(|chunk| (chunk, body))
+        })
+        .boxed_local();
+        parts::store_parts(timed_body, PART_BYTES, total, async |part| {
+            self.write_part(upload, checkpoint, part, usage).await
+        })
+        .await
     }
 
     async fn write_part(
