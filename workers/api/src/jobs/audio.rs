@@ -19,12 +19,16 @@ use worker::{Bucket, Env, FixedLengthStream, HttpMetadata, Object, ResponseBody}
 use super::ledger::{self, Checkpointed, Command};
 use super::source::{job_query, SourceError, TaggedTrack};
 use super::transfer::Transfer;
+use super::Task;
 use super::{storage, CoverCache};
 use crate::cost::{self, Phase};
 use crate::{download, now_ms};
 
 const TAG_REPAIR_AGE_MS: u64 = 60_000;
 const TAG_REFRESH_AGE_MS: u64 = 86_400_000;
+/// A fill hands its copy to the copy queue only if the retained object stays servable as it
+/// is for this much longer, so the copy consumer never sends the track back to the transfers.
+const HANDOFF_FRESH_MS: u64 = 300_000;
 
 struct CachedTrack {
     object: Object,
@@ -130,8 +134,8 @@ pub(super) async fn retained(
     usage: &mut R2Usage,
 ) -> Option<Retained> {
     let task = job.tracks.get(index)?;
-    // A recorded upload resumes through the ordinary path.
-    if task.state.terminal() || task.upload.is_some() {
+    // A recorded upload resumes through the ordinary path, except one a transfer handed on.
+    if task.state.terminal() || task.upload.as_ref().is_some_and(|upload| !upload.handoff) {
         return None;
     }
     let bucket = env.bucket("DOWNLOADS").ok()?;
@@ -146,22 +150,36 @@ pub(super) async fn retained(
     Some(Retained(cached))
 }
 
+/// How a delivery left the track.
+pub(super) enum Stored {
+    /// The job copy exists. `true` when an earlier delivery had already written it.
+    File(StoredFile, bool),
+    /// The retained object is stored and its job copy of this many bytes was passed to the copy
+    /// queue. The transfer lease is released and the track is still running.
+    HandedOff(u64),
+}
+
 /// With `retained`, only the job copy is written: no fill and no tag refresh, so no upstream
-/// request. Without it, the track is filled and refreshed as needed.
+/// request. Without it, the track is filled and refreshed as needed. A fill passes the job copy
+/// on to the copy queue once the retained object is stored, unless that fails. `handed_off`
+/// marks the copy delivery that finishes such a copy.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn store_track(
     env: &Env,
     job: &Job,
     index: usize,
     token: u64,
     recover_only: bool,
+    handed_off: bool,
     retained: Option<Retained>,
     usage: &mut R2Usage,
-) -> Result<(StoredFile, bool), SourceError> {
+) -> Result<Stored, SourceError> {
     let task = &job.tracks[index];
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| SourceError::retryable("storage_unavailable"))?;
-    if let Some(upload) = &task.upload {
+    // A handed-off copy is the first write of its object, so there is nothing to recover.
+    if let Some(upload) = task.upload.as_ref().filter(|_| !handed_off) {
         usage.class_b += 1;
         let object = bucket
             .head(object_key(job.output_id(), &upload.file.name))
@@ -175,7 +193,7 @@ pub(super) async fn store_track(
                 metadata.get(SOURCE_ETAG_METADATA).map(String::as_str),
             )
         }) {
-            return Ok((upload.file.clone(), true));
+            return Ok(Stored::File(upload.file.clone(), true));
         }
     }
     if recover_only {
@@ -186,7 +204,10 @@ pub(super) async fn store_track(
     let copy_only = retained.is_some();
     let mut cached = match retained {
         Some(Retained(cached)) => {
-            crate::cost::cache(true);
+            // A handed-off copy serves a fill that already counted as a miss.
+            if !handed_off {
+                crate::cost::cache(true);
+            }
             cached
         }
         None => {
@@ -322,38 +343,58 @@ pub(super) async fn store_track(
             }
         }
     }
-    // A previous lease's upload can still commit. Its object key must stay distinct.
-    let stem = match task.upload {
-        Some(_) => format!("{}-{token}", task.stem),
-        None => task.stem.clone(),
-    };
-    let file = StoredFile {
-        name: format!("{stem}.{}", cached.format.extension()),
-        bytes: cached.object.size(),
-        content_type: cached.format.mime().to_owned(),
-        format_id: Some(cached.format_id),
+    let source_etag = cached.object.etag();
+    let size = cached.object.size();
+    // The delivery that finishes a handed-off copy writes the file its transfer recorded,
+    // provided the retained object is still the one that was recorded.
+    let recorded = task
+        .upload
+        .as_ref()
+        .filter(|upload| handed_off && upload.matches(size, &source_etag))
+        .map(|upload| upload.file.clone());
+    let file = match &recorded {
+        Some(file) => file.clone(),
+        None => {
+            // A previous lease's upload can still commit. Its object key must stay distinct.
+            let stem = match task.upload {
+                Some(_) => format!("{}-{token}", task.stem),
+                None => task.stem.clone(),
+            };
+            StoredFile {
+                name: format!("{stem}.{}", cached.format.extension()),
+                bytes: size,
+                content_type: cached.format.mime().to_owned(),
+                format_id: Some(cached.format_id),
+            }
+        }
     };
     storage::ensure_job_can_write(env, job).await?;
-    let source_etag = cached.object.etag();
-    let saved: Checkpointed = cost::timed(
-        Phase::Checkpoint,
-        ledger::call_idempotent(
-            env,
-            &Command::Checkpoint {
-                id: job.id.clone(),
-                track: index,
-                token,
-                upload: UploadCheckpoint {
-                    file: file.clone(),
-                    etag: source_etag.clone(),
+    let hand_off = !copy_only && !cached.refresh_due(now_ms().saturating_add(HANDOFF_FRESH_MS));
+    if recorded.is_none() {
+        let saved: Checkpointed = cost::timed(
+            Phase::Checkpoint,
+            ledger::call_idempotent(
+                env,
+                &Command::Checkpoint {
+                    id: job.id.clone(),
+                    track: index,
+                    token,
+                    upload: UploadCheckpoint {
+                        file: file.clone(),
+                        etag: source_etag.clone(),
+                        handoff: hand_off,
+                    },
                 },
-            },
-        ),
-    )
-    .await
-    .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
-    if !saved.saved {
-        return Err(SourceError::retryable("transfer_lease_lost"));
+            ),
+        )
+        .await
+        .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
+        if !saved.saved {
+            return Err(SourceError::retryable("transfer_lease_lost"));
+        }
+    }
+    if hand_off && hand_off_copy(env, job, index, token).await? {
+        return Ok(Stored::HandedOff(size));
     }
     cost::timed(
         Phase::Copy,
@@ -367,7 +408,43 @@ pub(super) async fn store_track(
         ),
     )
     .await?;
-    Ok((file, false))
+    Ok(Stored::File(file, false))
+}
+
+/// Queue the job copy on the copy queue, then end this delivery's transfer lease so the next
+/// transfer can start. The queue goes first so the copy is never lost. `false` leaves the lease
+/// held and the copy to this delivery: the queue refused the message or the ledger is
+/// unreachable. A copy message that arrives before the lease ends waits and retries.
+async fn hand_off_copy(
+    env: &Env,
+    job: &Job,
+    index: usize,
+    token: u64,
+) -> Result<bool, SourceError> {
+    cost::timed(Phase::Handoff, async {
+        let task = Task::Copy {
+            job: job.id.clone(),
+            track: index,
+        };
+        if super::send_to_copies(env, task).await.is_err() {
+            return Ok(false);
+        }
+        let ended = ledger::call::<Checkpointed>(
+            env,
+            &Command::Handoff {
+                id: job.id.clone(),
+                track: index,
+                token,
+            },
+        )
+        .await;
+        match ended {
+            Ok(Checkpointed { saved: true }) => Ok(true),
+            Ok(Checkpointed { saved: false }) => Err(SourceError::retryable("transfer_lease_lost")),
+            Err(_) => Ok(false),
+        }
+    })
+    .await
 }
 
 /// Run the tag lookup and the source transfer together. Whichever fails first ends the fill
@@ -682,6 +759,15 @@ mod tests {
         assert!(refresh_due(false, 10, 10 + TAG_REPAIR_AGE_MS));
         assert!(!refresh_due(true, 10, 10 + TAG_REFRESH_AGE_MS - 1));
         assert!(refresh_due(true, 10, 10 + TAG_REFRESH_AGE_MS));
+    }
+
+    #[test]
+    fn only_audio_that_stays_servable_is_handed_to_the_copy_queue() {
+        // A fresh object with complete tags serves a copy for a day; one with incomplete
+        // tags needs a repair within a minute, which the copy queue would send back.
+        assert!(HANDOFF_FRESH_MS >= TAG_REPAIR_AGE_MS);
+        assert!(!refresh_due(true, 10, 10 + HANDOFF_FRESH_MS));
+        assert!(refresh_due(false, 10, 10 + HANDOFF_FRESH_MS));
     }
 
     #[test]

@@ -83,6 +83,10 @@ pub struct UploadCheckpoint {
     /// The ETag of the retained object a job copy streams from. Checkpoints written
     /// before job copies became single writes hold the copy's own R2 ETag.
     pub etag: String,
+    /// The transfer that stored the retained object passes the copy to the copy queue and
+    /// frees its transfer slot. The first copy lease afterwards writes `file` as recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoff: bool,
 }
 
 impl UploadCheckpoint {
@@ -884,11 +888,16 @@ impl Meta {
                 return Acquire::Later(seconds);
             }
         }
-        let recover = !can_attempt(task.attempts, job.retries_used, job.max_retries);
+        // The transfer that handed this track on already spent its attempt, and the copy
+        // is not a retry.
+        let handed_off = copy && task.upload.as_ref().is_some_and(|upload| upload.handoff);
+        let recover = !handed_off && !can_attempt(task.attempts, job.retries_used, job.max_retries);
         if recover && task.upload.is_none() {
             return Acquire::Exhausted;
         }
-        if !recover {
+        if let Some(upload) = task.upload.as_mut().filter(|_| handed_off) {
+            upload.handoff = false;
+        } else if !recover {
             let retry = u32::from(task.attempts > 0);
             job.retries_used += retry;
             task.retry_count += retry;
@@ -946,6 +955,34 @@ impl Meta {
             return false;
         }
         job.tracks[index].transfer = transfer;
+        job.touched_at = now;
+        true
+    }
+
+    /// End the transfer lease `token` holds without completing the track: the copy into the
+    /// job continues from the copy queue under its own lease. Needs the upload checkpoint
+    /// that was recorded with `handoff` set. The track stays running.
+    pub fn handoff(&mut self, job: &mut Job, index: usize, token: u64, now: u64) -> bool {
+        let Some(position) = self.leases.iter().position(|lease| {
+            lease.job == job.id
+                && lease.track == index
+                && lease.token == token
+                && lease.until > now
+                && !lease.copy
+                && !lease.recover_only
+                && !lease.discarded
+        }) else {
+            return false;
+        };
+        let Some(task) = job.tracks.get(index) else {
+            return false;
+        };
+        if task.state != TaskState::Running
+            || !task.upload.as_ref().is_some_and(|upload| upload.handoff)
+        {
+            return false;
+        }
+        self.leases.remove(position);
         job.touched_at = now;
         true
     }
@@ -1517,6 +1554,7 @@ mod tests {
         let checkpoint = UploadCheckpoint {
             file: file.clone(),
             etag: "etag".into(),
+            handoff: false,
         };
         assert!(meta.checkpoint_upload(&mut job, 1, 2, checkpoint.clone(), 2_001));
 
@@ -1791,6 +1829,101 @@ mod tests {
         ));
     }
 
+    fn handed_off_upload(handoff: bool) -> UploadCheckpoint {
+        UploadCheckpoint {
+            file: StoredFile {
+                name: "01-01.flac".into(),
+                bytes: 10,
+                content_type: "audio/flac".into(),
+                format_id: Some(27),
+            },
+            etag: "retained".into(),
+            handoff,
+        }
+    }
+
+    #[test]
+    fn a_handoff_frees_the_transfer_slot_and_the_copy_finishes_the_track_once() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 2, false);
+        meta.admit(&album, 1, 0);
+        let transfer = go(&mut meta, &mut album, 0, 0);
+        // The last transfer attempt is spent: a copy under the handoff must not count again.
+        album.tracks[0].attempts = MAX_ATTEMPTS;
+        album.retries_used = MAX_JOB_RETRIES;
+        let upload = handed_off_upload(true);
+        assert!(meta.checkpoint_upload(&mut album, 0, transfer, upload.clone(), 5));
+        assert_eq!(meta.acquire(&mut album, 1, 1, 6), Acquire::Wait);
+
+        assert!(meta.handoff(&mut album, 0, transfer, 10));
+        // Running, no lease, no account slot: the next track's transfer starts after the interval.
+        assert_eq!(album.tracks[0].state, TaskState::Running);
+        assert_eq!(meta.in_flight(), 0);
+        assert_eq!(album.status(), JobStatus::Running);
+        go(&mut meta, &mut album, 1, TRANSFER_INTERVAL_MS);
+        // The old lease can no longer record or hand off anything.
+        assert!(!meta.handoff(&mut album, 0, transfer, 11));
+        assert_eq!(
+            meta.complete(&mut album, 0, transfer, failure(true), 12),
+            Completion::default()
+        );
+
+        let copy = copy_go(&mut meta, &mut album, 0, 20);
+        assert_eq!(album.tracks[0].attempts, MAX_ATTEMPTS);
+        assert_eq!(album.retries_used, MAX_JOB_RETRIES);
+        // The flag is consumed by the first copy lease, so a duplicate delivery waits.
+        assert!(!album.tracks[0].upload.as_ref().unwrap().handoff);
+        assert_eq!(meta.acquire_copy(&mut album, 0, 21), Acquire::Wait);
+        let finished = meta.complete(&mut album, 0, copy, stored("01-01.flac"), 30);
+        assert_eq!(finished, Completion::default());
+        assert_eq!(album.tracks[0].state, TaskState::Done);
+        assert!(album.tracks[0].upload.is_none());
+    }
+
+    #[test]
+    fn only_the_live_transfer_lease_with_a_handoff_checkpoint_can_hand_off() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 3, false);
+        meta.admit(&album, 1, 0);
+        let transfer = go(&mut meta, &mut album, 0, 0);
+        // No checkpoint, or one that does not ask for it.
+        assert!(!meta.handoff(&mut album, 0, transfer, 1));
+        assert!(meta.checkpoint_upload(&mut album, 0, transfer, handed_off_upload(false), 2));
+        assert!(!meta.handoff(&mut album, 0, transfer, 3));
+        assert!(meta.checkpoint_upload(&mut album, 0, transfer, handed_off_upload(true), 4));
+        // A wrong token or an expired lease cannot hand off.
+        assert!(!meta.handoff(&mut album, 0, transfer + 1, 5));
+        assert!(!meta.handoff(&mut album, 0, transfer, LEASE_MS));
+        assert_eq!(meta.in_flight(), 1);
+        // A retry discards the delivery's lease.
+        for lease in &mut meta.leases {
+            lease.discarded = true;
+        }
+        assert!(!meta.handoff(&mut album, 0, transfer, 6));
+
+        // A copy lease never hands off.
+        let mut other = job("other", 1, false);
+        meta.admit(&other, 2, 0);
+        let copy = copy_go(&mut meta, &mut other, 0, 7);
+        other.tracks[0].upload = Some(handed_off_upload(true));
+        assert!(!meta.handoff(&mut other, 0, copy, 8));
+    }
+
+    #[test]
+    fn a_handoff_leaves_other_acquires_to_the_ordinary_budget() {
+        let mut meta = Meta::default();
+        let mut album = job("album", 1, false);
+        meta.admit(&album, 1, 0);
+        let transfer = go(&mut meta, &mut album, 0, 0);
+        assert!(meta.checkpoint_upload(&mut album, 0, transfer, handed_off_upload(true), 1));
+        assert!(meta.handoff(&mut album, 0, transfer, 2));
+        // A redelivered transfer message is an ordinary retry that spends an attempt.
+        let retry = go(&mut meta, &mut album, 0, TRANSFER_INTERVAL_MS + 5);
+        assert!(retry > transfer);
+        assert_eq!(album.tracks[0].attempts, 2);
+        assert_eq!(album.retries_used, 1);
+    }
+
     #[test]
     fn account_paces_album_tracks_and_other_keys_even_after_fast_finishes() {
         let mut meta = Meta::default();
@@ -2057,6 +2190,7 @@ mod tests {
         let checkpoint = UploadCheckpoint {
             file,
             etag: "checksum".into(),
+            handoff: false,
         };
         assert!(meta.checkpoint_upload(&mut album, 0, first, checkpoint.clone(), last_attempt + 1));
         // The upload committed, but the consumer died before recording completion.
@@ -2204,6 +2338,7 @@ mod tests {
         let checkpoint = UploadCheckpoint {
             file: file.clone(),
             etag: "checksum".into(),
+            handoff: false,
         };
         assert!(meta.checkpoint_upload(&mut track, 0, token, checkpoint, 1));
         let outcome = Outcome::Failed {

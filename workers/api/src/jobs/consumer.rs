@@ -3,7 +3,9 @@
 //! The main queue runs one message at a time, so a transfer holds everything behind it. Tracks
 //! first go to a second queue (`Copy`) that runs several messages at once: a track whose audio
 //! is already retained is copied there and never touches the transfer slot, and any other track
-//! is handed on to the main queue. Cover and booklet downloads use the same second queue.
+//! is handed on to the main queue. A transfer that stored a track's audio hands the job copy
+//! back to the second queue and frees its slot. Cover and booklet downloads use the second
+//! queue too.
 
 use catalog_core::jobs::{
     callback_signature, hex, object_key, track_retry_delay, AssetKind, Job, Outcome, Policies,
@@ -18,9 +20,10 @@ use worker::{
     QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
+use super::audio::{self, Stored};
 use super::ledger::{self, Acquired, CallbackReply, Claimed, Command, KeyTraffic, Notify};
 use super::source::{Chunks, SourceError};
-use super::{audio, storage, CoverCache};
+use super::{storage, CoverCache};
 use crate::cost::{self, Phase};
 use crate::{now_ms, upstream};
 
@@ -38,7 +41,9 @@ pub(crate) enum Task {
         job: String,
         track: usize,
     },
-    /// A track to serve from retained audio when it can be, otherwise to pass to the transfer queue.
+    /// A track to serve from retained audio when it can be, otherwise to pass to the transfer
+    /// queue. A transfer also sends one after it stored the audio, to write the job copy
+    /// without holding the transfer slot.
     Copy {
         job: String,
         track: usize,
@@ -218,6 +223,7 @@ async fn run_track(
         index,
         token,
         acquired.recover_only,
+        acquired.handed_off,
         retained,
         &mut usage,
     ))
@@ -225,12 +231,14 @@ async fn run_track(
     let key_traffic = KeyTraffic::from_job(&job, started, activity.traffic);
     crate::cost::r2(usage);
     let (outcome, bytes, error, resumed) = match result {
-        Ok((file, resumed)) => {
+        Ok(Stored::File(file, resumed)) => {
             let bytes = file.bytes;
-            (Outcome::Stored(file), bytes, None, resumed)
+            (Some(Outcome::Stored(file)), bytes, None, resumed)
         }
+        // The copy queue completes the track; this delivery only records what it used.
+        Ok(Stored::HandedOff(bytes)) => (None, bytes, None, false),
         Err(error) => (
-            Outcome::Failed {
+            Some(Outcome::Failed {
                 error: error.code.to_owned(),
                 retryable: error.retryable,
                 // Back off further through a longer ledger outage.
@@ -240,7 +248,7 @@ async fn run_track(
                     error.retry_after,
                 ),
                 restriction: error.restriction,
-            },
+            }),
             0,
             Some(error.code),
             false,
@@ -249,9 +257,14 @@ async fn run_track(
     let stored_ms = now_ms().saturating_sub(started);
     let mut phases = activity.phases;
     phases.add(Phase::Acquire, acquire_ms);
-    let (next, complete_ms) =
-        finish_track(env, id, index, token, outcome, usage, key_traffic).await;
-    phases.add(Phase::Complete, complete_ms);
+    let handed_on = outcome.is_none();
+    let (next, complete_ms) = match outcome {
+        Some(outcome) => finish_track(env, id, index, token, outcome, usage, key_traffic).await,
+        None => (record_usage(env, usage, key_traffic).await, 0),
+    };
+    if !handed_on {
+        phases.add(Phase::Complete, complete_ms);
+    }
     let wall_ms = now_ms().saturating_sub(delivery_started);
     console_log!(
         "{}",
@@ -268,10 +281,29 @@ async fn run_track(
             "error": error,
             "resumed": resumed,
             "cache_copy": copy,
+            "queue": if copy { "copy" } else { "transfer" },
+            // A fill passed its job copy to the copy queue, or this is that copy.
+            "handed_off": handed_on || acquired.handed_off,
         })
     );
-    cost::write_track_phases(env, error.unwrap_or("stored"), wall_ms, bytes, &phases);
+    let outcome = match (error, handed_on) {
+        (Some(error), _) => error,
+        (None, true) => "handed_off",
+        (None, false) => "stored",
+    };
+    cost::write_track_phases(env, outcome, wall_ms, bytes, &phases);
     next
+}
+
+/// Record a delivery's R2 operations and key traffic when another delivery completes its
+/// track. Losing them only understates a counter, so a failure never repeats the delivery.
+async fn record_usage(env: &Env, usage: R2Usage, key_traffic: Option<KeyTraffic>) -> Next {
+    let recorded: Result<serde_json::Value, _> =
+        ledger::call(env, &Command::Usage { usage, key_traffic }).await;
+    if recorded.is_err() {
+        console_log!("{}", json!({"event": "job_usage_record_failed"}));
+    }
+    Next::Ack
 }
 
 async fn finish_track(

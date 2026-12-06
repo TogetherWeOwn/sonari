@@ -258,6 +258,14 @@ pub(crate) async fn send_to_transfers(env: &Env, task: Task) -> worker::Result<(
     send_to_main(env, &[task]).await
 }
 
+/// Queue a task for the copy consumer, which runs several messages at once.
+pub(crate) async fn send_to_copies(env: &Env, task: Task) -> worker::Result<()> {
+    send_to(env, COPY_QUEUE, &[task])
+        .await
+        .map(|_| ())
+        .map_err(|_| worker::Error::RustError("job_queue_unavailable".to_owned()))
+}
+
 const QUEUE: &str = "JOBS";
 const COPY_QUEUE: &str = "JOBS_COPY";
 

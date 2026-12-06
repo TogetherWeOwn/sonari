@@ -59,6 +59,8 @@ phases! {
     TmpDelete => "tmp_delete",
     // Ledger completion at the end of the delivery.
     Complete => "complete",
+    // Passing the job copy to the copy queue and freeing the transfer slot.
+    Handoff => "handoff",
 }
 
 #[derive(Clone, Copy, Default)]
@@ -121,7 +123,7 @@ mod tests {
         for (slot, phase) in ALL.into_iter().enumerate() {
             assert_eq!(phase as usize, slot);
         }
-        assert_eq!(ALL.len(), 17);
+        assert_eq!(ALL.len(), 18);
     }
 
     #[test]
