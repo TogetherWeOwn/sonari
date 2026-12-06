@@ -4,7 +4,12 @@ Sonari is a private Rust API over a music store's catalog, running as one Cloudf
 
 ## What makes Sonari special?
 
-- TODO(owner): the project's ranked priorities, for example reliability first.
+- **Keys and files stay private.** Keys, account credentials and signed file links never reach a log, a commit or a caller that does not own them.
+- **The contract is the promise.** `openapi.json` matches the routes, and every error has a stable `error.code` callers can branch on.
+- **Generic and standalone.** Sonari serves any caller the same way through its key and scopes; no caller gets its own code, names or routes.
+- **Cheap to run.** Each key has a cap, and a cost improvement that is worth doing is done now, even when today's saving is small.
+- **Measured.** Every response carries a request ID, usage is counted per key, and a daily cost record shows what the service costs.
+- TODO(owner): confirm the order of these priorities.
 
 ## A note from TODO(owner): owner first name
 
@@ -14,11 +19,11 @@ Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to ho
 
 The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-TODO(owner): how the owner wants agents to work in this repo.
+Of note: Most Sonari changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. When you find a problem, fix its cause instead of working around it, and write code the next agent can read and change safely.
 
 ## Terminology
 
-TODO(owner): how to refer to people (users, operators, maintainers).
+Say owner for the holder of the owner key, caller for any client using a service key, and we, us or maintainers for Ricky and the agents building Sonari.
 - Domain terms (owner key, service key, scope, ledger, job, transfer, retained audio, test site): [00_glossary.md](docs/internals/00_glossary.md).
 
 ## The ways to hurt yourself
@@ -105,7 +110,7 @@ Read the matching doc before changing code in that area; code review enforces th
 
 ## Taste
 
-- TODO(owner): architectural taste: where complexity belongs.
+- Complexity belongs in `crates/core`, which is pure and tested on the host. The Worker only wires the core to Cloudflare and stays thin.
 - Inferred types over annotations. `unwrap()` and `unsafe` are the enemy.
 - Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
 - Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
