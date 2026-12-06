@@ -1,15 +1,33 @@
+# Supply-chain policy, checked by `make deny` and by CI on pull requests. Add an exception only
+# with a comment saying why.
+[graph]
+all-features = true
+
 [advisories]
 unmaintained = "all"
 unsound = "all"
+# A yanked crate was withdrawn by its author, usually for a defect.
+yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "Informational. Workers-rs 0.9.0 requires chrono. Remove when the SDK drops it." },
 ]
 
 [licenses]
 allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0"]
+confidence-threshold = 0.93
 private = { ignore = true }
 
 [bans]
+multiple-versions = "warn"
+# `*` accepts any version, including a hijacked one.
+wildcards = "deny"
+# workers/api depends on crates/core by path; path dependencies are not wildcards.
+allow-wildcard-paths = true
 skip = [
     { crate = "syn@2.0.119", reason = "Workers-rs uses strum_macros 0.28.0, which requires syn 2 alongside syn 3." },
 ]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
