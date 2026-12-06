@@ -19,6 +19,7 @@ ROUTE_FIELDS = (
     "cpu_samples", "cpu_ms_p50", "cpu_ms_p95", "background_upstream_calls",
 )
 R2_FIELDS = ("objects", "stored_bytes", "class_a_ops", "class_b_ops", "bytes_written")
+# Summary points marked "v2" also carry the retained-audio watch in doubles 7-10.
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -74,6 +75,18 @@ def numbers(row, fields, first=1):
     }
 
 
+def retained_watch(summary):
+    # Earlier summaries have no watch, and Analytics Engine reads absent columns as zero.
+    if summary.get("blob5") != "v2":
+        return {"retained_bytes": None, "retained_growth_bytes": None, "days_to_8gb": None}
+    # Growth can be negative, so double9 flags whether double8 is known.
+    return {
+        "retained_bytes": None if summary["double7"] < 0 else summary["double7"],
+        "retained_growth_bytes": summary["double8"] if summary["double9"] else None,
+        "days_to_8gb": None if summary["double10"] < 0 else summary["double10"],
+    }
+
+
 def reports(rows, start, end):
     # The query supplies newest rows first. A cron retry replaces the report,
     # including any rows omitted by the later run.
@@ -96,10 +109,12 @@ def reports(rows, start, end):
                     activity = numbers(point, fields)
                     activity.setdefault("background_upstream_calls", None)
                     routes.setdefault(point["blob2"], activity)
+            r2 = numbers(summary, R2_FIELDS, first=2)
+            r2.update(retained_watch(summary))
             yield {
                 "day": stamp,
                 "routes_complete": bool(summary["double1"]),
-                "r2": numbers(summary, R2_FIELDS, first=2),
+                "r2": r2,
                 "routes": routes,
             }
         day += dt.timedelta(days=1)

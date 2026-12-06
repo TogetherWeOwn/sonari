@@ -49,3 +49,23 @@ class CostReadbackTest(unittest.TestCase):
         (report,) = READBACK["reports"](rows, dt.date(2026, 12, 3), dt.date(2026, 12, 4))
         self.assertEqual(report["routes"]["/health"]["invocations"], 1)
         self.assertIsNone(report["routes"]["/health"]["background_upstream_calls"])
+
+    def test_retained_watch_reads_only_marked_summaries(self):
+        marked = {**point("summary", "summary", "new", 1, 51, 1372715007, 3, 5, 720, 1122715007, 1122715007, 1, 5.9), "blob5": "v2"}
+        unknown = {**point("summary", "summary", "first", 1, 51, 1372715007, 3, 5, 720, 1372715007, 0, 0, -1), "blob5": "v2"}
+        shrunk = {**point("summary", "summary", "small", 1, 51, 9, 3, 5, 720, 9, -5, 1, -1), "blob5": "v2"}
+        legacy = point("summary", "summary", "old", 1, 3, 22, 3, 5, 720, 0, 0, 0, 0)
+        day = (dt.date(2026, 12, 3), dt.date(2026, 12, 4))
+        (report,) = READBACK["reports"]([marked], *day)
+        self.assertEqual(report["r2"]["retained_bytes"], 1122715007)
+        self.assertEqual(report["r2"]["retained_growth_bytes"], 1122715007)
+        self.assertEqual(report["r2"]["days_to_8gb"], 5.9)
+        (report,) = READBACK["reports"]([unknown], *day)
+        self.assertEqual(report["r2"]["retained_bytes"], 1372715007)
+        self.assertIsNone(report["r2"]["retained_growth_bytes"])
+        self.assertIsNone(report["r2"]["days_to_8gb"])
+        (report,) = READBACK["reports"]([shrunk], *day)
+        self.assertEqual(report["r2"]["retained_growth_bytes"], -5)
+        (report,) = READBACK["reports"]([legacy], *day)
+        self.assertIsNone(report["r2"]["retained_bytes"])
+        self.assertIsNone(report["r2"]["days_to_8gb"])
