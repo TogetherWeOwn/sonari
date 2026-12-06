@@ -6,11 +6,13 @@ How Sonari ships. The whole flow lives in `.github/workflows/release.yml`; this 
 
 | Channel | Trigger | What it produces |
 | --- | --- | --- |
-| nightly | Scheduled (`8,38 * * * *`) or manual `nightly` | The Worker package of `main`, deployed to staging, smoke-tested and checked with the job contract on a disposable test site, then a prerelease tagged `vX.Y.Z-nightly.YYYYMMDD.N`. Only when `main` is at least 6 hours and one commit past the last nightly |
+| nightly | Scheduled (`17 9 * * *`) or manual `nightly` | The Worker package of `main`, deployed to staging, smoke-tested and checked with the job contract on a disposable test site, then a prerelease tagged `vX.Y.Z-nightly.YYYYMMDD.N`. Only when `main` is at least 20 hours and one commit past the last nightly |
 | stable | Manual `stable`, or push a `vX.Y.Z` tag | The staged package of the latest published nightly, promoted to production after the reviewed-SHA and key-policy guards, then a release tagged `vX.Y.Z`. Stable never ships a commit nightly has not staged |
 | preview | Manual only | An untagged draft release for any branch. Nothing is deployed |
 
 Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies. Manual runs still work.
+
+Agents may start a release themselves (a manual `nightly`, `stable` or `preview` run of `release.yml`) whenever they are working toward a specific release; it needs no separate approval. The scheduled nightly stays daily at 09:17 UTC.
 
 ## How a version is decided
 

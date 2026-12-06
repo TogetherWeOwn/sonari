@@ -11,7 +11,7 @@ Sonari is a private Rust API over a music store's catalog, running as one Cloudf
 - **Measured.** Every response carries a request ID, usage is counted per key, and a daily cost record shows what the service costs.
 - TODO(owner): confirm the order of these priorities.
 
-## A note from TODO(owner): owner first name
+## A note from Ricky
 
 I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
 
