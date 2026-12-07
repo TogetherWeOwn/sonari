@@ -16,7 +16,8 @@ use self::upstream::{
 };
 use crate::resolve::Kind;
 
-static TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{1,2}:\d{2}$").unwrap());
+static TIME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{1,2}:\d{2}$").expect("constant regex is valid"));
 
 fn is_time(token: &str) -> bool {
     let Some((minutes, seconds)) = token.split_once(':') else {

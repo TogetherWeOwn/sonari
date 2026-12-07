@@ -40,9 +40,8 @@ jobs:
     environment:
       name: test-sites
       deployment: false
+    # Secrets go in step env only (workflow policy); the Cloudflare token reaches just the two steps that call Cloudflare.
     env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       TEST_SITE_KEY: load${{ github.run_id }}x${{ github.run_attempt }}
       TEST_SITE_SHA: ${{ github.sha }}
       LOAD_REPORT_PATH: fixture-load.json
@@ -57,11 +56,16 @@ jobs:
       - name: Exercise the fresh fixture site
         timeout-minutes: 22
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
           LOAD_OBSERVABILITY_TOKEN: ${{ secrets.LOAD_OBSERVABILITY_TOKEN }}
         run: python3 .github/scripts/deploy-worker.py test-site-load "$TEST_SITE_KEY"
       - name: Delete site and verify inventory
         if: always()
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -o pipefail
           python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases --delete-key "$TEST_SITE_KEY" | tee fixture-cleanup.txt
