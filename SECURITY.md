@@ -12,11 +12,11 @@ in their area.
 
 ## The model in one paragraph
 
-Sonari trusts the owner key, the reviewed service keys in `KEY_POLICIES` (each limited to its scopes and job caps), the Cloudflare account and the GitHub environment secrets. Everything else is anonymous and reaches only `/health`; every other path, unknown ones included, answers 401 or 403. Download endpoints need the `download` scope, so there is no public, shareable or anonymous access to audio; signed file links are kept out of logs (query strings redacted, invocation logs off). Revocation through the key registry is immediate. Upstream account credentials stay in Worker secrets and KV and never leave the Worker in a response. Production deploys pin the key policy to `REVIEWED_KEY_POLICIES_SHA256` and read it back after deploy ([key rotation](docs/operations/08_key-rotation.md)). TODO(owner): what is out of scope (for example the upstream store's own terms, or abuse by a reviewed service key's customers).
+Sonari trusts the owner key, the reviewed service keys in `KEY_POLICIES` (each limited to its scopes and job caps), the Cloudflare account and the GitHub environment secrets. Everything else is anonymous and reaches only `/health`; every other path, unknown ones included, answers 401 or 403. Download endpoints need the `download` scope, so there is no public, shareable or anonymous access to audio; signed file links are kept out of logs (query strings redacted, invocation logs off). Revocation through the key registry is immediate. Upstream account credentials stay in Worker secrets and KV and never leave the Worker in a response. Production deploys pin the key policy to `REVIEWED_KEY_POLICIES_SHA256` and read it back after deploy ([key rotation](docs/operations/08_key-rotation.md)). Out of scope: the upstream store's own terms and account standing, what a reviewed service key's customers do with responses that key is allowed to fetch (its scopes and job caps are the limit), and anything that needs the Cloudflare account or GitHub environment secrets.
 
 ## How to audit and triage
 
-- Name the precondition first: anonymous caller, a catalog-only key, a reviewed service key (or its customers), or the owner key. TODO(owner): confirm the actor list.
+- Name the precondition first: anonymous caller, a catalog-only key, a reviewed service key (or its customers), or the owner key.
 - Read tests and comments beside the code before calling a behaviour a defect.
   They show author intent and are evidence, not a decision: a test can pin a
   behaviour nobody chose, and a comment can be stale. Only this file and the

@@ -9,7 +9,6 @@ Sonari is a private Rust API over a music store's catalog, running as one Cloudf
 - **Generic and standalone.** Sonari serves any caller the same way through its key and scopes; no caller gets its own code, names or routes.
 - **Cheap to run.** Each key has a cap, and a cost improvement that is worth doing is done now, even when today's saving is small.
 - **Measured.** Every response carries a request ID, usage is counted per key, and a daily cost record shows what the service costs.
-- TODO(owner): confirm the order of these priorities.
 
 ## A note from Ricky
 
