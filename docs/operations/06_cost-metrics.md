@@ -27,6 +27,6 @@ CPU query with no samples reports zero samples and null percentiles.
 
 `COST_ANALYTICS_TOKEN` is a production deployment secret with **Workers
 Observability Read** on the Worker account. Only the scheduled collector uses it.
-Staging and test sites emit the underlying activity logs and have no collector cron.
+Test sites emit the underlying activity logs and have no collector cron.
 Invocation logs stay disabled. Route templates and numeric aggregates are the
 only request-derived fields in the report.

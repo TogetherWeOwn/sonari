@@ -1,0 +1,86 @@
+name: Deploy production
+
+# Every merge to main deploys production. The shape follows pingdotgg/t3code's
+# deploy-relay.yml: push to main, one serialized deploy at a time, a `production`
+# environment whose only protection is a main-only branch policy, and a commit status
+# at the end. Required checks and reviews run on the pull request, not here.
+on:
+  push:
+    branches:
+      - main
+  # Redeploys main after a secret or variable change. To roll back, merge a revert.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: none
+
+concurrency:
+  group: sonari-production
+  cancel-in-progress: false
+
+jobs:
+  deploy_production:
+    name: Deploy production
+    # A manual run from another branch would deploy that branch to production.
+    if: github.repository == 'TogetherWeOwn/sonari' && github.ref == 'refs/heads/main'
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      statuses: write
+    environment:
+      name: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      # worker-build packages the Worker (wasm32); the deploy script uploads that package.
+      - name: Package Worker
+        working-directory: workers/api
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install worker-build --version 0.9.0 --locked
+          worker-build --release . -- --locked
+
+      # The key-policy pin is checked before the upload and read back afterwards, so a
+      # rotation that skipped REVIEWED_KEY_POLICIES_SHA256 fails here instead of shipping.
+      - name: Deploy production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          COST_ANALYTICS_TOKEN: ${{ secrets.COST_ANALYTICS_TOKEN }}
+          OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
+          API_KEYS: ${{ secrets.API_KEYS }}
+          UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
+          QOBUZ_USER_AUTH_TOKEN: ${{ secrets.QOBUZ_USER_AUTH_TOKEN }}
+          QOBUZ_APP_ID: ${{ secrets.QOBUZ_APP_ID }}
+          QOBUZ_APP_SECRET: ${{ secrets.QOBUZ_APP_SECRET }}
+          KEY_POLICIES: ${{ secrets.KEY_POLICIES }}
+          REVIEWED_KEY_POLICIES_SHA256: ${{ secrets.REVIEWED_KEY_POLICIES_SHA256 }}
+          CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
+          WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
+          PRODUCTION_HOSTNAME: ${{ vars.PRODUCTION_HOSTNAME }}
+        run: |
+          python3 .github/scripts/release_key_policies.py preflight
+          python3 .github/scripts/deploy-worker.py production
+          python3 .github/scripts/release_key_policies.py readback
+
+      - name: Publish deploy commit status
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state: "success",
+              context: "deploy / production",
+              description: "Production deploy completed.",
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });

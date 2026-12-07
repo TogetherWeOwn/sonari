@@ -15,4 +15,4 @@ Test the rules in `crates/core` on the host: normalisation, matching, credential
 - `cargo test --workspace --locked`: unit tests in both crates plus `crates/core/tests` (`match_quality.rs`, `search_cost.rs`).
 - `python3 .github/scripts/tag_conformance.py`: writes tagged audio with `catalog-core` and reads it back with ffmpeg, flac and mutagen.
 - `python3 -m unittest discover -s .github/scripts/tests` and `node --test .github/scripts/tests/test_job_contract_receiver.mjs`: the deploy, test-site, key-policy, cost and launch-alert scripts.
-- Live checks (release workflow, not local): staging smoke tests and the job contract on a test site. The [fixture load test](../operations/09_load-test.md) is manual.
+- Live checks (deploy workflows, not local): the production deploy smoke tests, and the job contract on a preview site (`python3 .github/scripts/deploy-worker.py test-site-contract <key>`). The [fixture load test](../operations/09_load-test.md) is manual.

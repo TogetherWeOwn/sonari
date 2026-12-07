@@ -2,7 +2,7 @@
 
 The Worker runs the canary at minutes 07, 22, 37 and 52 UTC. It checks the health response, rejection of a generated bad key, catalog search parsing and normalization with a fixed response, a completed job read from the ledger, and signature verification followed by an R2 HEAD for a synthetic object. The probes run inside the Worker and use its KV, Durable Object and R2 bindings. The protected deploy separately checks the public health endpoint.
 
-The protected deploy calls the owner-only `POST /v1/ops/smoke-canary` on staging and production. On first use it seeds the fixture job, the seven-byte `canary/probe.txt` object and a randomly generated dedicated key. Later calls check what is already stored. The fixture job has a reserved ID outside the public job-ID format and no pending work. The key stays in the credentials KV entry `smoke_canary_key` and has no API scopes. The canary probes never call the upstream catalog or submit jobs.
+The protected deploy calls the owner-only `POST /v1/ops/smoke-canary` on production. On first use it seeds the fixture job, the seven-byte `canary/probe.txt` object and a randomly generated dedicated key. Later calls check what is already stored. The fixture job has a reserved ID outside the public job-ID format and no pending work. The key stays in the credentials KV entry `smoke_canary_key` and has no API scopes. The canary probes never call the upstream catalog or submit jobs.
 
 ## Read and alert
 

@@ -1,4 +1,4 @@
-"""Deploy the staged Worker package and smoke-test its version and auth."""
+"""Deploy the Worker package and smoke-test its version and auth."""
 
 from contextlib import closing
 from http.client import HTTPException, HTTPSConnection
@@ -954,12 +954,12 @@ def main():
         except job_contract.ContractError as exc:
             raise SystemExit(f"Coexistence rehearsal failed: {exc}") from None
         return
-    if args in (["staging"], ["production"]):
+    if args == ["production"]:
         environment, key = args[0], None
     elif len(args) == 2 and args[0] in ("test-site", "test-site-contract"):
         environment, key = args
     else:
-        raise SystemExit("Expected staging, production, test-site <key>, test-site-contract <key>, "
+        raise SystemExit("Expected production, test-site <key>, test-site-contract <key>, "
                          "test-site-load <key>, or test-site-coexistence <key>")
     config = worker_config(environment != "production", key)
     subdomain = required("WORKERS_DEV_SUBDOMAIN")

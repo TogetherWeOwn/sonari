@@ -11,7 +11,7 @@ Durable decisions and the boundaries code must respect. `workers/api/wrangler.to
 
 ## Environments and access
 
-- Production and staging are separate Worker scripts with separate credential KV namespaces. Production answers only on its Workers Custom Domain; its workers.dev address and preview URLs are off. Staging stays on workers.dev.
+- Production and each preview site are separate Worker scripts with separate credential KV namespaces. Production answers only on its Workers Custom Domain; its workers.dev address and preview URLs are off. Preview sites stay on workers.dev.
 - Only `/health` answers without a key. Every other path, unknown ones included, returns 401 or 403 without a valid key.
 - Keys carry scopes: catalog reads need `catalog`, downloads need `download`, owner operations need the owner key. Download endpoints answer only the owner key and reviewed service keys in `KEY_POLICIES`; a service key's callers may include its operator's customers (owner decision 2026-12-05). There is no public, shareable or anonymous access.
 - Authenticated requests consult a separate SQLite-backed instance of the ledger class (the key registry) so revocation is immediate. Last-used timestamps are written at most once per minute per key.
