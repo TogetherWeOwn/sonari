@@ -163,7 +163,10 @@ pub(super) enum Stored {
 /// request. Without it, the track is filled and refreshed as needed. A fill passes the job copy
 /// on to the copy queue once the retained object is stored, unless that fails. `handed_off`
 /// marks the copy delivery that finishes such a copy.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the delivery state is passed as it is, not bundled for one caller"
+)]
 pub(super) async fn store_track(
     env: &Env,
     job: &Job,
