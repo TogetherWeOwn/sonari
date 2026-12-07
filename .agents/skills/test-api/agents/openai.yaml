@@ -1,0 +1,4 @@
+interface:
+  display_name: "Sonari API Testing"
+  short_description: "Verify a Sonari change on the host, then on a disposable test site"
+  default_prompt: "Use $test-api to verify the affected flow in a real run of Sonari."

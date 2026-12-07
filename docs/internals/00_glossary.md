@@ -1,0 +1,13 @@
+# Glossary
+
+- **Owner key**: the key in `OWNER_API_KEY`. The only key allowed on owner operations (`/v1/me`, `/v1/keys`, `/v1/ops`).
+- **Service key**: a reviewed key in `KEY_POLICIES` with its own scopes, job caps and principal. Revocable at once through the key registry.
+- **Scope**: what a key may call: `catalog`, `download`, or owner-only.
+- **Key registry**: the SQLite-backed ledger instance that records revocations and last use.
+- **Ledger**: the `JobLedger` Durable Object class. Separate instances hold job state, the key registry and refresh coordination.
+- **Job**: a track, album or playlist download request (`POST /v1/jobs`), split into one task per track.
+- **Transfer**: fetching a track from upstream, limited by the account-wide transfer cap. A **copy** reuses retained audio from R2 instead.
+- **Retained audio**: the reusable per-track objects under `audio/v1/` in R2.
+- **Test site**: a disposable workers.dev deployment of one commit, keyed `pr<N>` or a row slug, swept after 24 hours.
+- **Smoke canary**: the 15-minute self-check against synthetic fixtures.
+- **Request ID**: the `X-Request-Id` / `error.request_id` value used to find a request in Workers Logs.

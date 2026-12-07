@@ -4,18 +4,22 @@ use regex::Regex;
 use serde_json::Value;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-static FEATURED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^| )(?:feat|featuring|ft) ").unwrap());
-static BRACKETED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*(?:\(([^()]*)\)|\[([^\[\]]*)\])$").unwrap());
-static DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[-‐‑‒–—−]\s+").unwrap());
-static ARTIST_JOIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",\s+|\s+[+/×xX]\s+").unwrap());
+static FEATURED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^| )(?:feat|featuring|ft) ").expect("constant regex is valid")
+});
+static BRACKETED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\s*(?:\(([^()]*)\)|\[([^\[\]]*)\])$").expect("constant regex is valid")
+});
+static DASH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s+[-‐‑‒–—−]\s+").expect("constant regex is valid"));
+static ARTIST_JOIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r",\s+|\s+[+/×xX]\s+").expect("constant regex is valid"));
 static EDITION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"^(?:(?:\d{4} |digitally )*remaster(?:ed)?(?: in)?(?: \d{4})?(?: version)?|",
         r"(?:(?:\d+(?:st|nd|rd|th) )?anniversary|(?:\d{4} )?deluxe|expanded|special|standard|album|original|studio)",
         r"(?: (?:edition|version|remaster(?:ed)?))?|original mix)$"
-    )).unwrap()
+    )).expect("constant regex is valid")
 });
 
 /// Canonical text shared by retrieval, ranking and the response cache.
