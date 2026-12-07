@@ -1,129 +1,114 @@
-name: Rust CI
+name: CI
 
 on:
   pull_request:
   push:
-    branches: [main]
-  workflow_dispatch:
-    inputs:
-      stage_only:
-        description: Stage this main commit and run live checks without deploying to production
-        type: boolean
-        default: false
-      staged_run_id:
-        description: Successful push or staging dispatch that staged the reviewed Worker package
-        type: string
-      deploy_sha:
-        description: Full reviewed and staged commit SHA from main history
-        type: string
+    branches:
+      - main
 
 permissions:
   contents: read
 
 concurrency:
-  # Retain queued main pushes so each successful build can stage its own SHA.
-  # Rust checks is the only job that runs on a PR. It cancels stale PR work
-  # separately because queue: max cannot be combined with cancellation.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
-  queue: max
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust:
-    if: github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && inputs.stage_only)
-    name: Rust checks
-    env:
-      CARGO_DENY_VERSION: '0.22.3'
-    # Same-repo PRs follow the org CI_HEAVY_RUNNER switch (Boat only while
-    # GitHub's queue is deep). Main packages the staged Worker on GitHub.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-latest' }}
-    concurrency:
-      group: ${{ github.workflow }}-rust-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Skips jobs a pull request cannot affect: a documentation or repository
+  # metadata change runs nothing, and a change under a test directory skips the build.
+  # .github/scripts/ci-changes.cjs maps changed files to the gates below. Pushes to
+  # main still run every job. Detection fails open: if the diff cannot be
+  # resolved, or a path is not listed there, everything runs.
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
-      worker_artifact: ${{ steps.package.outputs.artifact-id }}
-      live_checks: ${{ steps.live-checks.outputs.enabled }}
+      typecheck: ${{ steps.detect.outputs.typecheck }}
+      build: ${{ steps.detect.outputs.build }}
+      test: ${{ steps.detect.outputs.test }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Only the script and its action; it reads the diff, not the sources.
+      # Depth 2 brings the base commit the change is diffed against.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'push' && '0' || (github.event_name == 'pull_request' && '2' || '1') }}
-      - name: Select PR checks
-        id: scope
-        if: github.event_name == 'pull_request'
+          fetch-depth: 2
+          sparse-checkout: |
+            /.github/scripts/ci-changes.cjs
+            /.github/actions/ci-changes/
+          sparse-checkout-cone-mode: false
+
+      - name: Detect affected jobs
+        id: detect
+        uses: ./.github/actions/ci-changes
+
+  # Lint and the build each get a runner so they run side by side.
+  # Lint always runs: it checks every file, docs included. The `Check` job at the
+  # end of this file passes only when every other job passes or was skipped by `changes`.
+  lint:
+    name: Lint
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Reject repository-owned PR assets
         run: |
-          # Compare the checked-out merge result to its first parent (the PR base).
-          # Disable rename detection so moving a build input to docs still runs CI.
-          if git diff --quiet --no-ext-diff --no-renames HEAD^1 HEAD -- . \
-            ':(exclude)AGENTS.md' ':(exclude,glob)docs/**/*.md'; then
-            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
-            echo 'Documentation only. Skipping build and test steps.'
+          files="$(git ls-files .github/pr-assets)"
+          if test -n "$files"; then
+            printf 'PR evidence must be uploaded to GitHub, not committed:\n%s\n' "$files" >&2
+            exit 1
           fi
-          if git diff --quiet --no-ext-diff --no-renames HEAD^1 HEAD -- \
-            Cargo.toml Cargo.lock .cargo crates/core .github/scripts/tag_conformance.py .github/workflows/ci.yml; then
-            echo 'tag_conformance=false' >> "$GITHUB_OUTPUT"
-          fi
-      - name: Select live Qobuz checks
-        id: live-checks
-        if: github.ref == 'refs/heads/main'
-        env:
-          BEFORE: ${{ github.event.before }}
-          STAGE_ONLY: ${{ inputs.stage_only }}
-        run: |
-          enabled=true
-          if [[ "$STAGE_ONLY" != true ]]; then
-            enabled=$(python3 .github/scripts/ci_live_checks.py "$BEFORE" "$GITHUB_SHA")
-          fi
-          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
-          echo "Live Qobuz checks enabled: $enabled"
+
+      # The release scripts and the workflow safety rules are tested like any code
+      # (the template repo runs the same node --test over .github/scripts in its Test job).
+      - name: Test workflow scripts
+        run: node --test .github/scripts/*.test.cjs
+
+      # Sonari: the Worker must not ship its own TLS client (the PQC rule in
+      # docs/internals/01_architecture.md). Kept from the old Rust checks job.
       - name: No own TLS client (PQC)
         run: python3 .github/scripts/pqc_check.py static
+
+      # Sonari: the deploy, test-site and key-policy scripts the release jobs run.
       - name: Test deployment scripts
-        if: steps.scope.outputs.docs_only != 'true'
         run: python3 -m unittest discover -s .github/scripts/tests
+
       - name: Set up Node
-        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '24'
+          node-version: "24"
+
       - name: Test callback receiver
-        if: steps.scope.outputs.docs_only != 'true'
         run: node --test .github/scripts/tests/test_job_contract_receiver.mjs
-      - name: Set up Rust
-        if: steps.scope.outputs.docs_only != 'true'
-        shell: bash
-        run: |
-          # Safeguard: GitHub and Boat images ship rustup today; install it only if a runner image drops it.
-          if ! command -v rustup >/dev/null; then
-            curl --proto '=https' --tlsv1.2 --fail --silent --show-error --retry 3 https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal --default-toolchain none
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:$PATH"
-          fi
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
-      - name: Format
-        if: steps.scope.outputs.docs_only != 'true'
-        run: cargo +stable fmt --all --check
-      - name: Restore Cargo downloads on PRs
-        id: cargo-cache
-        if: steps.scope.outputs.docs_only != 'true' && (github.event_name == 'pull_request' || github.event_name == 'push')
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/registry/cache
-          key: cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          # Main test-site runs can build PR code. Release builds fetch dependencies directly.
-          lookup-only: ${{ github.event_name == 'push' }}
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # Default features only: the `load-fixtures` feature swaps the outbound code for
+      # fixtures (load-test.yml builds it), so --all-features would lint the wrong Worker.
+      - name: Check lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Advisories, bans, licenses and sources (deny.toml). Pull requests only, as before
+      # the blueprint; the prebuilt binary is checksum-pinned.
       - name: Cache prebuilt cargo-deny
-        if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only != 'true'
+        if: github.event_name == 'pull_request'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/cargo-deny.tar.gz
-          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_DENY_VERSION }}
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-0.22.3
+
       - name: Check Rust dependencies
-        if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only != 'true'
+        if: github.event_name == 'pull_request'
         shell: bash
+        env:
+          CARGO_DENY_VERSION: "0.22.3"
         run: |
           case "$(uname -m)" in
             x86_64) checksum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
@@ -140,180 +125,102 @@ jobs:
           printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
           tool_dir=$(mktemp -d "$RUNNER_TEMP/cargo-deny.XXXXXX")
           tar -xzf "$archive" -C "$tool_dir" --strip-components=1 "$release/cargo-deny"
-          PATH="$tool_dir:$PATH" cargo +stable deny --locked check advisories bans licenses sources
-      - name: Lint
-        if: steps.scope.outputs.docs_only != 'true'
-        run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+          PATH="$tool_dir:$PATH" cargo deny --locked check advisories bans licenses sources
+
+  build:
+    name: Build and Typecheck
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      # Typecheck and build share one target, so they run one after the other; each
+      # reports on its own so neither result hides the other.
+      - name: Typecheck
+        id: typecheck
+        if: ${{ !cancelled() && needs.changes.outputs.typecheck != 'false' }}
+        timeout-minutes: 10
+        run: cargo check --workspace --locked --all-targets
+
+      # Sonari ships one Worker built for wasm32 (workers/api); the release workflow
+      # packages it with worker-build. This proves the wasm32 build on every change.
+      - name: Build
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build -p catalog-api-worker --release --target wasm32-unknown-unknown --locked
+
+  test:
+    name: Test
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          # Depth 2 brings the PR base, so the audio conformance step can see what changed.
+          fetch-depth: 2
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
       - name: Test
-        if: steps.scope.outputs.docs_only != 'true'
-        run: cargo +stable test --workspace --locked
+        run: cargo test --workspace --locked
+
+      # Sonari: streamed audio tags must read back in standard readers. On pull requests
+      # it runs only when its inputs change, as before the blueprint; main runs it always.
+      - name: Select audio conformance
+        id: conformance
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --quiet --no-ext-diff --no-renames HEAD^1 HEAD -- \
+            Cargo.toml Cargo.lock .cargo crates/core .github/scripts/tag_conformance.py .github/workflows/ci.yml; then
+            echo 'run=false' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Verify streamed audio tags with standard readers
-        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.tag_conformance != 'false'
+        if: steps.conformance.outputs.run != 'false'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg flac python3-mutagen
           /usr/bin/python3 .github/scripts/tag_conformance.py
-      - name: Build Worker
-        if: steps.scope.outputs.docs_only != 'true' && steps.live-checks.outputs.enabled != 'true'
-        run: cargo +stable build -p catalog-api-worker --release --target wasm32-unknown-unknown --locked
-      - name: Package Worker
-        if: steps.live-checks.outputs.enabled == 'true'
-        working-directory: workers/api
-        run: |
-          # Disposable sites can compile PR code in the main cache scope.
-          tool_root=$(mktemp -d "$RUNNER_TEMP/worker-build.XXXXXX")
-          cargo +stable install worker-build --version 0.9.0 --locked --root "$tool_root"
-          RUSTUP_TOOLCHAIN=stable "$tool_root/bin/worker-build" --release . -- --locked
-      - name: Save Cargo downloads
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/registry/cache
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-      - name: Save Worker package
-        id: package
-        if: steps.live-checks.outputs.enabled == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: worker-${{ github.sha }}-${{ github.run_attempt }}
-          path: |
-            workers/api/build/index.js
-            workers/api/build/index_bg.wasm
-          if-no-files-found: error
 
-  staging:
-    name: Stage and smoke-test Worker
-    if: github.ref == 'refs/heads/main' && needs.rust.outputs.live_checks == 'true'
-    needs: rust
-    runs-on: ubuntu-latest
-    environment: staging
+  # Branch protection requires this job by its name, `Check`. It fails when any
+  # other job fails, is cancelled, or is skipped without a reason, so splitting
+  # or resharding jobs needs no ruleset change. Add every new job to `needs`.
+  # `always()` rather than `!cancelled()`: a skipped job reports success to
+  # branch protection, so a cancelled run must still produce a failing check.
+  check:
+    name: Check
+    if: ${{ always() }}
+    needs:
+      [
+        changes,
+        lint,
+        build,
+        test,
+      ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.rust.outputs.worker_artifact }}
-          path: workers/api/build
-      - name: Deploy exact SHA to staging
+      - name: Require every job to pass
         env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
-          API_KEYS: ${{ secrets.API_KEYS }}
-          UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
-          QOBUZ_USER_AUTH_TOKEN: ${{ secrets.QOBUZ_USER_AUTH_TOKEN }}
-          QOBUZ_APP_ID: ${{ secrets.QOBUZ_APP_ID }}
-          QOBUZ_APP_SECRET: ${{ secrets.QOBUZ_APP_SECRET }}
-          KEY_POLICIES: ${{ secrets.KEY_POLICIES }}
-          CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
-          WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
-        run: python3 .github/scripts/deploy-worker.py staging
-      - name: Save staged Worker package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: staged-worker-${{ github.sha }}-${{ github.run_attempt }}
-          path: |
-            workers/api/build/index.js
-            workers/api/build/index_bg.wasm
-          if-no-files-found: error
-
-  job-contract:
-    name: Verify the job contract on a test site
-    if: github.ref == 'refs/heads/main' && needs.rust.outputs.live_checks == 'true'
-    needs: rust
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    environment:
-      name: test-sites
-      deployment: false
-    env:
-      TEST_SITE_KEY: contract${{ github.run_id }}a${{ github.run_attempt }}
-      TEST_SITE_SHA: ${{ github.sha }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          artifact-ids: ${{ needs.rust.outputs.worker_artifact }}
-          path: workers/api/build
-      - name: Deploy exact SHA to a keyed site
-        env:
-          OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
-          UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
-          QOBUZ_USER_AUTH_TOKEN: ${{ secrets.QOBUZ_USER_AUTH_TOKEN }}
-          QOBUZ_APP_ID: ${{ secrets.QOBUZ_APP_ID }}
-          QOBUZ_APP_SECRET: ${{ secrets.QOBUZ_APP_SECRET }}
-        run: python3 .github/scripts/deploy-worker.py test-site "$TEST_SITE_KEY"
-      - name: Exercise the scoped job API
-        env:
-          OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
-        run: python3 .github/scripts/deploy-worker.py test-site-contract "$TEST_SITE_KEY"
-      - name: Delete keyed site and verify inventory
-        if: always()
-        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases --allow-storage-leftovers --delete-key "$TEST_SITE_KEY"
-
-  deploy:
-    name: Deploy reviewed Worker to production
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.stage_only
-    runs-on: ubuntu-latest
-    environment: production
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Verify the staged commit and download its Worker package
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STAGED_RUN_ID: ${{ inputs.staged_run_id }}
-          DEPLOY_SHA: ${{ inputs.deploy_sha }}
-          REVIEWED_DEPLOY_SHA: ${{ vars.REVIEWED_DEPLOY_SHA }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          if [[ ! "$DEPLOY_SHA" =~ ^[a-f0-9]{40}$ || "$DEPLOY_SHA" != "$REVIEWED_DEPLOY_SHA" || ! "$STAGED_RUN_ID" =~ ^[0-9]+$ ]]; then
-            echo '::error::Production requires the full reviewed commit SHA and its staging run ID.'
-            exit 1
-          fi
-          if ! git merge-base --is-ancestor "$DEPLOY_SHA" "$GITHUB_SHA"; then
-            echo '::error::The reviewed commit must be in the dispatch commit history on main.'
-            exit 1
-          fi
-          attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$STAGED_RUN_ID" |
-            jq -er --arg sha "$DEPLOY_SHA" '
-              select(.head_sha == $sha and .head_branch == "main"
-                and (.event == "push" or .event == "workflow_dispatch")
-                and .path == ".github/workflows/ci.yml" and .conclusion == "success")
-              | .run_attempt')
-          git checkout --detach "$DEPLOY_SHA"
-          gh run download "$STAGED_RUN_ID" --name "staged-worker-$DEPLOY_SHA-$attempt" --dir workers/api/build
-      - name: Deploy exact SHA to production
-        shell: bash
-        env:
-          DEPLOY_SHA: ${{ inputs.deploy_sha }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          COST_ANALYTICS_TOKEN: ${{ secrets.COST_ANALYTICS_TOKEN }}
-          OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
-          API_KEYS: ${{ secrets.API_KEYS }}
-          UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
-          QOBUZ_USER_AUTH_TOKEN: ${{ secrets.QOBUZ_USER_AUTH_TOKEN }}
-          QOBUZ_APP_ID: ${{ secrets.QOBUZ_APP_ID }}
-          QOBUZ_APP_SECRET: ${{ secrets.QOBUZ_APP_SECRET }}
-          KEY_POLICIES: ${{ secrets.KEY_POLICIES }}
-          REVIEWED_KEY_POLICIES_SHA256: ${{ secrets.REVIEWED_KEY_POLICIES_SHA256 }}
-          CREDENTIALS_KV_ID: ${{ vars.CREDENTIALS_KV_ID }}
-          WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
-          PRODUCTION_HOSTNAME: ${{ vars.PRODUCTION_HOSTNAME }}
-        run: |
-          [[ "$(git rev-parse HEAD)" == "$DEPLOY_SHA" ]]
-          git show "$GITHUB_SHA:.github/scripts/release_key_policies.py" | python3 - preflight
-          GITHUB_SHA="$DEPLOY_SHA" python3 .github/scripts/deploy-worker.py production
-          git show "$GITHUB_SHA:.github/scripts/release_key_policies.py" | python3 - readback
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          # A job may skip only when `changes` said every gate it represents was
+          # not needed. Gates are keyed by job name, except merged Build.
+          echo "$RESULTS" | jq -e '.changes.outputs as $gates
+            | {build: ["build", "typecheck"]} as $renamed
+            | all(to_entries[];
+                .value.result == "success"
+                or (.value.result == "skipped"
+                  and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null

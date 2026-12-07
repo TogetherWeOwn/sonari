@@ -44,10 +44,7 @@ jobs:
     environment:
       name: test-sites
       deployment: false
-    env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      GITHUB_TOKEN: ${{ github.token }}
+    # Secrets go in step env only (workflow policy), so the unit tests never see the Cloudflare token.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,14 +52,25 @@ jobs:
       - name: Unit tests
         run: python3 -m unittest discover -s .github/scripts/tests -p 'test_test_site_sweep.py'
       - name: Dry-run inventory
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/test_site_sweep.py --project sonari --no-databases
       - name: Live self-test
         if: inputs.apply && inputs.selftest
         env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
           WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
         run: python3 .github/scripts/test_site_selftest.py
       - name: Apply sweep and verify inventory
         if: github.event_name == 'schedule' || inputs.apply
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases
 
   package:

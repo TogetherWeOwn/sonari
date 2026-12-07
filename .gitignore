@@ -10,3 +10,12 @@ dist/
 
 /workers/*/build/
 __pycache__/
+
+# Blueprint additions
+*.log
+.env*
+!.env.example
+.logs/
+.plans/
+.t3
+.idea/

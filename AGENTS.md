@@ -1,71 +1,116 @@
-# Engineering Guidelines
+# Sonari
 
-## Production facts
+Sonari is a private Rust API over a music store's catalog, running as one Cloudflare Worker (workers-rs, wasm32). It serves search and album, track, artist, playlist, label and genre metadata with normalised credits, ISRC/UPC, quality info and cover URLs, plus the owner's download side: signed file URLs, tagged downloads and R2 album jobs. Pure logic lives in `crates/core` (no I/O, unit-tested on the host); the Worker in `workers/api` wires it to Cloudflare (KV, R2, Queues, a Durable Object ledger and Analytics Engine).
 
-> Ground truth for measuring, optimizing or changing infra in this repo. Read this before any climb, cost/perf work or deploy change. Each fact cites the file and line on `main` it comes from; `t3-prodfacts` (server, hourly + before every climb/codepass) fails when a cited snippet no longer matches. If you change a cited config, update the fact in the same PR.
+## What makes Sonari special?
 
-- **Hosting/runtime:** one Rust Cloudflare Worker (workers-rs, wasm32) built with worker-build. [`workers/api/wrangler.toml:2`] `main = "build/index.js"` [`workers/api/wrangler.toml:30`] `command = "worker-build --release"`
-- **No containers, no SQL database yet:** pure Workers only (job state lives in a Durable Object, not D1). [`workers/api/wrangler.toml`] !`containers` [`workers/api/wrangler.toml`] !`d1_databases`
-- **Branding:** the product name lives only in the APP_NAME var. [`workers/api/wrangler.toml:26`] `APP_NAME = "Sonari"`
-- **Environments:** production and staging are separate Worker scripts with separate credential KV namespaces. Production answers only on the Workers Custom Domain `catalog-api.pyr8zdl.com` (a subdomain of the owner's existing zone); its workers.dev address is off. Staging stays on workers.dev. Preview URLs are off. Only `/health` answers without a key; every other path, including unknown ones, returns 401/403. [`workers/api/wrangler.toml:5`] `workers_dev = false` [`workers/api/wrangler.toml:6`] `preview_urls = false` [`workers/api/wrangler.toml:7`] `custom_domain = true` [`workers/api/wrangler.toml:86`] `[env.staging]` [`workers/api/wrangler.toml:88`] `workers_dev = true`
-- **Outbound routing:** All environments use public fetch routing so allowlisted job callbacks can reach Workers on the same zone. [`workers/api/wrangler.toml:4`] `compatibility_flags = ["global_fetch_strictly_public"]`
-- **Observability:** Workers Logs retain structured request records at full sampling for request ID lookup. Traces sample 5% of invocations. Cloudflare redacts query strings from telemetry URLs, and invocation logs are off to protect signed file links. [`workers/api/wrangler.toml:10`] `enabled = true` [`workers/api/wrangler.toml:11`] `head_sampling_rate = 1` [`workers/api/wrangler.toml:12`] `redact_query_string = true` [`workers/api/wrangler.toml:18`] `invocation_logs = false` [`workers/api/wrangler.toml:21`] `[observability.traces]` [`workers/api/wrangler.toml:22`] `enabled = true` [`workers/api/wrangler.toml:23`] `head_sampling_rate = 0.05`
-- **Daily cost:** the 01:00 UTC run of the hourly cron reports prior-day route activity and sampled Workers CPU, with an R2 inventory snapshot and daily operation counts. Reports are written to Workers Logs and Analytics Engine. Each finished track delivery logs its wall time and per-phase times (`wall_ms`, `phase_ms`) and writes one Analytics Engine point to the same dataset with `job_phases` in blob 1, which the daily readback never selects. [`workers/api/wrangler.toml:150`] `binding = "COST_DAILY"` [`workers/api/wrangler.toml:151`] `dataset = "catalog_api_cost_daily"`
-- **Credential refresh and smoke canary:** the production Worker checks the player bundle version hourly and stores credentials in KV. Dedicated instances of the existing ledger serialize bundle and session refreshes across isolates and share their results while KV propagates. A separate 15-minute trigger checks the Worker and synthetic catalog, job and R2 fixtures and reports to Workers Logs. [`workers/api/wrangler.toml:36`] `binding = "CREDENTIALS"` [`workers/api/wrangler.toml:84`] `crons = ["0 * * * *", "7,22,37,52 * * * *"]`
-- **Rate limit:** 60 catalog requests per key per minute at each Cloudflare location. Each Worker environment also shares a ledger-backed upstream pace of one request per 350 ms across its keys and isolates. [`workers/api/wrangler.toml:41`] `simple = { limit = 60, period = 60 }`
-- **API key registry:** authenticated requests consult a separate SQLite-backed instance of the ledger class for immediate revocation. Last-used timestamps are written at most once per minute per key. A replacement key that is still absent from deployment settings also uses a per-IP lookup budget. [`workers/api/src/keys/registry.rs:18`] `const LAST_USED_INTERVAL_MS: u64 = 60_000;` [`workers/api/src/keys/registry.rs:561`] `id_from_name("credential-registry")` [`workers/api/src/lib.rs:358`] `credential-probe:{ip}`
-- **Download jobs:** jobs run on a Queue (one message per track, one consumer at a time) with a dead-letter queue for transport failures. A second copy queue (up to 3 consumers, batches of up to 8, same dead-letter queue) receives each track and cover/booklet message first: a track already retained in R2 is copied there without waiting for a transfer or taking an account transfer slot, and any other track is handed on to the transfer queue. [`workers/api/wrangler.toml:69`] `max_batch_size = 8` [`workers/api/wrangler.toml:72`] `max_concurrency = 3` It runs the messages of a batch together, so a job of retained tracks copies them in parallel instead of one after another. The job ledger tracks copy leases per track outside the account cap and transfer spacing. The ledger is one SQLite-backed Durable Object that holds job state, per-key job caps, daily key-usage counters and the account-wide transfer cap (`QOBUZ_MAX_CONCURRENCY`, default 1, clamped to 2). The ledger spaces transfer starts by at least 2 seconds. Tagged files go to a private R2 bucket under `jobs/<job>/`; the deploy script creates the bucket and queues, sets lifecycle rules (tmp 1 d, cache 7 d, jobs 30 d, stale multipart uploads 1 d) and fails if the bucket has r2.dev or custom-domain access. The private `audio/v1/` prefix retains one reusable object per track and requested quality indefinitely so future jobs can use the completed audio. Jobs can refresh its tags from R2. The daily inventory reports retained audio bytes separately from the 30-day job copies. Consumers may use up to 5 minutes of CPU. [`workers/api/wrangler.toml:27`] `QOBUZ_MAX_CONCURRENCY = "1"` [`workers/api/wrangler.toml:33`] `cpu_ms = 300000` [`workers/api/wrangler.toml:47`] `bucket_name = "catalog-api-downloads"` [`workers/api/wrangler.toml:58`] `max_concurrency = 1` [`workers/api/wrangler.toml:59`] `dead_letter_queue = "catalog-api-jobs-dead"` [`workers/api/wrangler.toml:81`] `new_sqlite_classes = ["JobLedger"]`
-- **Deploy path:** CI runs fmt, Clippy, tests and the wasm32 build on code PRs and main pushes. Documentation-only PRs complete the required Rust check without a build. On PRs, cargo-deny checks Rust advisories, bans, licenses and sources, and the audio conformance test runs when its inputs change. Main pushes queue for their own Worker package build, staging deploy, catalog and auth smoke tests, and job-contract check on a disposable test site. Cargo manifest and lockfile-only pushes and operations-host launch monitor-only pushes skip live checks. A reviewed launch monitor squash that also updates the live-check selector, its tests or this file must include `[skip live qobuz]` in its `feat(ops):` title. A reviewed dependency squash commit with API adaptations or a CI workflow-only squash (including Dependabot configuration) may also skip live checks by including `[skip live qobuz]` in its `chore(deps):` or `ci:` title, respectively. Use the `stage_only` dispatch on main to stage and run live checks for an exact commit before release. The protected production dispatch runs on main and uses the artifact and deployment scripts from the full reviewed SHA in main history after release approval and a successful staging run. It smoke-tests `/health` (commit SHA), owner search, anonymous 401s and that its workers.dev address is off. Both stages also report, without gating, the Worker fetch key exchange (`/v1/ops/tls`, `.github/scripts/pqc_check.py`). [`.github/workflows/ci.yml:6`] `branches: [main]` [`.github/workflows/ci.yml:28`] `queue: max` [`.github/workflows/ci.yml:185`] `name: Stage and smoke-test Worker` [`.github/workflows/ci.yml:222`] `name: Verify the job contract on a test site` [`.github/workflows/ci.yml:261`] `name: Deploy reviewed Worker to production`
+- **Keys and files stay private.** Keys, account credentials and signed file links never reach a log, a commit or a caller that does not own them.
+- **The contract is the promise.** `openapi.json` matches the routes, and every error has a stable `error.code` callers can branch on.
+- **Generic and standalone.** Sonari serves any caller the same way through its key and scopes; no caller gets its own code, names or routes.
+- **Cheap to run.** Each key has a cap, and a cost improvement that is worth doing is done now, even when today's saving is small.
+- **Measured.** Every response carries a request ID, usage is counted per key, and a daily cost record shows what the service costs.
 
-## What this project is
-A private Rust Worker API over a music store's catalog: search, album/track/artist/playlist/label/genre metadata with normalised credits, ISRC/UPC, quality info and cover URLs. Later rows add the owner's personal download side (signed file URLs, tagged downloads, R2 album jobs). Design and rows: `/home/ubuntu/t3-handoff/progress/sonari.design.md` and `progress/sonari.queue.md`.
+## A note from Ricky
 
-## Rules
-- **Rename-proof:** never hardcode the product name in crate names, identifiers, code, payloads or tests; read it from `APP_NAME`. Deployment identifiers stay in wrangler config only.
-- **Clean implementation:** never reference or copy third-party downloader projects or their code in code, comments, docs, commits or PRs.
-- **Standalone:** no code, bindings or databases shared with any other project. Other projects may only ever call it as ordinary API clients.
-- **Download access:** download endpoints answer only the owner key and reviewed service keys listed in `KEY_POLICIES` with the `download` scope. A service key's callers may include its operator's customers (owner decision 2026-12-05). There is still no public, shareable or anonymous access. Sonari stays a generic API with no code, names or routes specific to any caller.
-- **Never commit secrets** (app secrets, user tokens, API keys, account credentials). They live in Worker secrets / KV only.
-- **No README.md.**
-- Deterministic first: credential refresh is a regex scrape, never an AI call.
+I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
 
-## Engineering discipline
-- Follow `/home/ubuntu/t3-handoff/T3-WORKING-MODEL.md` for task execution, reviews and the release gate.
-- Run `bash scripts/setup.sh` once per clone to install the required pre-push hook. Linked worktrees share the installation. Rerun setup after changes to `scripts/prepush.sh`.
-- Commit first, then run `scripts/prepush.sh` before pushing. Push only when it passes. The hook checks the outgoing Git refs and scans text added by their commits with redacted Gitleaks output.
-- For Rust changes the check runs workspace format and Clippy (host and wasm32), package tests for the changed crates and their dependents, and the release Worker build. It checks the CI package files and the 10 MiB compressed Workers Paid upload limit. Deployment script changes run their local unit tests. Budget about three minutes with a warm Cargo cache.
-- Install Gitleaks 8.30.1 or later, Node.js, Python 3, and the CI Rust tools with `rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown` and `cargo +stable install worker-build --version 0.9.0 --locked`. Keep PR checks lean by cancelling superseded runs.
+Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to honor the dev's intent in both a minimal and realistic fashion.
 
-## Production key policy
+The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-Set `REVIEWED_KEY_POLICIES_SHA256` as a secret in the `production` environment to the lowercase SHA-256 of the exact UTF-8 bytes delivered to the runner as `KEY_POLICIES`. The guard hashes those bytes as supplied. `gh secret set` with redirected stdin removes trailing CR and LF bytes before storing the value. Preserve every other byte when computing the pin. An intentional revocation with `{}` also requires a matching pin.
+Of note: Most Sonari changes come from AI agents running in T3 Code on a shared machine that also runs other projects' dev servers and agents. Be careful with processes, ports and data that are not yours. When you find a problem, fix its cause instead of working around it, and write code the next agent can read and change safely.
 
-The production workflow checks the pin before running deployment code. After deployment, it uses the owner-only `/v1/keys/usage` endpoint to check the effective principals, scopes, job caps and revocation state.
+## Terminology
 
-## Test sites
+Say owner for the holder of the owner key, caller for any client using a service key, and we, us or maintainers for Ricky and the agents building Sonari.
+- Domain terms (owner key, service key, scope, ledger, job, transfer, retained audio, test site): [00_glossary.md](docs/internals/00_glossary.md).
 
-Dispatch `test-site-sweep.yml` on `main` with the full PR head SHA as `sha` and a
-`key` such as `pr42` or a lowercase alphanumeric row slug. The run packages the
-PR checkout without secrets and uses the deployment scripts from `main`. It
-reports the site URL, deployed commit, and smoke results. Use the staging owner
-key for requests. Each site permits one queued job transfer at a time. Sites
-share the upstream account, so queued transfers can overlap across sites.
+## The ways to hurt yourself
 
-Run the job contract against a fresh site dedicated to the check with
-`python3 .github/scripts/deploy-worker.py test-site-contract <key>`. Supply the
-same `TEST_SITE_SHA`, `WORKERS_DEV_SUBDOMAIN`, `OWNER_API_KEY`, and Cloudflare
-account and token as the site deploy. The check installs and revokes its own
-service key and prints request IDs. Main CI deploys and deletes its own site
-for each attempt, and production requires the successful main run.
+1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
+1. **Committing a secret.** App secrets, user tokens, API keys and account credentials live in Worker secrets, KV and GitHub environment secrets only. Never commit one, never echo one in a log, PR or comment. Signed file links count: invocation logs are off and query strings are redacted for that reason.
+1. **Hardcoding the product name.** Sonari must stay rename-proof: never put the product name in crate names, identifiers, code, payloads or tests. Read it from `APP_NAME`; deployment identifiers stay in `workers/api/wrangler.toml`.
+1. **Copying a downloader.** Never reference or copy third-party downloader projects or their code, in code, comments, docs, commits or PRs. This is a clean implementation.
+1. **Coupling to another project.** Sonari is standalone: no code, bindings or databases shared with any other project. Other projects only ever call it as ordinary API clients, and it carries no code, names or routes specific to any caller.
+1. **Widening download access.** Download endpoints answer only the owner key and reviewed service keys listed in `KEY_POLICIES` with the `download` scope. There is no public, shareable or anonymous access.
+1. **Reaching for a model.** Deterministic first: credential refresh is a regex scrape, never an AI call.
 
-After recording proof, dispatch the same workflow with the same `key` and
-`delete=true`. Check that it reports zero remaining resources. The daily
-sweep removes abandoned sites after 24 hours, or sooner if their keyed PR
-closes or disappears. A dispatch with no inputs inventories test resources
-and lists Worker secret names. Use `apply=true` to run a live sweep after the
-dry run. If a test Worker has a custom domain or route, the sweep stops before
-making changes. Resolve the routing violation before retrying.
+## Hit every surface
 
-The `test-sites` Actions environment accepts deployments from `main`. It holds
-the staging Worker secret values and an account token for Workers Scripts,
-Workers KV Storage, Workers R2 Storage, Queues, and Account Settings Read.
+The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Before calling API work done, walk this list and say which entries applied:
+
+- **API contract.** A route, parameter, response field or error code change updates `workers/api/openapi.json` (the drift test fails otherwise) and the TypeScript contracts in `workers/api/*-contract.ts` when a job or match shape changes.
+- **Scopes and keys.** A new endpoint names its scope, and download access stays limited to the `download` scope.
+- **Deploy and test sites.** A new binding, queue, bucket or secret lands in `workers/api/wrangler.toml` (both environments), `.github/scripts/deploy-worker.py`, the release workflow's step env and the test-site sweep.
+- **Cost.** A new upstream call or R2 operation shows up in the daily cost report fields.
+- **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
+
+## Dev servers and test data
+
+See [00_development.md](docs/operations/00_development.md) for setup, the checks CI runs, and test sites. Agent-specific rules:
+
+- **Never deploy.** Staging and production deploy only from the release workflow ([release runbook](docs/operations/03_release.md)); do not run `wrangler deploy` yourself.
+- **Test on a test site.** To try a change against Cloudflare, dispatch `test-site-sweep.yml` on `main` with the full PR head SHA and a `key` ([development runbook](docs/operations/00_development.md#test-sites)); delete the site when done.
+- **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
+- **Secrets:** local Worker settings go in `workers/api/.dev.vars`, which git ignores. Never paste a key or token into code, tests, logs or a PR.
+- **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
+
+## Verifying
+
+- Before you push, run `cargo fmt --check`, `cargo clippy -p <crate> --all-targets -- -D warnings`, and `cargo test -p <crate>` for each crate you touched. **Do not run workspace-wide checks** (`cargo clippy --workspace`, `cargo test --workspace`) unless asked—CI owns the full suite.
+- Iterate with `cargo test -p <crate> <name>` for one test and `cargo check -p <crate>` for the type check.
+- Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix). Follow [15_testing.md](docs/internals/15_testing.md).
+- Give user-visible API changes one integrated pass in a real client: `test-api` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Report the request IDs and responses you checked, and the test-site run if one ran.
+
+## Pull requests
+
+- Never make a PR unless the developer explicitly asks you to do so.
+- Conventional commit titles, plain language: `fix(jobs): retry a failed track transfer once`.
+- Body: the problem in a sentence or two, then how you fixed it. In Verification, list your proof (including ephemeral repro output or captures); `Tests kept: none` is normal when a fix does not clear the keep bar. End with the model and harness that did the work.
+- UI changes need before/after images; motion or timing needs a short video. Upload PR evidence to GitHub—never commit PR-only screenshots or assets.
+- One request is one PR. Split only when asked. Outside contributions follow [CONTRIBUTING.md](CONTRIBUTING.md#one-problem).
+- When babysitting: watch the PR with your forge tooling and end your turn. Do not poll or sleep. Verify each bot finding against the source, fix real ones, dismiss false positives with a written reason. Stay quiet when nothing is new; stop when bots are green on the latest commit.
+
+## Documentation
+
+Most code changes do not need an internal documentation change. Agents can read the code.
+
+- `docs/internals/` is for architectural decisions and their reasons, constraints that span components, and implementation traps that are hard to discover from the source. Before adding a paragraph, ask what a maintainer would get wrong without it. If reading the relevant code answers the question, leave it out.
+- Do not document every feature, enumerate fields, methods, constants, timeouts, or migration numbers, narrate control flow, maintain file catalogs, or append PR summaries. Anything that can drift will drift; types, tests, and code already record the implementation. The glossary defines shared vocabulary; it is not a feature index.
+- A local reason the code can't show goes in a short nearby code comment. Use an internal doc when the reasoning crosses boundaries or needs context the code cannot carry well. Link to the relevant source instead of copying it.
+- When a documented decision or constraint changes, rewrite or remove the affected text. Do not append another account of the new behavior. A new internal page needs a distinct, durable reason to exist.
+- `docs/user/` helps users accomplish tasks in the shipped product's voice, without implementation details or contributor tooling. Focus on what a feature does, how to start, and anything unintuitive—not descriptions of buttons, layouts, or UI tweaks.
+- `docs/operations/` holds maintainer setup, release, and debugging runbooks. Keep end-user server instructions in `docs/user/`.
+
+## Plans and work artifacts
+
+- Do not commit implementation plans, research notes, or agent scratch files (keep temporary material outside the worktree).
+- Track active maintainer work in its GitHub issue or project item; external proposals belong in Ideas discussions. A merged PR is the implementation record.
+
+## Where code lives
+
+- `crates/core` (`catalog-core`): pure catalog primitives with no I/O: upstream response shapes and normalisation (`catalog/`), matching, credential parsing, link resolution, job policy, signing and the ledger model (`jobs/`), FLAC/ID3 tagging (`tagger/`). Host tests live in `crates/core/tests`; `examples/tag_conformance.rs` feeds the audio conformance check.
+- `workers/api` (`catalog-api-worker`): the Cloudflare Worker. Start at `src/lib.rs` and `src/routes.rs`; keys and the key registry in `src/keys/`, download jobs in `src/jobs/`, cost reporting in `src/cost/`, the smoke canary in `src/canary.rs`. `wrangler.toml` holds every deployment identifier. `openapi.json` is the hand-written API contract (served at `/v1/openapi.json`; `src/openapi/drift.rs` keeps it honest). The `load-fixtures` feature swaps outbound calls for fixtures and is only for the fixture load test.
+- `.github/scripts`: deploy and test-site tooling (`deploy-worker.py`, `test_site_sweep.py`, `release_key_policies.py`, `pqc_check.py`, `tag_conformance.py`) with unit tests in `.github/scripts/tests`.
+- `ops/launch-alerts`: the operations-host timer and `check.py` that read Cloudflare launch metrics ([runbook](docs/operations/04_launch-alerts.md)).
+- `scripts/`: `cost-readback.py` prints daily cost reports from Analytics Engine ([runbook](docs/operations/06_cost-metrics.md)), plus the blueprint's worktree setup and changed-file checks.
+
+### Internal docs by area
+
+Read the matching doc before changing code in that area; code review enforces them.
+
+| Area | Read first |
+| ---- | ---------- |
+| Architecture | [00_glossary.md](docs/internals/00_glossary.md), [01_architecture.md](docs/internals/01_architecture.md) |
+| Testing | [15_testing.md](docs/internals/15_testing.md) |
+| Keys and access | [08_key-rotation.md](docs/operations/08_key-rotation.md) |
+| Cost | [06_cost-metrics.md](docs/operations/06_cost-metrics.md) |
+| Deploys and releases | [03_release.md](docs/operations/03_release.md), [00_development.md](docs/operations/00_development.md#test-sites) |
+
+## Taste
+
+- Complexity belongs in `crates/core`, which is pure and tested on the host. The Worker only wires the core to Cloudflare and stays thin.
+- Inferred types over annotations. `unwrap()` and `unsafe` are the enemy.
+- Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
+- Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
+- If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.
