@@ -6,6 +6,12 @@
 //! allocations each stage requests beyond the source's own chunk allocation (a growing `Vec`
 //! counts its whole new size). The wall time is the best of several runs. Arguments: `[megabytes] [chunk KiB] [runs]`.
 
+#![allow(
+    unsafe_code,
+    clippy::print_stdout,
+    reason = "a counting global allocator needs unsafe, and this benchmark prints its report"
+)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

@@ -30,3 +30,6 @@ worker = { version = "0.9", features = ["queue"] }
 
 [dev-dependencies]
 jsonschema = { version = "0.64", default-features = false }
+
+[lints]
+workspace = true

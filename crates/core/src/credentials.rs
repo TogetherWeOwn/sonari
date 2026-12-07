@@ -5,19 +5,21 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-static BUNDLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/resources/([A-Za-z0-9._-]+)/bundle\.js").unwrap());
+static BUNDLE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"/resources/([A-Za-z0-9._-]+)/bundle\.js").expect("constant regex is valid")
+});
 static APP_ID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bproduction\s*:\s*\{\s*api\s*:\s*\{\s*appId\s*:\s*"(\d{9})""#).unwrap()
+    Regex::new(r#"\bproduction\s*:\s*\{\s*api\s*:\s*\{\s*appId\s*:\s*"(\d{9})""#)
+        .expect("constant regex is valid")
 });
 static SEED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"\b[\w$]+\.initialSeed\(\s*"([A-Za-z0-9+/=]+)"\s*,\s*window\.utimezone\.([\w]+)\s*\)"#,
     )
-    .unwrap()
+    .expect("constant regex is valid")
 });
 static TIMEZONE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bname\s*:\s*"([\w-]+(?:/[\w-]+)+)"\s*,\s*info\s*:\s*"([A-Za-z0-9+/=]+)"\s*,\s*extras\s*:\s*"([A-Za-z0-9+/=]+)""#).unwrap()
+    Regex::new(r#"\bname\s*:\s*"([\w-]+(?:/[\w-]+)+)"\s*,\s*info\s*:\s*"([A-Za-z0-9+/=]+)"\s*,\s*extras\s*:\s*"([A-Za-z0-9+/=]+)""#).expect("constant regex is valid")
 });
 
 #[derive(Clone, Deserialize, Serialize)]

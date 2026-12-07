@@ -6,6 +6,13 @@
 //! timing table is opt-in:
 //! `cargo test -p catalog-core --release --test search_cost -- --ignored --nocapture`.
 
+#![allow(
+    unsafe_code,
+    clippy::print_stdout,
+    clippy::unwrap_used,
+    reason = "a counting global allocator needs unsafe, the opt-in timing table prints, and test helpers may panic"
+)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::Instant;
