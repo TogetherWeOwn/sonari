@@ -1,0 +1,104 @@
+name: Deploy preview
+
+# Labeling a same-repository PR `preview` deploys a disposable test site keyed `pr<n>` on
+# workers.dev, and each push to the PR updates it. Teardown is in preview-cleanup.yml and
+# never runs PR code. The PR's code is built in a job with no secrets; the job that holds
+# the Cloudflare credentials runs the deploy scripts from main and only uploads that build.
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  package_preview:
+    name: Package preview
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    outputs:
+      worker_artifact: ${{ steps.package.outputs.artifact-id }}
+    steps:
+      - name: Confirm the PR is still open and labeled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels \
+            --jq 'if .state == "OPEN" and any(.labels[]; .name == "preview") then "ok" else "stale" end')
+          if [ "$state" != "ok" ]; then
+            echo "PR #$PR_NUMBER is no longer open with preview; not deploying." >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Package Worker
+        working-directory: workers/api
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install worker-build --version 0.9.0 --locked
+          worker-build --release . -- --locked
+
+      - name: Save Worker package
+        id: package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-worker-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: |
+            workers/api/build/index.js
+            workers/api/build/index_bg.wasm
+          if-no-files-found: error
+
+  deploy_preview:
+    name: Deploy preview
+    needs: package_preview
+    runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    # Holds the staging secret values. Its branch policy admits main and pull request merge refs.
+    environment:
+      name: test-sites
+      deployment: false
+    env:
+      TEST_SITE_KEY: pr${{ github.event.pull_request.number }}
+      TEST_SITE_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      # The deploy scripts come from main, so a PR cannot edit them to reach the secrets.
+      - name: Checkout default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download Worker package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package_preview.outputs.worker_artifact }}
+          path: workers/api/build
+
+      - name: Deploy preview site
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          OWNER_API_KEY: ${{ secrets.OWNER_API_KEY }}
+          UPSTREAM_USER_AUTH_TOKEN: ${{ secrets.UPSTREAM_USER_AUTH_TOKEN }}
+          QOBUZ_USER_AUTH_TOKEN: ${{ secrets.QOBUZ_USER_AUTH_TOKEN }}
+          QOBUZ_APP_ID: ${{ secrets.QOBUZ_APP_ID }}
+          QOBUZ_APP_SECRET: ${{ secrets.QOBUZ_APP_SECRET }}
+          WORKERS_DEV_SUBDOMAIN: ${{ vars.WORKERS_DEV_SUBDOMAIN }}
+        run: python3 .github/scripts/deploy-worker.py test-site "$TEST_SITE_KEY"

@@ -23,7 +23,7 @@ python3 .github/scripts/deploy-worker.py rehearsal-policy "$environment" "$key_l
 The second command reads the existing `KEY_POLICIES` from the environment and
 writes the updated policy to a new mode-0600 file. Set that file as the environment's
 `KEY_POLICIES` secret through the existing deployment process. Production also
-requires the exact-byte `REVIEWED_KEY_POLICIES_SHA256` pin and protected deploy.
+requires the exact-byte `REVIEWED_KEY_POLICIES_SHA256` pin and the production deploy.
 The rehearsal Worker has its own signing and readback secrets.
 
 Submit the job with the corresponding `callback_url`. After the sender reports a

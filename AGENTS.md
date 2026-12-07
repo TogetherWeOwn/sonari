@@ -41,7 +41,7 @@ The most common defect in this repo is a change that works on the path you teste
 
 - **API contract.** A route, parameter, response field or error code change updates `workers/api/openapi.json` (the drift test fails otherwise) and the TypeScript contracts in `workers/api/*-contract.ts` when a job or match shape changes.
 - **Scopes and keys.** A new endpoint names its scope, and download access stays limited to the `download` scope.
-- **Deploy and test sites.** A new binding, queue, bucket or secret lands in `workers/api/wrangler.toml` (both environments), `.github/scripts/deploy-worker.py`, the release workflow's step env and the test-site sweep.
+- **Deploy and test sites.** A new binding, queue, bucket or secret lands in `workers/api/wrangler.toml` (both environments), `.github/scripts/deploy-worker.py`, the step env of `deploy-production.yml` and `deploy-preview.yml`, and the test-site sweep.
 - **Cost.** A new upstream call or R2 operation shows up in the daily cost report fields.
 - **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
 
@@ -49,8 +49,8 @@ The most common defect in this repo is a change that works on the path you teste
 
 See [00_development.md](docs/operations/00_development.md) for setup, the checks CI runs, and test sites. Agent-specific rules:
 
-- **Never deploy.** Staging and production deploy only from the release workflow ([release runbook](docs/operations/03_release.md)); do not run `wrangler deploy` yourself.
-- **Test on a test site.** To try a change against Cloudflare, dispatch `test-site-sweep.yml` on `main` with the full PR head SHA and a `key` ([development runbook](docs/operations/00_development.md#test-sites)); delete the site when done.
+- **Production deploys itself.** Every merge to `main` runs `deploy-production.yml` (no staging, no approval, no manual gate); do not run `wrangler deploy` yourself. Because a merge ships at once, a migration must be rollback-safe (expand first, contract in a later release); the `Migrations` job in `Check` enforces it. Watch errors after the deploy and fix forward, or merge a revert ([release runbook](docs/operations/03_release.md)).
+- **Test on a preview.** To try a change against Cloudflare, label the PR `preview`: it deploys a disposable `pr<number>` site on workers.dev, and closing the PR or removing the label deletes it ([development runbook](docs/operations/00_development.md#test-sites)).
 - **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
 - **Secrets:** local Worker settings go in `workers/api/.dev.vars`, which git ignores. Never paste a key or token into code, tests, logs or a PR.
 - **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
