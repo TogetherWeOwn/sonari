@@ -15,9 +15,10 @@ use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use worker::{
-    console_log, AbortSignal, Bucket, Env, Headers, Message, MessageBatch, MessageExt, Method,
-    QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
+    console_log, AbortSignal, Bucket, Delay, Env, Headers, Message, MessageBatch, MessageExt,
+    Method, QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
 use super::audio::{self, Stored};
@@ -195,6 +196,12 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
 
 /// A live track polls for its lease every second this many times, then backs off like any other.
 const LIVE_FAST_RETRIES: u32 = 30;
+/// A live track told to wait this many seconds or fewer for the start interval polls the ledger
+/// in place, every `LIVE_START_POLL_MS`, for up to `LIVE_START_WAIT_MS` before it goes back
+/// through the queue.
+const LIVE_START_WAIT_MAX_S: u32 = 2;
+const LIVE_START_POLL_MS: u64 = 250;
+const LIVE_START_WAIT_MS: u64 = 2_500;
 
 async fn run_track(
     env: &Env,
@@ -207,20 +214,39 @@ async fn run_track(
 ) -> Next {
     let delivery_started = now_ms();
     let copy = retained.is_some();
-    let acquired: Acquired = match ledger::call(
-        env,
-        &Command::Acquire {
-            id: id.to_owned(),
-            track: index,
-            max_concurrency: upstream::max_concurrency(env),
-            copy,
-        },
-    )
-    .await
-    {
-        Ok(acquired) => acquired,
-        Err(_) => return Next::Retry(30),
+    let acquire = || async {
+        let acquired: Result<Acquired, _> = ledger::call(
+            env,
+            &Command::Acquire {
+                id: id.to_owned(),
+                track: index,
+                max_concurrency: upstream::max_concurrency(env),
+                copy,
+            },
+        )
+        .await;
+        acquired
     };
+    let Ok(mut acquired) = acquire().await else {
+        return Next::Retry(30);
+    };
+    // Going back through the queue turns a short wait for the start interval into a few
+    // seconds, so a live track waits for it here instead.
+    if live && !copy {
+        let deadline = delivery_started + LIVE_START_WAIT_MS;
+        while !acquired.skip
+            && acquired
+                .retry_after
+                .is_some_and(|seconds| seconds <= LIVE_START_WAIT_MAX_S)
+            && now_ms() < deadline
+        {
+            Delay::from(Duration::from_millis(LIVE_START_POLL_MS)).await;
+            let Ok(next) = acquire().await else {
+                return Next::Retry(30);
+            };
+            acquired = next;
+        }
+    }
     if acquired.notify {
         enqueue_callback(env, id).await;
     }
