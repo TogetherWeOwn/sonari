@@ -262,7 +262,7 @@ pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
     send_in(env, tasks, &lanes).await
 }
 
-/// Queue a live track on its job's lane after `delay` seconds.
+/// Queue a live track on its job's lane after `delay` seconds, else on the main queue.
 pub(crate) async fn send_live_after(
     env: &Env,
     job: &str,
@@ -277,9 +277,18 @@ pub(crate) async fn send_live_after(
         job: job.to_owned(),
         track,
     };
-    env.queue(binding)?
-        .send(MessageBuilder::new(task).delay_seconds(delay).build())
-        .await
+    // The main queue runs live tasks too, as in `send_in`.
+    for binding in [binding, QUEUE] {
+        let message = MessageBuilder::new(task.clone())
+            .delay_seconds(delay)
+            .build();
+        if let Ok(queue) = env.queue(binding) {
+            if queue.send(message).await.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err(worker::Error::RustError("job_queue_unavailable".to_owned()))
 }
 
 /// [`send`] with the live lane of each live job already known. The ledger itself sends this way,
