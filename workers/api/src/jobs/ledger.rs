@@ -158,6 +158,13 @@ pub(crate) enum Command {
         token: u64,
         upload: UploadCheckpoint,
     },
+    /// End the transfer lease without completing the track: its copy into the job moves to
+    /// the copy queue.
+    Handoff {
+        id: String,
+        track: usize,
+        token: u64,
+    },
     CheckpointTransfer {
         id: String,
         track: usize,
@@ -277,6 +284,10 @@ pub(crate) struct Acquired {
     pub skip: bool,
     #[serde(default)]
     pub recover_only: bool,
+    /// This copy lease is the first after a transfer handed the track on. The track's upload
+    /// checkpoint names the file to write.
+    #[serde(default)]
+    pub handed_off: bool,
     pub job: Option<Job>,
     pub retry_after: Option<u32>,
     pub notify: bool,
@@ -556,6 +567,7 @@ impl DurableObject for JobLedger {
                         token: None,
                         skip: true,
                         recover_only: false,
+                        handed_off: false,
                         job: None,
                         retry_after: None,
                         notify: false,
@@ -563,6 +575,12 @@ impl DurableObject for JobLedger {
                 };
                 let mut meta = meta(&storage).await?;
                 let already_finished = job.finished_at.is_some();
+                let handed_off = copy
+                    && job
+                        .tracks
+                        .get(track)
+                        .and_then(|task| task.upload.as_ref())
+                        .is_some_and(|upload| upload.handoff);
                 let acquired = if copy {
                     meta.acquire_copy(&mut job, track, now)
                 } else {
@@ -590,6 +608,7 @@ impl DurableObject for JobLedger {
                     token,
                     skip: matches!(acquired, Acquire::Skip | Acquire::Exhausted),
                     recover_only: matches!(acquired, Acquire::Recover { .. }),
+                    handed_off: handed_off && token.is_some(),
                     job: token.map(|_| job),
                     retry_after: match acquired {
                         Acquire::Later(seconds) => Some(seconds),
@@ -617,6 +636,13 @@ impl DurableObject for JobLedger {
                 }
                 let saved = update(&storage, &id, false, |meta, job| {
                     meta.checkpoint_upload(job, track, token, upload, now)
+                })
+                .await?;
+                Response::from_json(&Checkpointed { saved })
+            }
+            Command::Handoff { id, track, token } => {
+                let saved = update(&storage, &id, false, |meta, job| {
+                    meta.handoff(job, track, token, now)
                 })
                 .await?;
                 Response::from_json(&Checkpointed { saved })
