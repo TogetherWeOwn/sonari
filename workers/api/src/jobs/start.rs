@@ -66,11 +66,11 @@ pub(super) async fn run(env: &Env, storage: &Storage) -> worker::Result<bool> {
     };
     console_log!("{}", json!({"event": "job_start_alarm", "tasks": &tasks}));
     let (retries, activity) = cost::measure(consumer::run_now(env, tasks)).await;
-    activity.log("start");
+    // Counted as the queue work it replaces; the daily report knows no other route for it.
+    activity.log("queue");
     for (task, delay) in retries {
         super::send_after(env, task, delay).await?;
     }
-    // The object is never used again, so leave it no storage to bill.
-    storage.delete_all().await?;
+    storage.delete(KEY).await?;
     Ok(true)
 }
