@@ -255,6 +255,8 @@ pub(crate) struct JobFile {
     pub body: Chunks,
     pub format_id: u8,
     pub version: Option<SourceVersion>,
+    /// Size of the whole file, when the host declared it.
+    pub size: Option<u64>,
 }
 
 /// Open the exact remaining source bytes. Signed URLs stay inside this function
@@ -322,6 +324,7 @@ pub(crate) async fn open_job_file(
         body,
         format_id,
         version,
+        size: total,
     })
 }
 

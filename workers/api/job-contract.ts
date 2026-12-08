@@ -1,6 +1,7 @@
 export type JobQuality = 27 | 7 | 6 | 5
 export type JobStatus = 'queued' | 'running' | 'done' | 'partial' | 'failed' | 'cancelled'
 export type JobKind = 'track' | 'album' | 'playlist'
+export type JobPriority = 'normal' | 'live'
 type TaskStatus = 'queued' | 'running' | 'done' | 'failed'
 
 interface JobOptions {
@@ -11,8 +12,9 @@ interface JobOptions {
 }
 
 export type CreateJobRequest = JobOptions & (
-  | { type: 'album'; track_ids?: readonly (string | number)[] }
-  | { type: 'track' | 'playlist'; track_ids?: never }
+  | { type: 'album'; track_ids?: readonly (string | number)[]; priority?: 'normal' | null }
+  | { type: 'playlist'; track_ids?: never; priority?: 'normal' | null }
+  | { type: 'track'; track_ids?: never; priority?: JobPriority | null }
 )
 
 interface JobTask {
@@ -26,6 +28,7 @@ export interface Job {
   type: JobKind
   catalog_id: string
   quality: JobQuality
+  priority: JobPriority
   status: JobStatus
   created_at_ms: number
   finished_at_ms: number | null

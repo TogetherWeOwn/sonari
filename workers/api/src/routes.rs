@@ -45,6 +45,7 @@ pub enum Route<'a> {
     JobRedeliver(&'a str),
     JobFiles(&'a str),
     JobFile(&'a str, &'a str),
+    JobLive(&'a str),
     Unknown,
 }
 
@@ -103,6 +104,7 @@ routes! {
     ["jobs", id, "callback", "redeliver"] => Self::JobRedeliver(id),
     ["jobs", id, "files"] => Self::JobFiles(id),
     ["jobs", id, "files", name] => Self::JobFile(id, name),
+    ["jobs", id, "live"] => Self::JobLive(id),
     ["discover"] => Self::Meta(Endpoint::Discover),
     ["discover", "featured"] => Self::Meta(Endpoint::DiscoverFeatured),
     ["labels"] => Self::Meta(Endpoint::Labels),
@@ -157,6 +159,7 @@ impl<'a> Route<'a> {
             Self::JobRedeliver(_) => "/v1/jobs/:id/callback/redeliver",
             Self::JobFiles(_) => "/v1/jobs/:id/files",
             Self::JobFile(..) => "/v1/jobs/:id/files/:name",
+            Self::JobLive(_) => "/v1/jobs/:id/live",
         }
     }
 
@@ -179,7 +182,8 @@ impl<'a> Route<'a> {
             | Self::JobRetry(_)
             | Self::JobRedeliver(_)
             | Self::JobFiles(_)
-            | Self::JobFile(..) => Access::Download,
+            | Self::JobFile(..)
+            | Self::JobLive(_) => Access::Download,
             _ => Access::Catalog,
         }
     }
@@ -317,6 +321,7 @@ impl<'a> Route<'a> {
             | Self::JobRetry(_)
             | Self::JobFiles(_)
             | Self::JobFile(..)
+            | Self::JobLive(_)
             | Self::Unknown => return Err(ApiError::NOT_FOUND),
         };
         Ok((call, resolved))
@@ -637,6 +642,7 @@ mod tests {
             "/v1/jobs/job1/callback/redeliver",
             "/v1/jobs/job1/files",
             "/v1/jobs/job1/files/01-01.flac",
+            "/v1/jobs/job1/live",
             "/v1/tracks/1/file",
             "/v1/tracks/1/download",
             "/v1/me",
@@ -820,6 +826,7 @@ mod tests {
                 "/v1/jobs/:id/files/:name",
                 &["GET", "HEAD"][..],
             ),
+            ("/v1/jobs/abc/live", "/v1/jobs/:id/live", &["GET"][..]),
         ];
         for (path, name, methods) in cases {
             let route = Route::from_path(path);
