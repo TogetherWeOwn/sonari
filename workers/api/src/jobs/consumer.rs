@@ -29,10 +29,10 @@ use crate::cost::{self, Phase};
 use crate::{now_ms, upstream};
 
 const ASSET_ATTEMPTS: u32 = 3;
-/// How many copy or asset messages of one batch run together. Each copy holds the retained
-/// object's open read while its write starts, i.e. two of the invocation's six simultaneous
-/// connections, so three at once keeps every copy able to open its write.
-const COPY_BATCH_CONCURRENCY: usize = 3;
+/// How many copy or asset messages of one batch run together. Workers lets an invocation wait on
+/// six connections at once. A copy's retained read stops counting when its headers arrive, so
+/// each copy holds one, its write.
+const COPY_BATCH_CONCURRENCY: usize = 6;
 const PDF: &str = "application/pdf";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

@@ -67,7 +67,7 @@ queue = "catalog-api-jobs-copy"
 [[queues.consumers]]
 queue = "catalog-api-jobs-copy"
 max_batch_size = 8
-max_batch_timeout = 1
+max_batch_timeout = 0
 max_retries = 100
 max_concurrency = 3
 dead_letter_queue = "catalog-api-jobs-dead"
@@ -157,7 +157,7 @@ queue = "catalog-api-jobs-staging-copy"
 [[env.staging.queues.consumers]]
 queue = "catalog-api-jobs-staging-copy"
 max_batch_size = 8
-max_batch_timeout = 1
+max_batch_timeout = 0
 max_retries = 100
 max_concurrency = 3
 dead_letter_queue = "catalog-api-jobs-staging-dead"
