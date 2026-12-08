@@ -188,6 +188,9 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
     }
 }
 
+/// A live track polls for its lease every second this many times, then backs off like any other.
+const LIVE_FAST_RETRIES: u32 = 30;
+
 async fn run_track(
     env: &Env,
     id: &str,
@@ -229,7 +232,7 @@ async fn run_track(
     }
     let (Some(token), Some(job)) = (acquired.token, acquired.job) else {
         // Queue redelivery exhaustion is handled by the transport DLQ and the job sweep.
-        let backoff = if live {
+        let backoff = if live && attempts <= LIVE_FAST_RETRIES {
             1
         } else {
             attempts.saturating_mul(2).clamp(2, 60)
