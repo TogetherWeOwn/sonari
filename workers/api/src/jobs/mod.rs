@@ -12,6 +12,7 @@ mod live;
 mod parts;
 mod playlist;
 mod source;
+mod start;
 mod storage;
 mod transfer;
 
@@ -183,16 +184,14 @@ pub(crate) async fn create(
         return existing_creation(created, log, live);
     }
     log.job = Some(id.clone());
-    let mut tasks = Vec::new();
-    for track in 0..tracks {
-        if !(live && live::start(env, &id, track).await) {
-            tasks.push(Task::track(live, &id, track));
-        }
-    }
+    let mut tasks: Vec<Task> = (0..tracks)
+        .map(|track| Task::track(live, &id, track))
+        .collect();
     if has_assets {
         tasks.push(Task::Assets { job: id.clone() });
     }
-    if send(env, &tasks).await.is_err() {
+    let queued = start::new_job(env, live, tasks).await;
+    if send(env, &queued).await.is_err() {
         // A keyed job keeps its original ID and lets the alarm recover missing deliveries.
         if !keyed {
             let _: Result<Notify, _> = ledger::call(
@@ -262,23 +261,19 @@ pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
     send_in(env, tasks, &lanes).await
 }
 
-/// Queue a live track on its job's lane after `delay` seconds, else on the main queue.
-pub(crate) async fn send_live_after(
-    env: &Env,
-    job: &str,
-    track: usize,
-    delay: u32,
-) -> worker::Result<()> {
-    let lane: u8 = ledger::call(env, &Command::Lane { id: job.to_owned() })
-        .await
-        .unwrap_or(0);
-    let binding = LIVE_QUEUES[usize::from(lane).min(LIVE_QUEUES.len() - 1)];
-    let task = Task::Live {
-        job: job.to_owned(),
-        track,
+/// Queue one task after `delay` seconds on the queue that serves it, else on the main queue,
+/// which runs every kind of task.
+pub(crate) async fn send_after(env: &Env, task: Task, delay: u32) -> worker::Result<()> {
+    let first = match &task {
+        Task::Live { job, .. } => {
+            let lane: u8 = ledger::call(env, &Command::Lane { id: job.clone() })
+                .await
+                .unwrap_or(0);
+            LIVE_QUEUES[usize::from(lane).min(LIVE_QUEUES.len() - 1)]
+        }
+        _ => COPY_QUEUE,
     };
-    // The main queue runs live tasks too, as in `send_in`.
-    for binding in [binding, QUEUE] {
+    for binding in [first, QUEUE] {
         let message = MessageBuilder::new(task.clone())
             .delay_seconds(delay)
             .build();
@@ -321,16 +316,7 @@ pub(crate) async fn send_in(
         .into_iter()
         .partition(|task| matches!(task, Task::Track { .. } | Task::Assets { .. }));
     main.extend(unsent);
-    let routed: Vec<Task> = light
-        .iter()
-        .map(|task| match task {
-            Task::Track { job, track } => Task::Copy {
-                job: job.clone(),
-                track: *track,
-            },
-            other => other.clone(),
-        })
-        .collect();
+    let routed: Vec<Task> = light.iter().cloned().map(Task::for_copy_queue).collect();
     // Only tasks the copy queue did not accept fall back, so nothing is queued twice.
     let (Ok(accepted) | Err(accepted)) = send_to(env, COPY_QUEUE, &routed).await;
     main.extend(light.into_iter().skip(accepted));

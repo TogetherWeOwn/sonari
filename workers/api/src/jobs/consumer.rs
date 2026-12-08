@@ -1,4 +1,5 @@
 //! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
+//! A small new job's first run of these comes from an alarm instead (`start`).
 //!
 //! The main queue runs one message at a time, so a transfer holds everything behind it. Tracks
 //! first go to a second queue (`Copy`) that runs several messages at once: a track whose audio
@@ -17,8 +18,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use worker::{
-    console_log, AbortSignal, Bucket, Delay, Env, Headers, Message, MessageBatch, MessageExt,
-    Method, QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
+    console_log, AbortSignal, Bucket, Delay, Env, Headers, MessageBatch, MessageExt, Method,
+    QueueRetryOptionsBuilder, Request, RequestInit, RequestRedirect, Url,
 };
 
 use super::audio::{self, Stored};
@@ -76,6 +77,14 @@ impl Task {
             Self::Track { job, track }
         }
     }
+
+    /// How the copy queue takes a new job's task: a track is tried against retained audio first.
+    pub(super) fn for_copy_queue(self) -> Self {
+        match self {
+            Self::Track { job, track } => Self::Copy { job, track },
+            other => other,
+        }
+    }
 }
 
 enum Next {
@@ -108,7 +117,7 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
     }
     stream::iter(messages)
         .for_each_concurrent(concurrency, |message| async move {
-            match handle(&message, env).await {
+            match handle(env, message.body(), message.attempts()).await {
                 Next::Ack => message.ack(),
                 Next::Retry(delay) => message.retry_with_options(
                     &QueueRetryOptionsBuilder::new()
@@ -136,9 +145,8 @@ fn batch_concurrency<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> usize {
     }
 }
 
-async fn handle(message: &Message<Task>, env: &Env) -> Next {
-    let attempts = message.attempts();
-    match message.body() {
+async fn handle(env: &Env, task: &Task, attempts: u32) -> Next {
+    match task {
         Task::Track { job, track } => {
             run_track(env, job, *track, attempts, None, R2Usage::default(), false).await
         }
@@ -194,13 +202,21 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
     }
 }
 
-/// Run a live track outside the queue, as its first delivery. The delay before the live queue
-/// should retry it, or `None` when it is done.
-pub(super) async fn run_live(env: &Env, id: &str, track: usize) -> Option<u32> {
-    match run_copy(env, id, track, 1, true).await {
-        Next::Ack => None,
-        Next::Retry(delay) => Some(delay),
-    }
+/// Run tasks outside a queue, each as its first delivery, as many at once as a queue batch of
+/// them would. Returns those a queue should retry and after how many seconds.
+pub(super) async fn run_now(env: &Env, tasks: Vec<Task>) -> Vec<(Task, u32)> {
+    let concurrency = batch_concurrency(&tasks);
+    stream::iter(tasks)
+        .map(|task| async move {
+            match handle(env, &task, 1).await {
+                Next::Ack => None,
+                Next::Retry(delay) => Some((task, delay)),
+            }
+        })
+        .buffer_unordered(concurrency)
+        .filter_map(|retry| async move { retry })
+        .collect()
+        .await
 }
 
 /// A live track polls for its lease every second this many times, then backs off like any other.

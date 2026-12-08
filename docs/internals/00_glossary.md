@@ -4,7 +4,7 @@
 - **Service key**: a reviewed key in `KEY_POLICIES` with its own scopes, job caps and principal. Revocable at once through the key registry.
 - **Scope**: what a key may call: `catalog`, `download`, or owner-only.
 - **Key registry**: the SQLite-backed ledger instance that records revocations and last use.
-- **Ledger**: the `JobLedger` Durable Object class. Separate instances hold job state, the key registry, refresh coordination, cover fills and each live job's start.
+- **Ledger**: the `JobLedger` Durable Object class. Separate instances hold job state, the key registry, refresh coordination, cover fills and the start of a new job's work.
 - **Job**: a track, album or playlist download request (`POST /v1/jobs`), split into one task per track.
 - **Transfer**: fetching a track from upstream, limited by the account-wide transfer cap. A **copy** reuses retained audio from R2 instead.
 - **Live job**: a track job created with `priority: "live"`, for a track a player is waiting for. It has its own job limit and transfer slot, and `GET /v1/jobs/{id}/live` streams the raw bytes of its one transfer while it runs.
