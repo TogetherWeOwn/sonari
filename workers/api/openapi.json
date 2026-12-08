@@ -364,7 +364,7 @@
       "post": {
         "operationId": "createDownloadJob",
         "summary": "Create a track, album or playlist download job",
-        "description": "Poll the returned job ID for completion. Album and playlist jobs are limited to 200 tracks per job. Specify track_ids to download only those tracks from an album in release order, with the same cover and booklets. A track outside the album returns 422 when the catalog provides its full track list. Playlist jobs require the owner key. A callback is optional and its URL must be allowlisted for this key. For the same bearer credential and requested quality, a matching track or album reuses an active job or a completed job with every expected file still in storage. Tracks match by catalog ID or ISRC. Albums also require the same track selection and match by catalog ID or UPC. The existing job keeps its original callback and retry settings.",
+        "description": "Poll the returned job ID for completion. Album and playlist jobs are limited to 200 tracks per job. Specify track_ids to download only those tracks from an album in release order, with the same cover and booklets. A track outside the album returns 422 when the catalog provides its full track list. Playlist jobs require the owner key. A callback is optional and its URL must be allowlisted for this key. For the same bearer credential and requested quality, a matching track or album reuses an active job or a completed job with every expected file still in storage. Tracks match by catalog ID or ISRC. Albums also require the same track selection and match by catalog ID or UPC. The existing job keeps its original callback and retry settings. A live request for a track the key already has open promotes that job and returns it.",
         "x-access": "download",
         "parameters": [
           {
@@ -740,6 +740,66 @@
               "Retry-After": {"$ref": "#/components/headers/UnavailableRetryAfter"}
             }
           }
+        }
+      }
+    },
+    "/v1/jobs/{id}/live": {
+      "get": {
+        "operationId": "streamLiveJobTrack",
+        "summary": "Read a live job's track while it downloads",
+        "description": "Serves the job's single track from the raw bytes of its one upstream transfer, so playback can start before the download ends. Once a size is known it is the only size this route reports for the job (Content-Range totals never change), and the bytes are the original untagged audio, not the tagged file in the job's output. Send one Range header for seeking. A part that has not arrived yet is awaited. The request ends with 503 live_stalled and Retry-After when nothing starts within 25 seconds, and a body that stalls that long after it began is cut short. A track that was served from storage with no transfer, or that a finished job of this key already holds, is served from its finished file. Only the creating key can read a track job.",
+        "x-access": "download",
+        "parameters": [
+          {"$ref": "#/components/parameters/JobId"},
+          {
+            "name": "Range",
+            "in": "header",
+            "required": false,
+            "description": "One byte range, such as bytes=0-1023, bytes=1024-, or bytes=-512.",
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The whole track.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/JobFileLength"}
+            },
+            "content": {
+              "audio/flac": {"schema": {"type": "string", "format": "binary"}},
+              "audio/mpeg": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "206": {
+            "description": "The requested byte range.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
+              "Content-Length": {"$ref": "#/components/headers/JobFileLength"},
+              "Content-Range": {"$ref": "#/components/headers/JobFileRange"}
+            },
+            "content": {
+              "audio/flac": {"schema": {"type": "string", "format": "binary"}},
+              "audio/mpeg": {"schema": {"type": "string", "format": "binary"}}
+            }
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "416": {
+            "description": "The requested byte range does not overlap the track.",
+            "headers": {
+              "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
+              "Content-Range": {"$ref": "#/components/headers/JobFileRange"}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
+          },
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
         }
       }
     },
@@ -1960,6 +2020,7 @@
                   "invalid_max_retries",
                   "invalid_overlap",
                   "invalid_pagination",
+                  "invalid_priority",
                   "invalid_quality",
                   "invalid_release_type",
                   "invalid_request_url",
@@ -1979,6 +2040,10 @@
                   "key_rotation_in_progress",
                   "length_required",
                   "link_invalid_or_expired",
+                  "live_failed",
+                  "live_jobs_in_flight_limit",
+                  "live_stalled",
+                  "live_track_only",
                   "method_not_allowed",
                   "not_found",
                   "playlist_has_no_tracks",
@@ -2340,6 +2405,7 @@
                 "type": {"type": "string", "enum": ["track", "album", "playlist"]},
                 "catalog_id": {"type": "string", "description": "Catalog ID of the track, album or playlist requested."},
                 "quality": {"type": "integer", "enum": [5, 6, 7, 27]},
+                "priority": {"type": "string", "enum": ["normal", "live"]},
                 "status": {"$ref": "#/components/schemas/JobListStatus"},
                 "tracks_done": {"type": "integer", "minimum": 0},
                 "tracks_failed": {"type": "integer", "minimum": 0},
@@ -2347,7 +2413,7 @@
                 "created_at": {"type": "string", "format": "date-time"},
                 "updated_at": {"type": "string", "format": "date-time", "description": "Last processing activity or terminal transition, whichever came later."}
               },
-              "required": ["id", "type", "catalog_id", "quality", "status", "tracks_done", "tracks_failed", "tracks_total", "created_at", "updated_at"]
+              "required": ["id", "type", "catalog_id", "quality", "priority", "status", "tracks_done", "tracks_failed", "tracks_total", "created_at", "updated_at"]
             }
           },
           "next_cursor": {"type": ["string", "null"], "description": "Pass this as cursor to get the next page. Null means the list is exhausted."}
@@ -2537,6 +2603,11 @@
             "items": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^[0-9]+$"}]},
             "description": "Track selection for album jobs only. IDs are positive decimal identifiers and must be distinct across string and integer forms."
           },
+          "priority": {
+            "anyOf": [{"type": "string", "enum": ["normal", "live"]}, {"type": "null"}],
+            "default": "normal",
+            "description": "A live job is for a track that a player is waiting for. Only track jobs can be live. It does not count toward the key's job cap (a key may hold two open live jobs), its transfer uses a slot reserved for live tracks, and GET /v1/jobs/{id}/live streams the track while it downloads. Creating a live job for a track the key already has open promotes that job instead of starting a second download."
+          },
           "max_retries": {
             "type": "integer",
             "minimum": 0,
@@ -2556,6 +2627,7 @@
           "type": {"type": "string", "enum": ["track", "album", "playlist"]},
           "catalog_id": {"type": "string"},
           "quality": {"type": "integer", "enum": [27, 7, 6, 5]},
+          "priority": {"type": "string", "enum": ["normal", "live"]},
           "status": {"type": "string", "enum": ["queued", "running", "done", "partial", "failed", "cancelled"]},
           "created_at_ms": {"type": "integer", "minimum": 0},
           "finished_at_ms": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
@@ -2572,7 +2644,7 @@
             "required": ["tracks_total", "tracks_done", "tracks_running", "tracks_failed", "files", "bytes"]
           }
         },
-        "required": ["id", "type", "catalog_id", "quality", "status", "created_at_ms", "finished_at_ms", "progress"]
+        "required": ["id", "type", "catalog_id", "quality", "priority", "status", "created_at_ms", "finished_at_ms", "progress"]
       },
       "Label": {
         "type": "object",
@@ -3265,6 +3337,7 @@
       "meaning": "Supply exactly one lookup mode, using ISRC, UPC, or artist and title together.",
       "retryable": false
     },
+    "invalid_priority": {"statuses": [400], "meaning": "The job priority must be \"normal\" or \"live\".", "retryable": false},
     "invalid_max_retries": {"statuses": [400], "meaning": "The job retry ceiling must be an integer from zero through six.", "retryable": false},
     "invalid_overlap": {"statuses": [400], "meaning": "The overlap must be between 60 and 86,400 seconds for owner keys or 0 and 86,400 for callback secrets.", "retryable": false},
     "invalid_pagination": {
@@ -3290,6 +3363,10 @@
     "job_not_cancellable": {"statuses": [409], "meaning": "The job has already finished.", "retryable": false},
     "job_not_retryable": {"statuses": [409], "meaning": "Only a finished job with failed or cancelled tracks can start a retry.", "retryable": false},
     "jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of active jobs.", "retryable": true},
+    "live_failed": {"statuses": [410], "meaning": "The live job failed or was cancelled, so its track cannot be streamed.", "retryable": false},
+    "live_jobs_in_flight_limit": {"statuses": [429], "meaning": "This key already has its maximum number of open live jobs.", "retryable": true},
+    "live_stalled": {"statuses": [503], "meaning": "No part of the live track arrived in time. Retry after Retry-After.", "retryable": true},
+    "live_track_only": {"statuses": [422], "meaning": "Only a track job can have live priority.", "retryable": false},
     "key_not_found": {"statuses": [404], "meaning": "No credential or eligible callback policy matches the supplied ID or label.", "retryable": false},
     "key_registry_unavailable": {"statuses": [503], "meaning": "The Worker could not check or update the credential registry.", "retryable": true},
     "key_rotation_in_progress": {"statuses": [409], "meaning": "The previous credential is still in its overlap window.", "retryable": false},
@@ -3356,7 +3433,7 @@
     },
     "unknown_field": {
       "statuses": [400],
-      "meaning": "The job request contains a field outside type, id, quality, callback_url and max_retries.",
+      "meaning": "The job request contains a field outside type, id, quality, callback_url, max_retries, track_ids and priority.",
       "retryable": false
     },
     "unsupported_file": {"statuses": [502], "meaning": "The upstream audio cannot be tagged as FLAC or MP3.", "retryable": false},

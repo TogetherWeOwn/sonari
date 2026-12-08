@@ -43,6 +43,12 @@ pub(crate) enum Task {
         job: String,
         track: usize,
     },
+    /// A live job's track: retained audio is checked first, and otherwise the transfer starts
+    /// here, in the slot reserved for live tracks.
+    Live {
+        job: String,
+        track: usize,
+    },
     Assets {
         job: String,
     },
@@ -52,6 +58,18 @@ pub(crate) enum Task {
     Cleanup {
         job: String,
     },
+}
+
+impl Task {
+    /// The message that starts a track. Live jobs have their own queue.
+    pub(super) fn track(live: bool, job: &str, track: usize) -> Self {
+        let job = job.to_owned();
+        if live {
+            Self::Live { job, track }
+        } else {
+            Self::Track { job, track }
+        }
+    }
 }
 
 enum Next {
@@ -118,15 +136,17 @@ async fn handle(message: &Message<Task>, env: &Env) -> Next {
         Task::Track { job, track } => {
             run_track(env, job, *track, attempts, None, R2Usage::default()).await
         }
-        Task::Copy { job, track } => run_copy(env, job, *track, attempts).await,
+        Task::Copy { job, track } => run_copy(env, job, *track, attempts, false).await,
+        Task::Live { job, track } => run_copy(env, job, *track, attempts, true).await,
         Task::Assets { job } => run_assets(env, job, attempts).await,
         Task::Callback { job } => deliver_callback(env, job).await,
         Task::Cleanup { job } => cleanup(env, job).await,
     }
 }
 
-/// Serve a track from retained audio without waiting for a transfer, or pass it on.
-async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
+/// Serve a track from retained audio without waiting for a transfer, or pass it on. A live
+/// track is transferred right here instead.
+async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) -> Next {
     let job: Option<Job> = match ledger::call(
         env,
         &Command::Get {
@@ -152,6 +172,9 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
     if retained.is_some() {
         // The read that found the audio counts toward the job's daily operations.
         return run_track(env, id, index, attempts, retained, usage).await;
+    }
+    if live {
+        return run_track(env, id, index, attempts, None, usage).await;
     }
     crate::cost::r2(usage);
     // The transfer queue also decides what to do with a finished or cancelled job's track.

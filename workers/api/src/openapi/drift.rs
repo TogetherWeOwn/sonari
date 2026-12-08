@@ -216,6 +216,7 @@ fn match_and_batch_match_results_match_the_spec() {
 
 fn job(callback: bool) -> Job {
     let request = CreateRequest {
+        priority: catalog_core::jobs::Priority::Normal,
         kind: JobKind::Album,
         id: "alb1".to_owned(),
         quality: 27,

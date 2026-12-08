@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use catalog_core::jobs::{valid_job_id, Job, JobKind, JobStatus, TaskState};
+use catalog_core::jobs::{valid_job_id, Job, JobKind, JobStatus, Priority, TaskState};
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use worker::{Env, Error, ListOptions, Request, Response, Storage};
@@ -108,6 +108,7 @@ struct Item {
     kind: JobKind,
     catalog_id: String,
     quality: u8,
+    priority: Priority,
     status: JobStatus,
     tracks_done: usize,
     tracks_failed: usize,
@@ -182,6 +183,7 @@ impl PageBuilder<'_> {
                 id: job.id,
                 catalog_id: job.catalog_id,
                 quality: job.quality,
+                priority: job.priority,
                 status,
                 tracks_done,
                 tracks_failed,
@@ -297,6 +299,7 @@ mod tests {
 
     fn job(suffix: u8, created_at: u64, hash: &str) -> Job {
         let request = CreateRequest {
+            priority: catalog_core::jobs::Priority::Normal,
             kind: JobKind::Album,
             id: "9".to_owned(),
             quality: 6,
@@ -397,7 +400,7 @@ mod tests {
             serde_json::to_value(result).unwrap(),
             json!({
                 "items": [{"id": partial.id, "type": "album", "catalog_id": "9", "quality": 6,
-                           "status": "partial", "tracks_done": 1, "tracks_failed": 1, "tracks_total": 2,
+                           "priority": "normal", "status": "partial", "tracks_done": 1, "tracks_failed": 1, "tracks_total": 2,
                            "created_at": "1970-01-01T00:00:01.000Z", "updated_at": "1970-01-01T00:00:03.500Z"}],
                 "next_cursor": null,
             })

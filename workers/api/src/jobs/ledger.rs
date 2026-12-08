@@ -5,7 +5,7 @@
 
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
-    R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
+    Promotion, R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
 };
 use std::time::Duration;
 
@@ -245,6 +245,8 @@ pub(crate) enum Command {
 pub(super) enum Created {
     New,
     Existing(Box<Job>),
+    /// An open job of the caller became live; its pending tracks need a live message.
+    Promoted(Box<Job>),
     Busy,
     Conflict,
 }
@@ -577,6 +579,11 @@ impl DurableObject for JobLedger {
                         save_transition(&storage, &job, &meta, already_finished).await?;
                         None
                     }
+                    Acquire::Later(_) if job.is_live() => {
+                        // A waiting live track holds back the background tracks.
+                        storage.put(META, &meta).await?;
+                        None
+                    }
                     Acquire::Wait | Acquire::Later(_) | Acquire::Skip => None,
                 };
                 Response::from_json(&Acquired {
@@ -726,7 +733,7 @@ impl DurableObject for JobLedger {
                     storage.put(META, &meta).await?;
                     None
                 } else {
-                    meta.transfer_retry_after(now)
+                    meta.transfer_retry_after(now, false)
                 };
                 Response::from_json(&json!({ "token": token, "retry_after": retry_after }))
             }
@@ -850,14 +857,34 @@ impl JobLedger {
         let existing = dedupe::equivalent(storage, &self.env, &job).await?;
         let now = now_ms();
         if let Some(mut existing) = existing {
-            if let Some(key) = &replay {
-                let mut record = key.record(&mut existing, now);
+            let promote = job.is_live() && !existing.is_live() && !existing.is_terminal();
+            let mut promoted_meta = None;
+            if promote {
+                let mut meta = meta(storage).await?;
+                if meta.promote(&mut existing, now) == Promotion::Busy {
+                    return Ok(Created::Busy);
+                }
+                promoted_meta = Some(meta);
+            }
+            let mut record = replay.as_ref().map(|key| key.record(&mut existing, now));
+            if promote || record.is_some() {
                 let batch = job_batch(&existing)?;
-                batch_entry(&batch, &key.storage_key, &record)?;
+                if let Some(meta) = &promoted_meta {
+                    batch_entry(&batch, META, meta)?;
+                }
+                if let Some((key, record)) = replay.as_ref().zip(record.as_ref()) {
+                    batch_entry(&batch, &key.storage_key, record)?;
+                }
                 storage.put_multiple_raw(batch).await?;
+            }
+            if let Some((key, record)) = replay.as_ref().zip(record.as_mut()) {
                 record.mirror(storage, &self.env, key, false).await?;
             }
-            return Ok(Created::Existing(Box::new(existing)));
+            return Ok(if promote {
+                Created::Promoted(Box::new(existing))
+            } else {
+                Created::Existing(Box::new(existing))
+            });
         }
         let mut meta = meta(storage).await?;
         if let Admission::Busy { .. } = meta.admit(&job, cap, now) {
@@ -909,10 +936,11 @@ impl JobLedger {
             if !plan.tracks.is_empty() || plan.assets || plan.callback || just_finished {
                 save_transition(storage, &job, &meta, already_finished).await?;
             }
-            tasks.extend(plan.tracks.into_iter().map(|track| Task::Track {
-                job: id.clone(),
-                track,
-            }));
+            tasks.extend(
+                plan.tracks
+                    .into_iter()
+                    .map(|track| Task::track(job.is_live(), &id, track)),
+            );
             if plan.assets {
                 tasks.push(Task::Assets { job: id.clone() });
             }

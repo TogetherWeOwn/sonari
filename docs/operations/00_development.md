@@ -35,7 +35,7 @@ Put local settings in `workers/api/.dev.vars` (ignored by git; see `.env.example
 
 ## Test sites
 
-To try a change against Cloudflare before merging, label the pull request `preview`. `deploy-preview.yml` builds the PR head without secrets, then deploys it with the deploy scripts from `main` to a disposable site keyed `pr<number>` and redeploys it on every push. The run reports the site URL, deployed commit and smoke results. Use the test-site owner key for requests. Each site permits one queued job transfer at a time; sites share the upstream account, so transfers can overlap across sites.
+To try a change against Cloudflare before merging, label the pull request `preview`. `deploy-preview.yml` builds the PR head without secrets, then deploys it with the deploy scripts from `main` to a disposable site keyed `pr<number>` and redeploys it on every push. The run reports the site URL, deployed commit and smoke results. Use the test-site owner key for requests. Each site permits one queued job transfer at a time, plus one for a live job; sites share the upstream account, so transfers can overlap across sites.
 
 Run the job contract against a fresh site dedicated to the check with `python3 .github/scripts/deploy-worker.py test-site-contract <key>`. Supply the same `TEST_SITE_SHA`, `WORKERS_DEV_SUBDOMAIN`, `OWNER_API_KEY`, and Cloudflare account and token as the site deploy. The check installs and revokes its own service key and prints request IDs.
 

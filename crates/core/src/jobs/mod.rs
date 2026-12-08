@@ -3,12 +3,14 @@
 //! Pure logic only; the Worker owns storage, queues and network I/O.
 
 mod ledger;
+mod live;
 mod policy;
 mod signing;
 mod upload;
 mod usage;
 
 pub use ledger::*;
+pub use live::*;
 pub use policy::*;
 pub use signing::*;
 pub use upload::*;
@@ -36,9 +38,19 @@ pub enum JobKind {
     Playlist,
 }
 
+/// A live job streams its track while it downloads and has its own transfer slot.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    #[default]
+    Normal,
+    Live,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct CreateRequest {
     pub kind: JobKind,
+    pub priority: Priority,
     pub id: String,
     pub quality: u8,
     pub callback_url: Option<String>,
@@ -54,7 +66,9 @@ pub enum CreateError {
     InvalidJson,
     InvalidQuality,
     InvalidMaxRetries,
+    InvalidPriority,
     InvalidTrackIds,
+    LiveTrackOnly,
     UnknownField,
 }
 
@@ -65,7 +79,13 @@ impl CreateRequest {
         if object.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "type" | "id" | "quality" | "callback_url" | "max_retries" | "track_ids"
+                "type"
+                    | "id"
+                    | "quality"
+                    | "callback_url"
+                    | "max_retries"
+                    | "track_ids"
+                    | "priority"
             )
         }) {
             return Err(CreateError::UnknownField);
@@ -76,6 +96,15 @@ impl CreateRequest {
             Some("playlist") => JobKind::Playlist,
             _ => return Err(CreateError::InvalidJobType),
         };
+        let priority = match object.get("priority").and_then(Value::as_str) {
+            _ if matches!(object.get("priority"), None | Some(Value::Null)) => Priority::Normal,
+            Some("normal") => Priority::Normal,
+            Some("live") => Priority::Live,
+            _ => return Err(CreateError::InvalidPriority),
+        };
+        if priority == Priority::Live && kind != JobKind::Track {
+            return Err(CreateError::LiveTrackOnly);
+        }
         let id = match object.get("id") {
             Some(Value::String(id)) => id.clone(),
             Some(Value::Number(id)) => id.to_string(),
@@ -151,6 +180,7 @@ impl CreateRequest {
             .transpose()?;
         Ok(Self {
             kind,
+            priority,
             id,
             quality,
             callback_url,
@@ -362,7 +392,18 @@ mod tests {
             assert_eq!(playlist.kind, JobKind::Playlist);
             assert_eq!(playlist.id, "123");
         }
+        let live = CreateRequest::parse(br#"{"type":"track","id":"1","priority":"live"}"#).unwrap();
+        assert_eq!(live.priority, Priority::Live);
+        assert_eq!(parsed.priority, Priority::Normal);
         for (body, error) in [
+            (
+                &br#"{"type":"album","id":"1","priority":"live"}"#[..],
+                CreateError::LiveTrackOnly,
+            ),
+            (
+                br#"{"type":"track","id":"1","priority":"urgent"}"#,
+                CreateError::InvalidPriority,
+            ),
             (&b"nope"[..], CreateError::InvalidJson),
             (
                 br#"{"type":"track","id":"1","max_retries":7}"#,
