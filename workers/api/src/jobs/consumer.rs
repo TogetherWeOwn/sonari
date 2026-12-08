@@ -48,6 +48,12 @@ pub(crate) enum Task {
         job: String,
         track: usize,
     },
+    /// A live job's track: retained audio is checked first, and otherwise the transfer starts
+    /// here, in the slot reserved for live tracks.
+    Live {
+        job: String,
+        track: usize,
+    },
     Assets {
         job: String,
     },
@@ -57,6 +63,18 @@ pub(crate) enum Task {
     Cleanup {
         job: String,
     },
+}
+
+impl Task {
+    /// The message that starts a track. Live jobs have their own queue.
+    pub(super) fn track(live: bool, job: &str, track: usize) -> Self {
+        let job = job.to_owned();
+        if live {
+            Self::Live { job, track }
+        } else {
+            Self::Track { job, track }
+        }
+    }
 }
 
 enum Next {
@@ -121,17 +139,19 @@ async fn handle(message: &Message<Task>, env: &Env) -> Next {
     let attempts = message.attempts();
     match message.body() {
         Task::Track { job, track } => {
-            run_track(env, job, *track, attempts, None, R2Usage::default()).await
+            run_track(env, job, *track, attempts, None, R2Usage::default(), false).await
         }
-        Task::Copy { job, track } => run_copy(env, job, *track, attempts).await,
+        Task::Copy { job, track } => run_copy(env, job, *track, attempts, false).await,
+        Task::Live { job, track } => run_copy(env, job, *track, attempts, true).await,
         Task::Assets { job } => run_assets(env, job, attempts).await,
         Task::Callback { job } => deliver_callback(env, job).await,
         Task::Cleanup { job } => cleanup(env, job).await,
     }
 }
 
-/// Serve a track from retained audio without waiting for a transfer, or pass it on.
-async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
+/// Serve a track from retained audio without waiting for a transfer, or pass it on. A live
+/// track is transferred right here instead.
+async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) -> Next {
     let job: Option<Job> = match ledger::call(
         env,
         &Command::Get {
@@ -156,7 +176,10 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
     let retained = audio::retained(env, &job, index, &mut usage).await;
     if retained.is_some() {
         // The read that found the audio counts toward the job's daily operations.
-        return run_track(env, id, index, attempts, retained, usage).await;
+        return run_track(env, id, index, attempts, retained, usage, live).await;
+    }
+    if live {
+        return run_track(env, id, index, attempts, None, usage, true).await;
     }
     crate::cost::r2(usage);
     // The transfer queue also decides what to do with a finished or cancelled job's track.
@@ -170,6 +193,9 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32) -> Next {
     }
 }
 
+/// A live track polls for its lease every second this many times, then backs off like any other.
+const LIVE_FAST_RETRIES: u32 = 30;
+
 async fn run_track(
     env: &Env,
     id: &str,
@@ -177,6 +203,7 @@ async fn run_track(
     attempts: u32,
     retained: Option<audio::Retained>,
     mut usage: R2Usage,
+    live: bool,
 ) -> Next {
     let delivery_started = now_ms();
     let copy = retained.is_some();
@@ -210,7 +237,12 @@ async fn run_track(
     }
     let (Some(token), Some(job)) = (acquired.token, acquired.job) else {
         // Queue redelivery exhaustion is handled by the transport DLQ and the job sweep.
-        return Next::Retry(attempts.saturating_mul(2).clamp(2, 60));
+        let backoff = if live && attempts <= LIVE_FAST_RETRIES {
+            1
+        } else {
+            attempts.saturating_mul(2).clamp(2, 60)
+        };
+        return Next::Retry(backoff);
     };
     let Some(task) = job.tracks.get(index) else {
         return Next::Ack;

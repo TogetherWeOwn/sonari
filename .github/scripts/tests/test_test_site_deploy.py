@@ -108,6 +108,12 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["queues"]["consumers"][1]["queue"], f"{prefix}-jobs-copy")
             self.assertEqual(config["queues"]["consumers"][1]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertGreater(config["queues"]["consumers"][1]["max_concurrency"], 1)
+            # Live tracks have their own single-file queue on the site.
+            self.assertEqual(config["queues"]["producers"][2]["binding"], "JOBS_LIVE")
+            self.assertEqual(config["queues"]["producers"][2]["queue"], f"{prefix}-jobs-live")
+            self.assertEqual(config["queues"]["consumers"][2]["queue"], f"{prefix}-jobs-live")
+            self.assertEqual(config["queues"]["consumers"][2]["dead_letter_queue"], f"{prefix}-jobs-dead")
+            self.assertEqual(config["queues"]["consumers"][2]["max_concurrency"], 1)
             self.assertEqual(config["vars"]["QOBUZ_MAX_CONCURRENCY"], "1")
             self.assertEqual(config["vars"]["DEPLOY_COMMIT"], "a" * 40)
 
@@ -132,6 +138,7 @@ class TestSiteDeploy(unittest.TestCase):
         config = deploy.worker_config(False)
         name = config["queues"]["consumers"][0]["queue"]
         copy = config["queues"]["consumers"][1]
+        live = config["queues"]["consumers"][2]
         binding = {"type": "plain_text", "name": "QOBUZ_MAX_CONCURRENCY", "text": "1"}
         queue = {"queue_id": "id", "queue_name": name}
         reader = {
@@ -142,11 +149,17 @@ class TestSiteDeploy(unittest.TestCase):
             "type": "worker", "script_name": config["name"],
             "settings": {"max_concurrency": copy["max_concurrency"]},
         }
+        live_queue = {"queue_id": "live", "queue_name": live["queue"]}
+        live_reader = {
+            "type": "worker", "script_name": config["name"],
+            "settings": {"max_concurrency": live["max_concurrency"]},
+        }
         cf = cloudflare.return_value
-        cf.get_all.return_value = [queue, copy_queue]
+        cf.get_all.return_value = [queue, copy_queue, live_queue]
         cf.read.side_effect = lambda path: (
             {**queue, "consumers": [reader]} if path == "queues/id"
             else {**copy_queue, "consumers": [copy_reader]} if path == "queues/copy"
+            else {**live_queue, "consumers": [live_reader]} if path == "queues/live"
             else {"bindings": [binding]}
         )
         deploy.verify_transfer_concurrency(config)

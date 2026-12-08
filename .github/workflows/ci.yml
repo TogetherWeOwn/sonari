@@ -193,6 +193,21 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg flac python3-mutagen
           /usr/bin/python3 .github/scripts/tag_conformance.py
 
+  # Production deploys on every merge, so a migration must be rollback-safe (expand/contract).
+  # Reads only the lines the change adds; see .github/scripts/migration_check.py.
+  migrations:
+    name: Migrations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 2
+
+      - name: Check migrations are rollback-safe
+        run: python3 .github/scripts/migration_check.py
+
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped without a reason, so splitting
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
@@ -205,6 +220,7 @@ jobs:
       [
         changes,
         lint,
+        migrations,
         build,
         test,
       ]

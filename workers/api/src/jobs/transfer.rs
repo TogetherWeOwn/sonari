@@ -1,15 +1,17 @@
 //! Checkpoint original CDN bytes before tagging. Rewriting metadata changes the
 //! offsets and MP3 tagging carries state through to the last frame.
 
-use catalog_core::jobs::{multipart_etag, Job, R2Usage, TransferCheckpoint, PART_BYTES};
+use catalog_core::jobs::{
+    manifest_key, multipart_etag, Job, Manifest, R2Usage, TransferCheckpoint, PART_BYTES,
+};
 use futures_util::{stream, StreamExt};
 use serde_json::json;
 use worker::{console_log, Bucket, Env, FixedLengthStream, MultipartUpload, Object, UploadedPart};
 
 use super::ledger::{self, Checkpointed, Command};
-use super::parts;
 use super::source::{Chunks, SourceError};
 use super::storage::MAX_OBJECT_BYTES;
+use super::{live, parts};
 use crate::cost::{self, Phase};
 use crate::download::{self, JobFile};
 
@@ -35,7 +37,12 @@ impl Transfer<'_> {
             .parse()
             .map_err(|_| SourceError::fatal("invalid_identifier"))?;
         if let Some(checkpoint) = &task.transfer {
-            let error = match self.resume_original(track_id, checkpoint, usage).await {
+            let result = if self.live_pieces_cover(checkpoint, usage).await? {
+                self.resume_original(track_id, checkpoint, usage).await
+            } else {
+                Err(SourceError::retryable("source_checkpoint_lost"))
+            };
+            let error = match result {
                 Ok(original) => return Ok(original),
                 Err(error) => error,
             };
@@ -64,7 +71,9 @@ impl Transfer<'_> {
             body,
             version,
             format_id,
+            size,
         } = download::open_job_file(self.env, track_id, self.job.quality, 0, None).await?;
+        let body = self.live_body(body, size, format_id, 0).await;
         let Some(source) = version.filter(|version| version.bytes > PART_BYTES as u64) else {
             // Only confirmed ranges with a strong validator can be spliced safely.
             return Ok(OriginalAudio {
@@ -129,9 +138,54 @@ impl Transfer<'_> {
             json!({"event": "job_source_resume", "job": self.job.id,
                    "track": self.track, "offset": offset})
         );
-        self.write_parts(&upload, &mut checkpoint, file.body, usage)
+        let body = self
+            .live_body(file.body, file.size, file.format_id, offset)
+            .await;
+        self.write_parts(&upload, &mut checkpoint, body, usage)
             .await?;
         self.finish(key, checkpoint, Some(upload), usage).await
+    }
+
+    /// A live job's body also becomes pieces for a player reading along.
+    async fn live_body(
+        &self,
+        body: Chunks,
+        size: Option<u64>,
+        format_id: u8,
+        offset: u64,
+    ) -> Chunks {
+        if !self.job.is_live() {
+            return body;
+        }
+        live::tee(
+            self.env,
+            self.bucket,
+            self.job,
+            self.track,
+            body,
+            size.map(|size| Manifest::new(size, format_id)),
+            offset,
+        )
+        .await
+    }
+
+    /// A resumed live transfer continues the pieces its first delivery wrote. A checkpoint that
+    /// was taken before the job went live has none, so that transfer starts over.
+    async fn live_pieces_cover(
+        &self,
+        checkpoint: &TransferCheckpoint,
+        usage: &mut R2Usage,
+    ) -> Result<bool, SourceError> {
+        if !self.job.is_live() || checkpoint.offset() == 0 {
+            return Ok(true);
+        }
+        usage.class_b += 1;
+        let manifest = self
+            .bucket
+            .head(manifest_key(&self.job.id, self.track))
+            .await
+            .map_err(|_| storage_error())?;
+        Ok(manifest.is_some())
     }
 
     fn key(&self, generation: u64) -> String {

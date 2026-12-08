@@ -87,6 +87,7 @@ impl RequestLog {
             | Route::JobRetry(id)
             | Route::JobFiles(id)
             | Route::JobFile(id, _)
+            | Route::JobLive(id)
                 if valid_job_id(id) =>
             {
                 self.job = Some(id.to_owned());
@@ -135,7 +136,7 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         };
         keys::record_request(&env, &ctx, hash, started, traffic, &log);
     }
-    let cache_control = if matches!(route, Route::JobFile(..)) {
+    let cache_control = if matches!(route, Route::JobFile(..) | Route::JobLive(_)) {
         "private, no-store, no-transform"
     } else {
         "private, no-store"
@@ -252,6 +253,7 @@ async fn handle(
             Route::JobRedeliver(id) => return jobs::redeliver(env, id, caller).await,
             Route::JobFiles(id) => return jobs::files(req, env, ctx, id, caller).await,
             Route::JobFile(id, name) => return jobs::file(req, env, ctx, id, name, caller).await,
+            Route::JobLive(id) => return jobs::live(req, env, ctx, id, caller).await,
             _ => {}
         }
     }
@@ -826,6 +828,7 @@ mod tests {
                 Some(id),
             ),
             (Route::JobFiles(id), "/v1/jobs/:id/files", Some(id)),
+            (Route::JobLive(id), "/v1/jobs/:id/live", Some(id)),
             (
                 Route::JobFile(id, file_name),
                 "/v1/jobs/:id/files/:name",

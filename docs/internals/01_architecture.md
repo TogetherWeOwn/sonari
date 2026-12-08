@@ -11,7 +11,7 @@ Durable decisions and the boundaries code must respect. `workers/api/wrangler.to
 
 ## Environments and access
 
-- Production and staging are separate Worker scripts with separate credential KV namespaces. Production answers only on its Workers Custom Domain; its workers.dev address and preview URLs are off. Staging stays on workers.dev.
+- Production and each preview site are separate Worker scripts with separate credential KV namespaces. Production answers only on its Workers Custom Domain; its workers.dev address and preview URLs are off. Preview sites stay on workers.dev.
 - Only `/health` answers without a key. Every other path, unknown ones included, returns 401 or 403 without a valid key.
 - Keys carry scopes: catalog reads need `catalog`, downloads need `download`, owner operations need the owner key. Download endpoints answer only the owner key and reviewed service keys in `KEY_POLICIES`; a service key's callers may include its operator's customers (owner decision 2026-12-05). There is no public, shareable or anonymous access.
 - Authenticated requests consult a separate SQLite-backed instance of the ledger class (the key registry) so revocation is immediate. Last-used timestamps are written at most once per minute per key.
@@ -28,6 +28,8 @@ Durable decisions and the boundaries code must respect. `workers/api/wrangler.to
 - Jobs run on a Queue, one message per track, one consumer at a time, with a dead-letter queue for transport failures.
 - A copy queue (up to 3 consumers, batches of up to 8) sees each track and cover/booklet message first. A track already retained in R2 is copied without a transfer or an account transfer slot; anything else goes on to the transfer queue.
 - The job ledger is one SQLite-backed Durable Object: job state, per-key job caps, daily key-usage counters and the account-wide transfer cap (`QOBUZ_MAX_CONCURRENCY`, default 1, clamped to 2). Transfer starts are spaced by at least 2 seconds.
+- A live job (`priority: "live"`, track jobs only) is the exception to both limits, so the upstream account sees at most one transfer more than the cap. It does not count toward the key's job cap (a key may hold two open live jobs) and its track runs in one extra transfer slot, reserved for live tracks and fed by its own queue (`JOBS_LIVE`, one message at a time). The start spacing stays shared, and a live track waiting for it starts before any background track. Creating a live job for a track the key already has open promotes that job, so one track is never fetched twice.
+- While a live track transfers, the consumer also writes the raw upstream bytes as 1 MiB pieces under `tmp/live/` (the tmp lifecycle removes them), and `GET /v1/jobs/{id}/live` serves them. Pieces are indexed by absolute offset, so the 6 MiB-aligned resume of an interrupted transfer continues the same sequence. A manifest holding the total size is written before the first piece, and the route reports that total for the life of the job: a player rejects a size that changes, so it never switches to the tagged file, which has a different size. A track served from retained audio has no pieces and is served from its finished file.
 - Tagged files go to a private R2 bucket under `jobs/<job>/`. `audio/v1/` retains one reusable object per track and quality indefinitely. The deploy script creates the bucket and queues, sets lifecycle rules (tmp 1 d, cache 7 d, jobs 30 d, stale multipart uploads 1 d) and fails if the bucket has r2.dev or custom-domain access.
 
 ## Observability and cost

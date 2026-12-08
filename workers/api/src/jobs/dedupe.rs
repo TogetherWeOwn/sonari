@@ -260,6 +260,7 @@ mod tests {
 
     fn planned_job(kind: JobKind, catalog_id: &str, quality: u8, metadata: Value) -> Job {
         let request = CreateRequest {
+            priority: catalog_core::jobs::Priority::Normal,
             kind,
             id: catalog_id.into(),
             quality,
