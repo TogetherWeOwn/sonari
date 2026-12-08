@@ -289,7 +289,8 @@ pub(crate) async fn serve(
     caller: &Caller,
 ) -> Result<Response, ApiError> {
     let job = read(env, id, caller).await?;
-    if job.tracks.len() != 1 || job.kind() != JobKind::Track {
+    let finished = matches!(progress(&job), Progress::Done);
+    if job.tracks.len() != 1 || job.kind() != JobKind::Track || !(job.is_live() || finished) {
         return Err(ApiError::NOT_FOUND);
     }
     let bucket = env
