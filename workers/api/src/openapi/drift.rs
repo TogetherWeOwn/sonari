@@ -330,6 +330,7 @@ fn job_states() -> Vec<Job> {
             track.upload = Some(UploadCheckpoint {
                 file: stored("01 - Track.flac", "audio/flac", Some(27)),
                 etag: "retained".to_owned(),
+                handoff: false,
             });
         }
     }

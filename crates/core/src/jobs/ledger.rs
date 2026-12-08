@@ -1572,6 +1572,7 @@ mod tests {
                 format_id: Some(7),
             },
             etag: "etag".into(),
+            handoff: false,
         };
         assert!(meta.checkpoint_upload(&mut job, 0, token, upload.clone(), 4));
         assert_eq!(fields(&job, 0), (json!("copying"), total.clone(), total));
