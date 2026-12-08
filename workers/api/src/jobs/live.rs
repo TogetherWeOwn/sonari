@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::{console_log, Bucket, Context, Delay, Env, Range, Request, Response, Storage};
 
-use super::consumer::{self, Task};
+use super::consumer;
 use super::file_range::FileRange;
 use super::ledger::{self, Command};
 use super::source::Chunks;
@@ -41,8 +41,7 @@ pub(super) async fn start(env: &Env, job: &str, track: usize) -> bool {
         job: job.to_owned(),
         track,
     };
-    let started: Result<serde_json::Value, _> =
-        ledger::call_at(env, &format!("live:{job}"), START_PATH, &start).await;
+    let started: Result<serde_json::Value, _> = ledger::call_new(env, START_PATH, &start).await;
     started.is_ok()
 }
 
@@ -56,22 +55,18 @@ pub(super) async fn serve_start(storage: &Storage, mut req: Request) -> worker::
 }
 
 /// Run the track this object was started with. False when it holds none. A track that must wait
-/// goes to the live queue, which owns retries; the ledger sweep resends one lost here.
+/// goes to the live queue, which owns retries. A failed requeue fails the alarm, which the
+/// platform retries.
 pub(super) async fn run_started(env: &Env, storage: &Storage) -> worker::Result<bool> {
     let Some(start) = storage.get::<Start>(START_KEY).await? else {
         return Ok(false);
     };
-    if !consumer::run_live(env, &start.job, start.track).await {
-        let task = Task::Live {
-            job: start.job.clone(),
-            track: start.track,
-        };
-        if super::send(env, &[task]).await.is_err() {
-            console_log!(
-                "{}",
-                json!({"event": "live_start_requeue_failed", "job": start.job})
-            );
-        }
+    console_log!(
+        "{}",
+        json!({"event": "live_start_alarm", "job": start.job, "track": start.track})
+    );
+    if let Some(delay) = consumer::run_live(env, &start.job, start.track).await {
+        super::send_live_after(env, &start.job, start.track, delay).await?;
     }
     storage.delete(START_KEY).await?;
     Ok(true)

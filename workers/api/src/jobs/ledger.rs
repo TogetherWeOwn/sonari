@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::{
     console_log, durable_object, js_sys, wasm_bindgen::JsValue, DurableObject, Env, ListOptions,
-    Method, Request, RequestInit, Response, Result, State, Storage,
+    Method, Request, RequestInit, Response, Result, State, Storage, Stub,
 };
 
 use super::{consumer::Task, cover, dedupe, list, live};
@@ -358,11 +358,32 @@ pub(crate) async fn call_at<T: DeserializeOwned>(
     path: &str,
     command: &impl Serialize,
 ) -> std::result::Result<T, ApiError> {
-    let unavailable = || ApiError::JOB_LEDGER_UNAVAILABLE;
     let stub = env
         .durable_object("JOB_LEDGER")
-        .and_then(|namespace| namespace.id_from_name(object)?.get_stub())
-        .map_err(|_| unavailable())?;
+        .and_then(|namespace| namespace.id_from_name(object)?.get_stub());
+    call_stub(stub, path, command).await
+}
+
+/// [`call_at`] on a new, unnamed ledger object. A new name costs a global uniqueness check of up
+/// to a few hundred milliseconds; a unique id needs none.
+pub(crate) async fn call_new<T: DeserializeOwned>(
+    env: &Env,
+    path: &str,
+    command: &impl Serialize,
+) -> std::result::Result<T, ApiError> {
+    let stub = env
+        .durable_object("JOB_LEDGER")
+        .and_then(|namespace| namespace.unique_id()?.get_stub());
+    call_stub(stub, path, command).await
+}
+
+async fn call_stub<T: DeserializeOwned>(
+    stub: Result<Stub>,
+    path: &str,
+    command: &impl Serialize,
+) -> std::result::Result<T, ApiError> {
+    let unavailable = || ApiError::JOB_LEDGER_UNAVAILABLE;
+    let stub = stub.map_err(|_| unavailable())?;
     let body = serde_json::to_string(command).map_err(|_| ApiError::INTERNAL)?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_body(Some(body.into()));

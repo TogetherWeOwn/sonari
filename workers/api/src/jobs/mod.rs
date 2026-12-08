@@ -24,8 +24,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use worker::{
-    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch, Object,
-    Range, Request, Response, ResponseBody, Url,
+    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch,
+    MessageBuilder, Object, Range, Request, Response, ResponseBody, Url,
 };
 
 pub(crate) use consumer::Task;
@@ -260,6 +260,26 @@ pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
         }
     }
     send_in(env, tasks, &lanes).await
+}
+
+/// Queue a live track on its job's lane after `delay` seconds.
+pub(crate) async fn send_live_after(
+    env: &Env,
+    job: &str,
+    track: usize,
+    delay: u32,
+) -> worker::Result<()> {
+    let lane: u8 = ledger::call(env, &Command::Lane { id: job.to_owned() })
+        .await
+        .unwrap_or(0);
+    let binding = LIVE_QUEUES[usize::from(lane).min(LIVE_QUEUES.len() - 1)];
+    let task = Task::Live {
+        job: job.to_owned(),
+        track,
+    };
+    env.queue(binding)?
+        .send(MessageBuilder::new(task).delay_seconds(delay).build())
+        .await
 }
 
 /// [`send`] with the live lane of each live job already known. The ledger itself sends this way,

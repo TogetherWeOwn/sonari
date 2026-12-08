@@ -194,10 +194,13 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
     }
 }
 
-/// Run a live track outside the queue, as its first delivery. False when it must go through the
-/// live queue after all, for example because its transfer slot is busy.
-pub(super) async fn run_live(env: &Env, id: &str, track: usize) -> bool {
-    matches!(run_copy(env, id, track, 1, true).await, Next::Ack)
+/// Run a live track outside the queue, as its first delivery. The delay before the live queue
+/// should retry it, or `None` when it is done.
+pub(super) async fn run_live(env: &Env, id: &str, track: usize) -> Option<u32> {
+    match run_copy(env, id, track, 1, true).await {
+        Next::Ack => None,
+        Next::Retry(delay) => Some(delay),
+    }
 }
 
 /// A live track polls for its lease every second this many times, then backs off like any other.
