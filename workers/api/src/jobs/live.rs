@@ -62,7 +62,8 @@ pub(super) async fn tee(
                 Some((Ok(chunk), Some(tee)))
             }
             Some(Err(error)) => {
-                tee.flush().await;
+                // A checkpoint may already cover a piece still in flight; a retry won't rewrite it.
+                tee.drain().await;
                 Some((Err(error), None))
             }
             None => {
@@ -130,6 +131,10 @@ impl Tee {
                 self.write(tail);
             }
         }
+        self.drain().await;
+    }
+
+    async fn drain(&mut self) {
         while let Some(done) = self.writes.next().await {
             self.settle(Some(done));
         }
@@ -149,6 +154,10 @@ impl Tee {
         self.writes.push_back(
             async move { (piece, bucket.put(&key, bytes).execute().await.is_ok()) }.boxed_local(),
         );
+        // A put starts on its first poll, and the transfer may not poll the tee for a while.
+        if let Some(done) = self.writes.next().now_or_never().flatten() {
+            self.settle(Some(done));
+        }
     }
 
     fn settle(&mut self, done: Option<(Option<u64>, bool)>) {
