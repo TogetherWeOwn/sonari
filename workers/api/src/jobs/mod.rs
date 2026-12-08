@@ -24,8 +24,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use worker::{
-    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch, Object,
-    Range, Request, Response, ResponseBody, Url,
+    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch,
+    MessageBuilder, Object, Range, Request, Response, ResponseBody, Url,
 };
 
 pub(crate) use consumer::Task;
@@ -183,9 +183,12 @@ pub(crate) async fn create(
         return existing_creation(created, log, live);
     }
     log.job = Some(id.clone());
-    let mut tasks: Vec<Task> = (0..tracks)
-        .map(|track| Task::track(live, &id, track))
-        .collect();
+    let mut tasks = Vec::new();
+    for track in 0..tracks {
+        if !(live && live::start(env, &id, track).await) {
+            tasks.push(Task::track(live, &id, track));
+        }
+    }
     if has_assets {
         tasks.push(Task::Assets { job: id.clone() });
     }
@@ -257,6 +260,35 @@ pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
         }
     }
     send_in(env, tasks, &lanes).await
+}
+
+/// Queue a live track on its job's lane after `delay` seconds, else on the main queue.
+pub(crate) async fn send_live_after(
+    env: &Env,
+    job: &str,
+    track: usize,
+    delay: u32,
+) -> worker::Result<()> {
+    let lane: u8 = ledger::call(env, &Command::Lane { id: job.to_owned() })
+        .await
+        .unwrap_or(0);
+    let binding = LIVE_QUEUES[usize::from(lane).min(LIVE_QUEUES.len() - 1)];
+    let task = Task::Live {
+        job: job.to_owned(),
+        track,
+    };
+    // The main queue runs live tasks too, as in `send_in`.
+    for binding in [binding, QUEUE] {
+        let message = MessageBuilder::new(task.clone())
+            .delay_seconds(delay)
+            .build();
+        if let Ok(queue) = env.queue(binding) {
+            if queue.send(message).await.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Err(worker::Error::RustError("job_queue_unavailable".to_owned()))
 }
 
 /// [`send`] with the live lane of each live job already known. The ledger itself sends this way,
