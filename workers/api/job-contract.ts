@@ -52,6 +52,10 @@ export interface Job {
     track_number: number
     title: string | null
     isrc: string | null
+    /** Null for failed tracks. `bytes_done` advances one 6 MiB part at a time; `bytes_total` is null until the first part is recorded. */
+    stage: 'queued' | 'downloading' | 'tagging' | 'copying' | 'done' | null
+    bytes_done: number | null
+    bytes_total: number | null
     attempts: number
     retry_count: number
     last_error_code: string | null

@@ -42,6 +42,37 @@ class JobContractTests(unittest.TestCase):
                     with self.assertRaisesRegex(contract.ContractError, failure):
                         client.check_error("catalog", response, "GET", None, "test-rid")
 
+    def test_checks_track_progress_against_status(self):
+        def track(status, stage, done=None, total=None, **extra):
+            return {"status": status, "stage": stage, "bytes_done": done, "bytes_total": total, **extra}
+
+        for valid in [
+            track("queued", "queued"),
+            track("running", "downloading", 0),
+            track("running", "downloading", 6_291_456, 31_000_000),
+            track("running", "tagging", 31_000_000, 31_000_000),
+            track("running", "copying", 31_000_000, 31_000_000),
+            track("done", "done", 30_000_000, 30_000_000, bytes=30_000_000),
+            track("failed", None),
+        ]:
+            with self.subTest(valid=valid):
+                contract.check_progress(valid, "rid")
+        for invalid in [
+            {"status": "running"},
+            track("queued", "downloading"),
+            track("running", "queued", 0),
+            track("running", "downloading", 9, 5),
+            track("running", "tagging", 5, 9),
+            track("running", "copying", 5, None),
+            track("running", "downloading", None, None),
+            track("done", "done", 5, 6, bytes=6),
+            track("done", "done", 5, 5, bytes=6),
+            track("failed", "queued"),
+        ]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(contract.ContractError, "track progress"):
+                    contract.check_progress(invalid, "rid")
+
     def test_reads_isrc_and_upc_from_flac_metadata(self):
         def string(value):
             return len(value).to_bytes(4, "little") + value

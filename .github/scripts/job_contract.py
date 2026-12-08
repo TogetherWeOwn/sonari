@@ -245,6 +245,25 @@ def start(api, key, payload, *, send_headers=None):
     return job["id"]
 
 
+def check_progress(track, rid):
+    """Every polled track carries a stage and byte counters that fit its status."""
+    track = obj(track)
+    status = track.get("status")
+    stage, done, total = (track.get(name, "missing") for name in ("stage", "bytes_done", "bytes_total"))
+    count = lambda value: type(value) is int and value >= 0
+    if status == "queued":
+        fits = stage == "queued" and done is None and total is None
+    elif status == "running":
+        fits = (stage in ("downloading", "tagging", "copying") and count(done)
+                and (total is None or (count(total) and done <= total))
+                and (stage == "downloading" or (total is not None and done == total)))
+    elif status == "done":
+        fits = stage == "done" and count(done) and done == total == track.get("bytes")
+    else:
+        fits = stage is None and done is None and total is None
+    require(fits, f"track progress does not fit its status rid={rid}")
+
+
 def poll(api, key, job_id, *, callback=False, callback_attempts=None):
     deadline = time.monotonic() + 600
     rid = "missing"
@@ -255,6 +274,8 @@ def poll(api, key, job_id, *, callback=False, callback_attempts=None):
         delivery = obj(job.get("callback"))
         ahead = obj(job.get("queue")).get("tracks_ahead")
         require(type(ahead) is int and ahead >= 0, f"job status has no queue position rid={rid}")
+        for track in job.get("tracks") or []:
+            check_progress(track, rid)
         if state not in ("queued", "running", "done"):
             raise ContractError(f"job failed rid={rid}")
         if delivery.get("status") == "failed":
