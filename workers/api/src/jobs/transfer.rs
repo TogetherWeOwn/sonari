@@ -4,6 +4,8 @@
 use catalog_core::jobs::{
     manifest_key, multipart_etag, Job, Manifest, R2Usage, TransferCheckpoint, PART_BYTES,
 };
+use std::cell::Cell;
+
 use futures_util::{stream, StreamExt};
 use serde_json::json;
 use worker::{console_log, Bucket, Env, FixedLengthStream, MultipartUpload, Object, UploadedPart};
@@ -21,6 +23,8 @@ pub(super) struct Transfer<'a> {
     pub job: &'a Job,
     pub track: usize,
     pub token: u64,
+    /// Set once the source bytes are open.
+    pub opened: &'a Cell<bool>,
 }
 
 pub(super) struct OriginalAudio {
@@ -73,6 +77,7 @@ impl Transfer<'_> {
             format_id,
             size,
         } = download::open_job_file(self.env, track_id, self.job.quality, 0, None).await?;
+        self.opened.set(true);
         let body = self.live_body(body, size, format_id, 0).await;
         let Some(source) = version.filter(|version| version.bytes > PART_BYTES as u64) else {
             // Only confirmed ranges with a strong validator can be spliced safely.

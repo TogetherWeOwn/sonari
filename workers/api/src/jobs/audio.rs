@@ -2,9 +2,11 @@
 //! Each signed link authorizes only the separately named, expiring job copy. The copy is
 //! one streamed R2 write, so its bytes never pass through the Worker.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
+use std::time::Duration;
 
 use catalog_core::jobs::{
     object_key, single_part_md5, track_cache_key, Job, R2Usage, StoredFile, UploadCheckpoint,
@@ -14,7 +16,7 @@ use catalog_core::tagger::{Format, Tags};
 use catalog_core::track_file::FORMATS;
 use futures_util::future::{select, Either};
 use futures_util::StreamExt;
-use worker::{Bucket, Env, FixedLengthStream, HttpMetadata, Object, ResponseBody};
+use worker::{Bucket, Delay, Env, FixedLengthStream, HttpMetadata, Object, ResponseBody};
 
 use super::ledger::{self, Checkpointed, Command};
 use super::source::{job_query, SourceError, TaggedTrack};
@@ -25,6 +27,7 @@ use crate::cost::{self, Phase};
 use crate::{download, now_ms};
 
 const TAG_REPAIR_AGE_MS: u64 = 60_000;
+const OPEN_POLL_MS: u64 = 20;
 const TAG_REFRESH_AGE_MS: u64 = 86_400_000;
 /// A fill hands its copy to the copy queue only if the retained object stays servable as it
 /// is for this much longer, so the copy consumer never sends the track back to the transfers.
@@ -224,8 +227,15 @@ pub(super) async fn store_track(
                     // in `phase_ms`.
                     let query = job_query()?;
                     let mut tag_usage = R2Usage::default();
+                    // Every upstream call waits its turn on one pacing clock, and a live
+                    // player waits for the source. The tags are needed only once the
+                    // transfer ends, so a live track's first transfer takes its turns first.
+                    let opened = Cell::new(!job.is_live() || task.transfer.is_some());
                     let result = overlap(
                         async {
+                            while !opened.get() {
+                                Delay::from(Duration::from_millis(OPEN_POLL_MS)).await;
+                            }
                             cost::timed(
                                 Phase::Tags,
                                 download::prepare_tags(
@@ -250,6 +260,7 @@ pub(super) async fn store_track(
                             job,
                             track: index,
                             token,
+                            opened: &opened,
                         }
                         .open(usage),
                     )
