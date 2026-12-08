@@ -10,11 +10,9 @@ use catalog_core::jobs::{
     TaskState, LIVE_STALL_MS, PIECE_BYTES,
 };
 use futures_util::{stream, StreamExt};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
-use worker::{console_log, Bucket, Context, Delay, Env, Range, Request, Response, Storage};
+use worker::{console_log, Bucket, Context, Delay, Env, Range, Request, Response};
 
-use super::consumer;
 use super::file_range::FileRange;
 use super::ledger::{self, Command};
 use super::source::Chunks;
@@ -23,54 +21,6 @@ use crate::{now_ms, ApiError, Caller};
 
 const POLL_MS: u64 = 200;
 const JOB_CHECK_MS: u64 = 1_000;
-
-/// Path on a live job's own ledger object that starts its track from an alarm.
-pub(super) const START_PATH: &str = "/live/start";
-const START_KEY: &str = "live_start";
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Start {
-    job: String,
-    track: usize,
-}
-
-/// Start a live track from an alarm on a ledger object of its own instead of the live queue,
-/// whose delivery took up to 5 s. False when that object refused, so the caller queues it.
-pub(super) async fn start(env: &Env, job: &str, track: usize) -> bool {
-    let start = Start {
-        job: job.to_owned(),
-        track,
-    };
-    let started: Result<serde_json::Value, _> = ledger::call_new(env, START_PATH, &start).await;
-    started.is_ok()
-}
-
-/// The ledger object's side of [`start`]. An alarm has the queue consumer's time budget, unlike
-/// work left running after a response.
-pub(super) async fn serve_start(storage: &Storage, mut req: Request) -> worker::Result<Response> {
-    let start: Start = req.json().await?;
-    storage.put(START_KEY, &start).await?;
-    storage.set_alarm(Duration::ZERO).await?;
-    Response::from_json(&json!({}))
-}
-
-/// Run the track this object was started with. False when it holds none. A track that must wait
-/// goes to the live queue, which owns retries. A failed requeue fails the alarm, which the
-/// platform retries.
-pub(super) async fn run_started(env: &Env, storage: &Storage) -> worker::Result<bool> {
-    let Some(start) = storage.get::<Start>(START_KEY).await? else {
-        return Ok(false);
-    };
-    console_log!(
-        "{}",
-        json!({"event": "live_start_alarm", "job": start.job, "track": start.track})
-    );
-    if let Some(delay) = consumer::run_live(env, &start.job, start.track).await {
-        super::send_live_after(env, &start.job, start.track, delay).await?;
-    }
-    storage.delete(START_KEY).await?;
-    Ok(true)
-}
 
 /// Copy `body` into live pieces as it is read and pass it on unchanged. `offset` is where
 /// `body` starts in the file. Writing pieces is best effort: if R2 refuses one, the transfer
