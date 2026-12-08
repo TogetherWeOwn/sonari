@@ -301,6 +301,7 @@ async fn probe_object(env: &Env, caller: &Caller) -> Result<(), ApiError> {
 
 pub(super) fn fixture_job(now: u64) -> Job {
     let request = CreateRequest {
+        priority: catalog_core::jobs::Priority::Normal,
         kind: JobKind::Track,
         id: "123".into(),
         quality: 5,

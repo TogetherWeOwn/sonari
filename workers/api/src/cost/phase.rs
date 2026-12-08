@@ -58,11 +58,15 @@ phases! {
     Copy => "copy",
     // Deleting the temporary original.
     TmpDelete => "tmp_delete",
-    // Ledger completion at the end of the delivery.
+    // Ledger completion at the end of the delivery, or the handoff that ends a fill's transfer
+    // lease and queues its job copy.
     Complete => "complete",
     // The file request on the signed URL, from its pacing wait up to the response headers.
     SourceConnect => "source_connect",
 }
+
+// Wall time and bytes plus one column per phase must fit one Analytics Engine data point.
+const _: () = assert!(ALL.len() + 2 <= 20);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Phases {

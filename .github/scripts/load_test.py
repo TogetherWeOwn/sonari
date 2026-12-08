@@ -413,8 +413,10 @@ def telemetry(account, token, script, start, end, cpulimit, track_count):
 
     def transfers():
         # A track log is emitted when storage finishes. Subtract the storage
-        # duration to estimate its start from the same clock.
-        result = query("events", [where("event", "job_track")], limit=track_count + 1)
+        # duration to estimate its start from the same clock. A transfer hands its
+        # job copy to the copy queue, whose own log for the track is not a transfer.
+        result = query("events", [where("event", "job_track"), where("queue", "transfer")],
+                       limit=track_count + 1)
         rows = result["events"]["events"]
         times = sorted((row["timestamp"] - row["source"]["ms"], row["timestamp"]) for row in rows)
         adjacent = list(zip(times, times[1:]))

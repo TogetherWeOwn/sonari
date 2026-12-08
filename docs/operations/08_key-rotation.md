@@ -69,16 +69,13 @@ when reverting to code that reads the policy for signing.
    )
    ```
 
-4. Follow the production release gate ([release runbook](03_release.md)). Set
-   `REVIEWED_DEPLOY_SHA` to the full commit of the latest published nightly (the
-   build already running on staging), then dispatch a stable release from `main`.
-   The stable release deploys that commit's staged Worker package.
+4. Redeploy production from `main` ([release runbook](03_release.md)); any merge does it.
 
    ```bash
-   gh workflow run release.yml -R TogetherWeOwn/sonari --ref main -f channel=stable
+   gh workflow run deploy-production.yml -R TogetherWeOwn/sonari --ref main
    ```
 
-5. In **Deploy to production**, verify both `Production key policy
+5. In **Deploy production**, verify both `Production key policy
    matches its reviewed pin.` and `Production key usage matches the reviewed policy.`
    The workflow checks the pin before uploading and validates the effective labels,
    scopes, job caps and revocation state against `GET /v1/keys/usage` afterward.
@@ -90,7 +87,7 @@ For replacement, generate a fresh random bearer and assign its SHA-256 to
 `key_sha256` under the same label. Set `revoked` to `false` for the new entry.
 Registry revocation is tied to the old credential ID. Preserve the intended scopes
 and job cap, confirm the callback signing settings with the receiver, and repeat
-the policy pin, protected deploy and readback. Verify the replacement returns `200`
+the policy pin, deploy and readback. Verify the replacement returns `200`
 and the old key still returns `401` before switching the caller to the fresh bearer.
 
 ## Callback signing secrets

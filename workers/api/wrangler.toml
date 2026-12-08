@@ -72,6 +72,20 @@ max_retries = 100
 max_concurrency = 3
 dead_letter_queue = "catalog-api-jobs-dead"
 
+# Live tracks enter here and skip the copy queue. One message at a time keeps a live transfer
+# from waiting behind another live track, and the ledger gives it a slot of its own.
+[[queues.producers]]
+binding = "JOBS_LIVE"
+queue = "catalog-api-jobs-live"
+
+[[queues.consumers]]
+queue = "catalog-api-jobs-live"
+max_batch_size = 1
+max_batch_timeout = 0
+max_retries = 100
+max_concurrency = 1
+dead_letter_queue = "catalog-api-jobs-dead"
+
 [[durable_objects.bindings]]
 name = "JOB_LEDGER"
 class_name = "JobLedger"
@@ -133,6 +147,18 @@ max_batch_size = 8
 max_batch_timeout = 1
 max_retries = 100
 max_concurrency = 3
+dead_letter_queue = "catalog-api-jobs-staging-dead"
+
+[[env.staging.queues.producers]]
+binding = "JOBS_LIVE"
+queue = "catalog-api-jobs-staging-live"
+
+[[env.staging.queues.consumers]]
+queue = "catalog-api-jobs-staging-live"
+max_batch_size = 1
+max_batch_timeout = 0
+max_retries = 100
+max_concurrency = 1
 dead_letter_queue = "catalog-api-jobs-staging-dead"
 
 [[env.staging.durable_objects.bindings]]

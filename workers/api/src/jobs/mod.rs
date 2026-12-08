@@ -8,6 +8,7 @@ mod dedupe;
 mod file_range;
 pub(crate) mod ledger;
 pub(crate) mod list;
+mod live;
 mod parts;
 mod playlist;
 mod source;
@@ -16,7 +17,7 @@ mod transfer;
 
 use catalog_core::jobs::{
     link_signature, object_key, plan, valid_file_name, valid_job_id, verify_link, CreateRequest,
-    Job, JobKind, Policies, R2Inventory, R2Usage, StoredFile, LINK_TTL_SECONDS, OWNER,
+    Job, JobKind, Policies, Priority, R2Inventory, R2Usage, StoredFile, LINK_TTL_SECONDS, OWNER,
 };
 use catalog_core::resolve::Kind;
 use serde::Deserialize;
@@ -29,6 +30,7 @@ use worker::{
 
 pub(crate) use consumer::Task;
 pub(crate) use cover::CoverCache;
+pub(crate) use live::serve as live;
 pub(crate) use source::{Chunks, SourceError};
 
 use crate::download::{attachment_disposition, safe_file_stem};
@@ -117,7 +119,7 @@ pub(crate) async fn create(
         )
         .await?;
         if let Some(existing) = existing {
-            return existing_creation(existing, log);
+            return existing_creation(existing, log, false);
         }
     }
     let request = CreateRequest::parse(&body)?;
@@ -152,6 +154,7 @@ pub(crate) async fn create(
     let tracks = job.tracks.len();
     let has_assets = !job.assets.is_empty();
     let keyed = replay.is_some();
+    let live = request.priority == Priority::Live;
     let created = ledger::call(
         env,
         &Command::Create {
@@ -161,15 +164,27 @@ pub(crate) async fn create(
         },
     )
     .await?;
+    if let Created::Promoted(promoted) = created {
+        // Its pending track may already sit on a slower queue. The ledger ignores a duplicate
+        // delivery of a track that is leased or done, so this never starts a second transfer.
+        let tasks: Vec<Task> = (0..promoted.tracks.len())
+            .filter(|&track| !promoted.tracks[track].state.terminal())
+            .map(|track| Task::track(true, &promoted.id, track))
+            .collect();
+        if send(env, &tasks).await.is_err() {
+            console_log!(
+                "{}",
+                json!({"event": "job_promote_enqueue_failed", "job": promoted.id})
+            );
+        }
+        return existing_creation(Created::Existing(promoted), log, live);
+    }
     if !matches!(created, Created::New) {
-        return existing_creation(created, log);
+        return existing_creation(created, log, live);
     }
     log.job = Some(id.clone());
     let mut tasks: Vec<Task> = (0..tracks)
-        .map(|track| Task::Track {
-            job: id.clone(),
-            track,
-        })
+        .map(|track| Task::track(live, &id, track))
         .collect();
     if has_assets {
         tasks.push(Task::Assets { job: id.clone() });
@@ -204,15 +219,20 @@ pub(crate) async fn create(
     accepted(&job)
 }
 
-fn existing_creation(created: Created, log: &mut crate::RequestLog) -> Result<Response, ApiError> {
+fn existing_creation(
+    created: Created,
+    log: &mut crate::RequestLog,
+    live: bool,
+) -> Result<Response, ApiError> {
     match created {
         Created::Existing(job) => {
             log.job = Some(job.id.clone());
             accepted(&job)
         }
         Created::Conflict => Err(ApiError::IDEMPOTENCY_CONFLICT),
+        Created::Busy if live => Err(ApiError::LIVE_JOBS_IN_FLIGHT_LIMIT),
         Created::Busy => Err(ApiError::JOBS_IN_FLIGHT_LIMIT),
-        Created::New => Err(ApiError::INTERNAL),
+        Created::New | Created::Promoted(_) => Err(ApiError::INTERNAL),
     }
 }
 
@@ -226,10 +246,17 @@ fn accepted(job: &Job) -> Result<Response, ApiError> {
 /// copy queue, which never waits on a transfer; its consumer hands tracks that need a transfer to
 /// the main queue. Without that queue (or when it rejects the batch) everything uses the main one.
 pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
-    let (light, mut main): (Vec<Task>, Vec<Task>) = tasks
+    let (live, rest): (Vec<Task>, Vec<Task>) = tasks
         .iter()
         .cloned()
+        .partition(|task| matches!(task, Task::Live { .. }));
+    // Live tracks go straight to their own queue, which sees no other work. Without it, they
+    // use the main queue, which still gives them the live transfer slot.
+    let (Ok(sent_live) | Err(sent_live)) = send_to(env, LIVE_QUEUE, &live).await;
+    let (light, mut main): (Vec<Task>, Vec<Task>) = rest
+        .into_iter()
         .partition(|task| matches!(task, Task::Track { .. } | Task::Assets { .. }));
+    main.extend(live.into_iter().skip(sent_live));
     let routed: Vec<Task> = light
         .iter()
         .map(|task| match task {
@@ -258,8 +285,17 @@ pub(crate) async fn send_to_transfers(env: &Env, task: Task) -> worker::Result<(
     send_to_main(env, &[task]).await
 }
 
+/// Queue a task for the copy consumer, which runs several messages at once.
+pub(crate) async fn send_to_copies(env: &Env, task: Task) -> worker::Result<()> {
+    send_to(env, COPY_QUEUE, &[task])
+        .await
+        .map(|_| ())
+        .map_err(|_| worker::Error::RustError("job_queue_unavailable".to_owned()))
+}
+
 const QUEUE: &str = "JOBS";
 const COPY_QUEUE: &str = "JOBS_COPY";
+const LIVE_QUEUE: &str = "JOBS_LIVE";
 
 /// Send in batches of at most 100. A failed batch stops the send: the result is the count of tasks
 /// accepted so far when it fails, so a caller can resend only the rest.
@@ -395,10 +431,7 @@ pub(crate) async fn retry(env: &Env, id: &str, caller: &Caller) -> Result<Respon
         Retry::Started(tracks) => {
             let mut tasks: Vec<_> = tracks
                 .into_iter()
-                .map(|track| Task::Track {
-                    job: id.to_owned(),
-                    track,
-                })
+                .map(|track| Task::track(job.is_live(), id, track))
                 .collect();
             if job.assets.iter().any(|asset| !asset.state.terminal()) {
                 tasks.push(Task::Assets { job: id.to_owned() });
@@ -412,6 +445,7 @@ pub(crate) async fn retry(env: &Env, id: &str, caller: &Caller) -> Result<Respon
             }
         }
         Retry::InProgress => {}
+        Retry::Busy if job.is_live() => return Err(ApiError::LIVE_JOBS_IN_FLIGHT_LIMIT),
         Retry::Busy => return Err(ApiError::JOBS_IN_FLIGHT_LIMIT),
         Retry::NotRetryable => return Err(ApiError::JOB_NOT_RETRYABLE),
     }
@@ -574,6 +608,17 @@ pub(crate) async fn file(
     verify_file_query(&url, id, name, caller)?;
     // The caller's key must own the job, and the file must be one the job recorded.
     let job = read(env, id, caller).await?;
+    serve_job_file(req, env, ctx, &job, name).await
+}
+
+/// Stream one file a job recorded, honouring conditional and range requests.
+async fn serve_job_file(
+    req: &Request,
+    env: &Env,
+    ctx: &Context,
+    job: &Job,
+    name: &str,
+) -> Result<Response, ApiError> {
     let file = job
         .files()
         .find(|file| file.name == name)

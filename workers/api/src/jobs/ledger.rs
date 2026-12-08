@@ -5,7 +5,7 @@
 
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
-    R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
+    Promotion, R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
 };
 use std::time::Duration;
 
@@ -158,6 +158,13 @@ pub(crate) enum Command {
         token: u64,
         upload: UploadCheckpoint,
     },
+    /// End the transfer lease without completing the track: its copy into the job moves to
+    /// the copy queue.
+    Handoff {
+        id: String,
+        track: usize,
+        token: u64,
+    },
     CheckpointTransfer {
         id: String,
         track: usize,
@@ -245,6 +252,8 @@ pub(crate) enum Command {
 pub(super) enum Created {
     New,
     Existing(Box<Job>),
+    /// An open job of the caller became live; its pending tracks need a live message.
+    Promoted(Box<Job>),
     Busy,
     Conflict,
 }
@@ -275,6 +284,10 @@ pub(crate) struct Acquired {
     pub skip: bool,
     #[serde(default)]
     pub recover_only: bool,
+    /// This copy lease is the first after a transfer handed the track on. The track's upload
+    /// checkpoint names the file to write.
+    #[serde(default)]
+    pub handed_off: bool,
     pub job: Option<Job>,
     pub retry_after: Option<u32>,
     pub notify: bool,
@@ -554,6 +567,7 @@ impl DurableObject for JobLedger {
                         token: None,
                         skip: true,
                         recover_only: false,
+                        handed_off: false,
                         job: None,
                         retry_after: None,
                         notify: false,
@@ -561,6 +575,12 @@ impl DurableObject for JobLedger {
                 };
                 let mut meta = meta(&storage).await?;
                 let already_finished = job.finished_at.is_some();
+                let handed_off = copy
+                    && job
+                        .tracks
+                        .get(track)
+                        .and_then(|task| task.upload.as_ref())
+                        .is_some_and(|upload| upload.handoff);
                 let acquired = if copy {
                     meta.acquire_copy(&mut job, track, now)
                 } else {
@@ -577,12 +597,18 @@ impl DurableObject for JobLedger {
                         save_transition(&storage, &job, &meta, already_finished).await?;
                         None
                     }
+                    Acquire::Later(_) if job.is_live() => {
+                        // A waiting live track holds back the background tracks.
+                        storage.put(META, &meta).await?;
+                        None
+                    }
                     Acquire::Wait | Acquire::Later(_) | Acquire::Skip => None,
                 };
                 Response::from_json(&Acquired {
                     token,
                     skip: matches!(acquired, Acquire::Skip | Acquire::Exhausted),
                     recover_only: matches!(acquired, Acquire::Recover { .. }),
+                    handed_off: handed_off && token.is_some(),
                     job: token.map(|_| job),
                     retry_after: match acquired {
                         Acquire::Later(seconds) => Some(seconds),
@@ -610,6 +636,13 @@ impl DurableObject for JobLedger {
                 }
                 let saved = update(&storage, &id, false, |meta, job| {
                     meta.checkpoint_upload(job, track, token, upload, now)
+                })
+                .await?;
+                Response::from_json(&Checkpointed { saved })
+            }
+            Command::Handoff { id, track, token } => {
+                let saved = update(&storage, &id, false, |meta, job| {
+                    meta.handoff(job, track, token, now)
                 })
                 .await?;
                 Response::from_json(&Checkpointed { saved })
@@ -726,7 +759,7 @@ impl DurableObject for JobLedger {
                     storage.put(META, &meta).await?;
                     None
                 } else {
-                    meta.transfer_retry_after(now)
+                    meta.transfer_retry_after(now, false)
                 };
                 Response::from_json(&json!({ "token": token, "retry_after": retry_after }))
             }
@@ -850,14 +883,34 @@ impl JobLedger {
         let existing = dedupe::equivalent(storage, &self.env, &job).await?;
         let now = now_ms();
         if let Some(mut existing) = existing {
-            if let Some(key) = &replay {
-                let mut record = key.record(&mut existing, now);
+            let promote = job.is_live() && !existing.is_live() && !existing.is_terminal();
+            let mut promoted_meta = None;
+            if promote {
+                let mut meta = meta(storage).await?;
+                if meta.promote(&mut existing, now) == Promotion::Busy {
+                    return Ok(Created::Busy);
+                }
+                promoted_meta = Some(meta);
+            }
+            let mut record = replay.as_ref().map(|key| key.record(&mut existing, now));
+            if promote || record.is_some() {
                 let batch = job_batch(&existing)?;
-                batch_entry(&batch, &key.storage_key, &record)?;
+                if let Some(meta) = &promoted_meta {
+                    batch_entry(&batch, META, meta)?;
+                }
+                if let Some((key, record)) = replay.as_ref().zip(record.as_ref()) {
+                    batch_entry(&batch, &key.storage_key, record)?;
+                }
                 storage.put_multiple_raw(batch).await?;
+            }
+            if let Some((key, record)) = replay.as_ref().zip(record.as_mut()) {
                 record.mirror(storage, &self.env, key, false).await?;
             }
-            return Ok(Created::Existing(Box::new(existing)));
+            return Ok(if promote {
+                Created::Promoted(Box::new(existing))
+            } else {
+                Created::Existing(Box::new(existing))
+            });
         }
         let mut meta = meta(storage).await?;
         if let Admission::Busy { .. } = meta.admit(&job, cap, now) {
@@ -909,10 +962,11 @@ impl JobLedger {
             if !plan.tracks.is_empty() || plan.assets || plan.callback || just_finished {
                 save_transition(storage, &job, &meta, already_finished).await?;
             }
-            tasks.extend(plan.tracks.into_iter().map(|track| Task::Track {
-                job: id.clone(),
-                track,
-            }));
+            tasks.extend(
+                plan.tracks
+                    .into_iter()
+                    .map(|track| Task::track(job.is_live(), &id, track)),
+            );
             if plan.assets {
                 tasks.push(Task::Assets { job: id.clone() });
             }

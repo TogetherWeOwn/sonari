@@ -457,7 +457,7 @@ def verify_cancellation(api, key, receiver, receipt_key, job_id):
 
 
 def verify_job_list(api, owner, key, album, cancelled_id, track):
-    expected_fields = {"id", "type", "catalog_id", "quality", "status", "tracks_done",
+    expected_fields = {"id", "type", "catalog_id", "quality", "priority", "status", "tracks_done",
                        "tracks_failed", "tracks_total", "created_at", "updated_at"}
     items = []
     cursor = None
@@ -501,6 +501,90 @@ def verify_job_list(api, owner, key, album, cancelled_id, track):
     require(page == {"items": [], "next_cursor": None}, "partial filter returned a done or cancelled job")
     owner_page, _ = api.request("owner cannot list service jobs", "/v1/jobs", owner, (200,))
     require(owner_page == {"items": [], "next_cursor": None}, "another key's jobs appeared in the list")
+
+
+def read_live(api, key, job_id, *, byte_range=None, limit=1024):
+    """Read the start of GET /v1/jobs/{id}/live. Returns the response, its first bytes and the
+    seconds until the first body byte. A response with no body byte is not a success."""
+    headers = {"Authorization": f"Bearer {key}", "User-Agent": "catalog-job-contract/1.0"}
+    if byte_range:
+        headers["Range"] = f"bytes={byte_range}"
+    try:
+        with closing(HTTPSConnection(api.host, timeout=45)) as connection:
+            started = time.monotonic()
+            connection.request("GET", f"/v1/jobs/{job_id}/live", headers=headers)
+            response = connection.getresponse()
+            rid = response.getheader("X-Request-Id") or "missing"
+            require(RID.fullmatch(rid), "live read returned no request ID")
+            status = response.status
+            if status >= 400:
+                return response, status, read_json(response), None, rid
+            first = response.read(1)
+            waited = time.monotonic() - started
+            return response, status, first + response.read(limit - 1), waited, rid
+    except (OSError, HTTPException, ValueError):
+        raise ContractError("live read failed") from None
+
+
+def live_total(response, status, byte_range_start=0):
+    """The total size a live response promises, from Content-Range or Content-Length."""
+    if status == 206:
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.getheader("Content-Range") or "")
+        require(match and int(match[1]) == byte_range_start and int(match[2]) < int(match[3]),
+                "live range response carried no usable Content-Range")
+        return int(match[3])
+    require(status == 200 and byte_range_start == 0, "live read returned an unexpected status")
+    return int(response.getheader("Content-Length") or 0)
+
+
+def verify_live_job(api, owner, key, rehearsal, receipt_key, album):
+    """A live job streams its track while the one transfer runs, with a stable total size."""
+    listing, _ = api.request("album tracks for the live job", f"/v1/albums/{album['album']['id']}",
+                             key, (200,))
+    items = [item for item in obj(listing.get("tracks")).get("items", []) if isinstance(item, dict)
+             and isinstance(item.get("id"), str) and type(item.get("duration")) is int]
+    require(items, "album listing had no tracks for the live job")
+    track = min(items, key=lambda item: item["duration"])
+    request = {"type": "track", "id": track["id"], "quality": 5, "priority": "live",
+               "callback_url": f"{rehearsal.base}/callback"}
+    api.request("live job on a non-track", "/v1/jobs", key, (422,), error="live_track_only",
+                payload={**request, "type": "album", "id": album["album"]["id"]})
+    api.request("unknown priority", "/v1/jobs", key, (400,), error="invalid_priority",
+                payload={**request, "priority": "urgent"})
+    job_id = start(api, key, request)
+    require(start(api, key, request) == job_id, "a repeated live request started a second job")
+    api.request("another key cannot stream a live job", f"/v1/jobs/{job_id}/live", owner, (404,),
+                error="not_found")
+    api.request("anonymous live read", f"/v1/jobs/{job_id}/live", None, (403,), error="forbidden")
+    for attempt in range(3):
+        response, status, first, waited, rid = read_live(api, key, job_id, byte_range="0-", limit=65536)
+        if status != 503:
+            break
+        require(response.getheader("Retry-After") == "1" and attempt < 2, "live read never started")
+    print(f"live first byte HTTP {status} after {waited:.2f}s rid={rid}", flush=True)
+    require(status == 206 and waited is not None, "live read did not return a partial response")
+    total = live_total(response, status)
+    require(total > 0 and response.getheader("Accept-Ranges") == "bytes"
+            and response.getheader("Content-Type") == "audio/mpeg"
+            and int(response.getheader("Content-Length") or 0) == total
+            and len(first) == 65536, "live response headers or body were wrong")
+    # A seek inside the pieces that already exist, and one past the end.
+    seek = min(total - 4096, 2 * 1024 * 1024)
+    response, status, middle, _, rid = read_live(api, key, job_id, byte_range=f"{seek}-", limit=4096)
+    print(f"live seek HTTP {status} rid={rid}", flush=True)
+    require(status == 206 and live_total(response, status, seek) == total and len(middle) == 4096,
+            "live seek changed the total size")
+    api.request("live range past the end", f"/v1/jobs/{job_id}/live", key, (416,),
+                error="range_not_satisfiable", send_headers={"Range": f"bytes={total}-"})
+    job = poll(api, key, job_id, callback=True)
+    verify_rehearsal_receipt(rehearsal, receipt_key, job)
+    done = obj(job["tracks"][0])
+    require(job.get("priority") == "live" and done.get("attempts") == 1 and done.get("retry_count") == 0,
+            "the live track was transferred more than once")
+    response, status, again, _, rid = read_live(api, key, job_id, byte_range="0-", limit=65536)
+    print(f"live read after completion HTTP {status} rid={rid}", flush=True)
+    require(status == 206 and live_total(response, status) == total and again == first,
+            "a finished live job changed its total size or bytes")
 
 
 def verify_rehearsal_receipt(receiver, receipt_key, job):
@@ -583,6 +667,7 @@ def run(api, owner, key, receiver, receipt_key, revoke, rehearsal):
 
     verify_partial_album_and_retry(api, owner, key, album_request, album_job, cancelled_id,
                                    rehearsal, receipt_key)
+    verify_live_job(api, owner, key, rehearsal, receipt_key, album)
     revoke()
     path = f"/v1/match?isrc={ISRC}"
     wait_for_status(api, "revoked service key", path, key, 401, error="unauthorized")

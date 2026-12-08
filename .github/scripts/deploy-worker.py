@@ -1,4 +1,4 @@
-"""Deploy the staged Worker package and smoke-test its version and auth."""
+"""Deploy the Worker package and smoke-test its version and auth."""
 
 from contextlib import closing
 from http.client import HTTPException, HTTPSConnection
@@ -52,10 +52,16 @@ def worker_config(stage, key=None):
             site = config["name"].removesuffix("-api")
             config["r2_buckets"][0]["bucket_name"] = f"{site}-downloads"
             for producer in config["queues"]["producers"]:
-                suffix = {"JOBS": "jobs", "JOBS_COPY": "jobs-copy"}[producer["binding"]]
+                suffix = {"JOBS": "jobs", "JOBS_COPY": "jobs-copy", "JOBS_LIVE": "jobs-live"}[
+                    producer["binding"]
+                ]
                 producer["queue"] = f"{site}-{suffix}"
             for consumer in config["queues"]["consumers"]:
-                suffix = "jobs-copy" if consumer["queue"].endswith("-copy") else "jobs"
+                suffix = (
+                    "jobs-copy" if consumer["queue"].endswith("-copy")
+                    else "jobs-live" if consumer["queue"].endswith("-live")
+                    else "jobs"
+                )
                 consumer.update(queue=f"{site}-{suffix}", dead_letter_queue=f"{site}-jobs-dead")
             for consumer in config["queues"]["consumers"]:
                 if not consumer["queue"].endswith("-copy"):
@@ -954,12 +960,12 @@ def main():
         except job_contract.ContractError as exc:
             raise SystemExit(f"Coexistence rehearsal failed: {exc}") from None
         return
-    if args in (["staging"], ["production"]):
+    if args == ["production"]:
         environment, key = args[0], None
     elif len(args) == 2 and args[0] in ("test-site", "test-site-contract"):
         environment, key = args
     else:
-        raise SystemExit("Expected staging, production, test-site <key>, test-site-contract <key>, "
+        raise SystemExit("Expected production, test-site <key>, test-site-contract <key>, "
                          "test-site-load <key>, or test-site-coexistence <key>")
     config = worker_config(environment != "production", key)
     subdomain = required("WORKERS_DEV_SUBDOMAIN")
