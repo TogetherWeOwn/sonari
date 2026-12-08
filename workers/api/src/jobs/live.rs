@@ -9,13 +9,14 @@ use catalog_core::jobs::{
     manifest_key, piece_key, piece_spans, Job, JobKind, Manifest, PartBuffer, PieceSpan, R2Usage,
     TaskState, LIVE_STALL_MS, PIECE_BYTES,
 };
-use futures_util::{stream, StreamExt};
+use futures_util::future::{select, Either, FutureExt, LocalBoxFuture};
+use futures_util::stream::{self, FuturesOrdered, StreamExt};
 use serde_json::json;
 use worker::{console_log, Bucket, Context, Delay, Env, Range, Request, Response};
 
 use super::file_range::FileRange;
 use super::ledger::{self, Command};
-use super::source::Chunks;
+use super::source::{Chunks, SourceError};
 use super::{read, record_usage, serve_job_file};
 use crate::{now_ms, ApiError, Caller};
 
@@ -38,17 +39,7 @@ pub(super) async fn tee(
         console_log!("{}", json!({"event": "live_unsized", "job": job.id}));
         return body;
     };
-    let mut usage = R2Usage::default();
-    let manifest = serde_json::to_vec(&manifest).unwrap_or_default();
-    if !put(bucket, &manifest_key(&job.id, track), manifest, &mut usage).await {
-        console_log!(
-            "{}",
-            json!({"event": "live_manifest_failed", "job": job.id})
-        );
-        crate::cost::r2(usage);
-        return body;
-    }
-    let tee = Tee {
+    let mut tee = Tee {
         env: env.clone(),
         bucket: bucket.clone(),
         job: job.id.clone(),
@@ -57,18 +48,22 @@ pub(super) async fn tee(
         buffer: Some(PartBuffer::new(PIECE_BYTES as usize)),
         index: offset / PIECE_BYTES,
         opened_at: now_ms(),
-        usage,
+        usage: R2Usage::default(),
         writing: true,
+        writes: FuturesOrdered::new(),
     };
+    let manifest = serde_json::to_vec(&manifest).unwrap_or_default();
+    tee.send(manifest_key(&job.id, track), manifest, None);
     stream::unfold(Some(tee), |state| async move {
         let mut tee = state?;
-        match tee.body.next().await {
+        match tee.next_chunk().await {
             Some(Ok(chunk)) => {
-                tee.push(&chunk).await;
+                tee.push(&chunk);
                 Some((Ok(chunk), Some(tee)))
             }
             Some(Err(error)) => {
-                tee.flush().await;
+                // A checkpoint may already cover a piece still in flight; a retry won't rewrite it.
+                tee.drain().await;
                 Some((Err(error), None))
             }
             None => {
@@ -79,6 +74,13 @@ pub(super) async fn tee(
     })
     .boxed_local()
 }
+
+/// R2 writes a tee keeps in flight while it reads on, so their latency does not slow the
+/// source. A player reading along waits for a piece that has not landed yet.
+const MAX_WRITES: usize = 2;
+
+/// A finished write: its piece (`None` for the manifest) and whether R2 took it.
+type Write = LocalBoxFuture<'static, (Option<u64>, bool)>;
 
 struct Tee {
     env: Env,
@@ -91,15 +93,34 @@ struct Tee {
     opened_at: u64,
     usage: R2Usage,
     writing: bool,
+    writes: FuturesOrdered<Write>,
 }
 
 impl Tee {
-    async fn push(&mut self, chunk: &[u8]) {
+    /// The next body chunk, settling writes as they finish meanwhile.
+    async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, SourceError>> {
+        loop {
+            if self.writes.is_empty() {
+                return self.body.next().await;
+            }
+            let done = if self.writes.len() >= MAX_WRITES {
+                self.writes.next().await
+            } else {
+                match select(self.body.next(), self.writes.next()).await {
+                    Either::Left((next, _)) => return next,
+                    Either::Right((done, _)) => done,
+                }
+            };
+            self.settle(done);
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
         let Some(buffer) = self.buffer.as_mut().filter(|_| self.writing) else {
             return;
         };
         for piece in buffer.push(chunk) {
-            self.write(piece).await;
+            self.write(piece);
         }
     }
 
@@ -107,33 +128,69 @@ impl Tee {
     async fn finish(&mut self) {
         if let Some(tail) = self.buffer.take().map(PartBuffer::finish) {
             if self.writing && !tail.is_empty() {
-                self.write(tail).await;
+                self.write(tail);
             }
+        }
+        self.drain().await;
+    }
+
+    async fn drain(&mut self) {
+        while let Some(done) = self.writes.next().await {
+            self.settle(Some(done));
         }
         self.flush().await;
     }
 
-    async fn write(&mut self, piece: Vec<u8>) {
+    fn write(&mut self, piece: Vec<u8>) {
         let key = piece_key(&self.job, self.track, self.index);
-        if !put(&self.bucket, &key, piece, &mut self.usage).await {
-            self.writing = false;
-            console_log!(
-                "{}",
-                json!({"event": "live_piece_failed", "job": self.job, "piece": self.index})
-            );
-            return;
-        }
-        if self.opened_at != 0 {
-            console_log!(
-                "{}",
-                json!({
-                    "event": "live_first_piece", "job": self.job, "piece": self.index,
-                    "ms": now_ms().saturating_sub(self.opened_at),
-                })
-            );
-            self.opened_at = 0;
-        }
+        self.send(key, piece, Some(self.index));
         self.index += 1;
+    }
+
+    fn send(&mut self, key: String, bytes: Vec<u8>, piece: Option<u64>) {
+        self.usage.class_a += 1;
+        self.usage.bytes_written += bytes.len() as u64;
+        let bucket = self.bucket.clone();
+        self.writes.push_back(
+            async move { (piece, bucket.put(&key, bytes).execute().await.is_ok()) }.boxed_local(),
+        );
+        // A put starts on its first poll, and the transfer may not poll the tee for a while.
+        if let Some(done) = self.writes.next().now_or_never().flatten() {
+            self.settle(Some(done));
+        }
+    }
+
+    fn settle(&mut self, done: Option<(Option<u64>, bool)>) {
+        let Some((piece, stored)) = done else {
+            return;
+        };
+        match piece {
+            None if !stored => {
+                self.writing = false;
+                console_log!(
+                    "{}",
+                    json!({"event": "live_manifest_failed", "job": self.job})
+                );
+            }
+            Some(piece) if !stored => {
+                self.writing = false;
+                console_log!(
+                    "{}",
+                    json!({"event": "live_piece_failed", "job": self.job, "piece": piece})
+                );
+            }
+            Some(piece) if self.opened_at != 0 => {
+                console_log!(
+                    "{}",
+                    json!({
+                        "event": "live_first_piece", "job": self.job, "piece": piece,
+                        "ms": now_ms().saturating_sub(self.opened_at),
+                    })
+                );
+                self.opened_at = 0;
+            }
+            _ => {}
+        }
     }
 
     async fn flush(&mut self) {
@@ -148,12 +205,6 @@ impl Tee {
         )
         .await;
     }
-}
-
-async fn put(bucket: &Bucket, key: &str, bytes: Vec<u8>, usage: &mut R2Usage) -> bool {
-    usage.class_a += 1;
-    usage.bytes_written += bytes.len() as u64;
-    bucket.put(key, bytes).execute().await.is_ok()
 }
 
 /// What a reader can do with the job right now.
