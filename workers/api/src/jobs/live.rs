@@ -76,8 +76,9 @@ pub(super) async fn tee(
 }
 
 /// R2 writes a tee keeps in flight while it reads on, so their latency does not slow the
-/// source. A player reading along waits for a piece that has not landed yet.
-const MAX_WRITES: usize = 2;
+/// source. A player reading along waits for a piece that has not landed yet, and its first
+/// read is four pieces.
+const MAX_WRITES: usize = 4;
 
 /// A finished write: its piece (`None` for the manifest) and whether R2 took it.
 type Write = LocalBoxFuture<'static, (Option<u64>, bool)>;
