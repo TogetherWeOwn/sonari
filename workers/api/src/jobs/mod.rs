@@ -183,9 +183,12 @@ pub(crate) async fn create(
         return existing_creation(created, log, live);
     }
     log.job = Some(id.clone());
-    let mut tasks: Vec<Task> = (0..tracks)
-        .map(|track| Task::track(live, &id, track))
-        .collect();
+    let mut tasks = Vec::new();
+    for track in 0..tracks {
+        if !(live && live::start(env, &id, track).await) {
+            tasks.push(Task::track(live, &id, track));
+        }
+    }
     if has_assets {
         tasks.push(Task::Assets { job: id.clone() });
     }

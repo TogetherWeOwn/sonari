@@ -18,7 +18,7 @@ use worker::{
     Method, Request, RequestInit, Response, Result, State, Storage,
 };
 
-use super::{consumer::Task, cover, dedupe, list};
+use super::{consumer::Task, cover, dedupe, list, live};
 use crate::{cost, cost::Traffic, keys::registry, now_ms, refresh, ApiError};
 
 const META: &str = "meta";
@@ -412,6 +412,9 @@ impl DurableObject for JobLedger {
         }
         if req.path() == cover::FILL_PATH {
             return cover::serve_fill(&self.env, &self.cover_fill, req).await;
+        }
+        if req.path() == live::START_PATH {
+            return live::serve_start(&self.state.storage(), req).await;
         }
         if req.path() == registry::PATH {
             let _guard = self.credentials.lock().await;
@@ -865,7 +868,10 @@ impl DurableObject for JobLedger {
 
     /// Resend work lost to dropped or never-sent queue messages, and fail jobs that stalled.
     async fn alarm(&self) -> Result<Response> {
-        self.sweep(&self.state.storage(), now_ms()).await?;
+        let storage = self.state.storage();
+        if !live::run_started(&self.env, &storage).await? {
+            self.sweep(&storage, now_ms()).await?;
+        }
         Response::empty()
     }
 }

@@ -194,6 +194,12 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
     }
 }
 
+/// Run a live track outside the queue, as its first delivery. False when it must go through the
+/// live queue after all, for example because its transfer slot is busy.
+pub(super) async fn run_live(env: &Env, id: &str, track: usize) -> bool {
+    matches!(run_copy(env, id, track, 1, true).await, Next::Ack)
+}
+
 /// A live track polls for its lease every second this many times, then backs off like any other.
 const LIVE_FAST_RETRIES: u32 = 30;
 /// A live track told to wait this many seconds or fewer for the start interval polls the ledger
