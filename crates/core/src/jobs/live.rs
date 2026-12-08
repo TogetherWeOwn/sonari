@@ -12,7 +12,7 @@ pub const PIECE_BYTES: u64 = 1024 * 1024;
 /// A reader gives up when no new piece has appeared for this long.
 pub const LIVE_STALL_MS: u64 = 25_000;
 /// Open live jobs one key may hold at once.
-pub const LIVE_JOBS_IN_FLIGHT_LIMIT: usize = 2;
+pub const LIVE_JOBS_IN_FLIGHT_LIMIT: usize = 4;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Manifest {

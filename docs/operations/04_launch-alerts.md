@@ -8,7 +8,8 @@ and queue names in the reviewed Wrangler configuration.
 | --- | --- | --- |
 | HTTP 5xx | Zone GraphQL edge status counts for the production hostname, including Cloudflare-generated 5xx. | At least 3 responses and at least 5% of all requests in the window. |
 | Dead-letter depth | Queues REST point-in-time backlog count. | At least 1 message. |
-| Oldest queued message | Queues REST oldest message timestamp on the jobs queue. | At least 600 seconds. |
+| Oldest queued message | Queues REST oldest message timestamp, the oldest of the jobs queue and the copy and live queues in front of it. | At least 600 seconds. |
+| Store sign-in rejected | Workers Logs entries whose `error` is `session_expired`: the hourly keep-alive, a request or a track transfer. | At least 1 entry. |
 | Per-key HTTP 429 | Workers Logs status 429 grouped by configured key label. | At least 20 for any one key in the window. |
 
 HTTP metrics use a 15-minute window ending two minutes before the check to give

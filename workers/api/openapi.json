@@ -2624,7 +2624,7 @@
           "priority": {
             "anyOf": [{"type": "string", "enum": ["normal", "live"]}, {"type": "null"}],
             "default": "normal",
-            "description": "A live job is for a track that a player is waiting for. Only track jobs can be live. It does not count toward the key's job cap (a key may hold two open live jobs), its transfer uses a slot reserved for live tracks, and GET /v1/jobs/{id}/live streams the track while it downloads. Creating a live job for a track the key already has open promotes that job instead of starting a second download."
+            "description": "A live job is for a track that a player is waiting for. Only track jobs can be live. It does not count toward the key's job cap (a key may hold four open live jobs, two transferring at once), its transfer uses a slot reserved for live tracks, and GET /v1/jobs/{id}/live streams the track while it downloads. Creating a live job for a track the key already has open promotes that job instead of starting a second download."
           },
           "max_retries": {
             "type": "integer",
