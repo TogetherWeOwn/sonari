@@ -103,7 +103,7 @@ class Target:
                 raise Unavailable("invalid_test_site")
             site = match[1]
             return cls(test_hostname, f"{site}-api", f"{site}-jobs", f"{site}-jobs-dead", None,
-                       (f"{site}-jobs-copy", f"{site}-jobs-live"))
+                       (f"{site}-jobs-copy", f"{site}-jobs-live", f"{site}-jobs-live-2"))
 
         if not zone or not re.fullmatch(r"[a-f0-9]{32}", zone):
             raise Unavailable("invalid_zone_id")
@@ -114,7 +114,7 @@ class Target:
         if not route["custom_domain"] or config["workers_dev"]:
             raise Unavailable("invalid_production_route")
         return cls(route["pattern"], config["name"], consumer["queue"], consumer["dead_letter_queue"], zone,
-                   tuple(producers[name] for name in ("JOBS_COPY", "JOBS_LIVE") if name in producers))
+                   tuple(producers[name] for name in ("JOBS_COPY", "JOBS_LIVE", "JOBS_LIVE_2") if name in producers))
 
 
 class Collector:

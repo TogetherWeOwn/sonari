@@ -52,13 +52,15 @@ def worker_config(stage, key=None):
             site = config["name"].removesuffix("-api")
             config["r2_buckets"][0]["bucket_name"] = f"{site}-downloads"
             for producer in config["queues"]["producers"]:
-                suffix = {"JOBS": "jobs", "JOBS_COPY": "jobs-copy", "JOBS_LIVE": "jobs-live"}[
+                suffix = {"JOBS": "jobs", "JOBS_COPY": "jobs-copy", "JOBS_LIVE": "jobs-live",
+                          "JOBS_LIVE_2": "jobs-live-2"}[
                     producer["binding"]
                 ]
                 producer["queue"] = f"{site}-{suffix}"
             for consumer in config["queues"]["consumers"]:
                 suffix = (
                     "jobs-copy" if consumer["queue"].endswith("-copy")
+                    else "jobs-live-2" if consumer["queue"].endswith("-live-2")
                     else "jobs-live" if consumer["queue"].endswith("-live")
                     else "jobs"
                 )

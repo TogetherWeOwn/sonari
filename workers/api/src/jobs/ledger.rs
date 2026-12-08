@@ -105,6 +105,10 @@ pub(crate) enum Command {
         /// SHA-256 (hex) of the reading credential; `None` for internal reads.
         key_sha256: Option<String>,
     },
+    /// The live queue lane of an open job.
+    Lane {
+        id: String,
+    },
     /// A job plus the tracks queued ahead of it on the account-wide transfer queue.
     Status {
         id: String,
@@ -445,6 +449,7 @@ impl DurableObject for JobLedger {
                     .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
                 Response::from_json(&job)
             }
+            Command::Lane { id } => Response::from_json(&meta(&storage).await?.lane(&id)),
             Command::Status { id, key_sha256 } => {
                 let placed = match load(&storage, &id)
                     .await?
@@ -980,7 +985,14 @@ impl JobLedger {
             arm(storage, now).await?;
         }
         if !tasks.is_empty() {
-            let sent = super::send(&self.env, &tasks).await.is_ok();
+            let lanes = tasks
+                .iter()
+                .filter_map(|task| match task {
+                    Task::Live { job, .. } => Some((job.clone(), meta.lane(job))),
+                    _ => None,
+                })
+                .collect();
+            let sent = super::send_in(&self.env, &tasks, &lanes).await.is_ok();
             console_log!(
                 "{}",
                 json!({"event": "job_reconcile", "messages": tasks.len(), "sent": sent})

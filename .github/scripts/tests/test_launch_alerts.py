@@ -115,11 +115,12 @@ class LaunchAlertTest(unittest.TestCase):
         config = tomllib.loads(Path("workers/api/wrangler.toml").read_text())
         target = check.Target.from_config(config, "1" * 32, None)
         self.assertEqual((target.queue, target.front_queues),
-                         ("catalog-api-jobs", ("catalog-api-jobs-copy", "catalog-api-jobs-live")))
+                         ("catalog-api-jobs", ("catalog-api-jobs-copy", "catalog-api-jobs-live", "catalog-api-jobs-live-2")))
         self.assertEqual(target.dead_letter_queue, "catalog-api-jobs-dead")
         site = check.Target.from_config(
             {"env": {"test-site": {"name": "ts-sonari"}}}, None, "ts-sonari-pr1-api.example.workers.dev")
-        self.assertEqual(site.front_queues, ("ts-sonari-pr1-jobs-copy", "ts-sonari-pr1-jobs-live"))
+        self.assertEqual(site.front_queues, ("ts-sonari-pr1-jobs-copy", "ts-sonari-pr1-jobs-live",
+                                             "ts-sonari-pr1-jobs-live-2"))
 
     def test_blocker_opens_on_breach_only_and_closes_on_confirmed_recovery(self):
         with TemporaryDirectory() as directory:
