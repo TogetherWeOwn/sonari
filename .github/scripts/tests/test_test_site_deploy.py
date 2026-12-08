@@ -114,6 +114,11 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["queues"]["consumers"][2]["queue"], f"{prefix}-jobs-live")
             self.assertEqual(config["queues"]["consumers"][2]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertEqual(config["queues"]["consumers"][2]["max_concurrency"], 1)
+            # The second live lane is a queue of its own on the site too.
+            self.assertEqual(config["queues"]["producers"][3]["binding"], "JOBS_LIVE_2")
+            self.assertEqual(config["queues"]["producers"][3]["queue"], f"{prefix}-jobs-live-2")
+            self.assertEqual(config["queues"]["consumers"][3]["queue"], f"{prefix}-jobs-live-2")
+            self.assertEqual(config["queues"]["consumers"][3]["max_concurrency"], 1)
             self.assertEqual(config["vars"]["QOBUZ_MAX_CONCURRENCY"], "1")
             self.assertEqual(config["vars"]["DEPLOY_COMMIT"], "a" * 40)
 
@@ -139,6 +144,7 @@ class TestSiteDeploy(unittest.TestCase):
         name = config["queues"]["consumers"][0]["queue"]
         copy = config["queues"]["consumers"][1]
         live = config["queues"]["consumers"][2]
+        live_2 = config["queues"]["consumers"][3]
         binding = {"type": "plain_text", "name": "QOBUZ_MAX_CONCURRENCY", "text": "1"}
         queue = {"queue_id": "id", "queue_name": name}
         reader = {
@@ -154,12 +160,18 @@ class TestSiteDeploy(unittest.TestCase):
             "type": "worker", "script_name": config["name"],
             "settings": {"max_concurrency": live["max_concurrency"]},
         }
+        live_2_queue = {"queue_id": "live2", "queue_name": live_2["queue"]}
+        live_2_reader = {
+            "type": "worker", "script_name": config["name"],
+            "settings": {"max_concurrency": live_2["max_concurrency"]},
+        }
         cf = cloudflare.return_value
-        cf.get_all.return_value = [queue, copy_queue, live_queue]
+        cf.get_all.return_value = [queue, copy_queue, live_queue, live_2_queue]
         cf.read.side_effect = lambda path: (
             {**queue, "consumers": [reader]} if path == "queues/id"
             else {**copy_queue, "consumers": [copy_reader]} if path == "queues/copy"
             else {**live_queue, "consumers": [live_reader]} if path == "queues/live"
+            else {**live_2_queue, "consumers": [live_2_reader]} if path == "queues/live2"
             else {"bindings": [binding]}
         )
         deploy.verify_transfer_concurrency(config)

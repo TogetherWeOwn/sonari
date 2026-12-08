@@ -17,6 +17,9 @@ const TRANSFER_INTERVAL_MS: u64 = 2_000;
 const LIVE_HOLD_MS: u64 = 3_000;
 /// Transfers live tracks may run at once, in addition to the background cap.
 const LIVE_TRANSFERS: usize = 2;
+/// Live queues, one transfer consumer each: the platform adds a second consumer to one queue
+/// too slowly for a live track to wait on it.
+pub const LIVE_LANES: u8 = LIVE_TRANSFERS as u8;
 pub const MAX_RETRY_AFTER_SECONDS: u32 = 300;
 pub const SESSION_CONFLICT_CODE: &str = "session_conflict";
 /// The Worker could not reach this ledger mid-track, for example while a deploy restarts it.
@@ -660,6 +663,10 @@ pub struct ActiveJob {
     /// Live jobs have their own limit and do not count toward the key's job cap.
     #[serde(default)]
     pub live: bool,
+    /// The live queue that carries this job's track. Each lane has its own consumer, so two
+    /// live tracks in different lanes transfer at once.
+    #[serde(default)]
+    pub lane: u8,
 }
 
 /// Cross-job state: active jobs per key, account-wide transfer leases and pending callbacks.
@@ -815,6 +822,7 @@ impl Meta {
         if in_flight >= cap {
             return Admission::Busy { in_flight };
         }
+        let lane = if live { self.free_lane(now) } else { 0 };
         self.active
             .entry(job.key.clone())
             .or_default()
@@ -822,8 +830,36 @@ impl Meta {
                 id: job.id.clone(),
                 since: now,
                 live,
+                lane,
             });
         Admission::Admitted
+    }
+
+    /// The live lane with the fewest open live jobs, across every key: queue consumers are
+    /// account-wide.
+    fn free_lane(&self, now: u64) -> u8 {
+        (0..LIVE_LANES)
+            .min_by_key(|&lane| {
+                self.active
+                    .values()
+                    .flatten()
+                    .filter(|open| {
+                        open.live
+                            && open.lane == lane
+                            && now.saturating_sub(open.since) < STALE_JOB_MS
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// The live lane of an open job; 0 for any other.
+    pub fn lane(&self, id: &str) -> u8 {
+        self.active
+            .values()
+            .flatten()
+            .find(|open| open.id == id)
+            .map_or(0, |open| open.lane)
     }
 
     /// Make an open track job live: it leaves the key's job cap and takes a live place.
@@ -836,9 +872,11 @@ impl Meta {
         }
         job.priority = Priority::Live;
         job.touched_at = now;
+        let lane = self.free_lane(now);
         for open in self.active.values_mut().flatten() {
             if open.id == job.id {
                 open.live = true;
+                open.lane = lane;
             }
         }
         Promotion::Promoted
@@ -2614,6 +2652,22 @@ mod tests {
         );
         assert_eq!(meta.admit(&job("n", 1, false), 1, 0), Admission::Admitted);
         assert_eq!(meta.jobs_in_flight("owner", 0), 1);
+    }
+
+    #[test]
+    fn open_live_jobs_spread_over_the_lanes_and_a_finished_one_frees_its_lane() {
+        let mut meta = Meta::default();
+        for id in ["a", "b"] {
+            meta.admit(&live_job(id), 1, 0);
+        }
+        assert_eq!((meta.lane("a"), meta.lane("b")), (0, 1));
+        meta.active
+            .values_mut()
+            .for_each(|open| open.retain(|open| open.id != "a"));
+        meta.admit(&live_job("c"), 1, 0);
+        assert_eq!(meta.lane("c"), 0);
+        meta.admit(&job("n", 1, false), 1, 0);
+        assert_eq!(meta.lane("n"), 0);
     }
 
     #[test]

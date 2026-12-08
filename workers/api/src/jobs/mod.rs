@@ -22,7 +22,7 @@ use catalog_core::jobs::{
 use catalog_core::resolve::Kind;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use worker::{
     console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch, Object,
     Range, Request, Response, ResponseBody, Url,
@@ -246,17 +246,49 @@ fn accepted(job: &Job) -> Result<Response, ApiError> {
 /// copy queue, which never waits on a transfer; its consumer hands tracks that need a transfer to
 /// the main queue. Without that queue (or when it rejects the batch) everything uses the main one.
 pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
+    let mut lanes = BTreeMap::new();
+    for task in tasks {
+        if let Task::Live { job, .. } = task {
+            if !lanes.contains_key(job) {
+                let lane: Result<u8, _> =
+                    ledger::call(env, &Command::Lane { id: job.clone() }).await;
+                lanes.insert(job.clone(), lane.unwrap_or(0));
+            }
+        }
+    }
+    send_in(env, tasks, &lanes).await
+}
+
+/// [`send`] with the live lane of each live job already known. The ledger itself sends this way,
+/// because it cannot call itself.
+pub(crate) async fn send_in(
+    env: &Env,
+    tasks: &[Task],
+    lanes: &BTreeMap<String, u8>,
+) -> worker::Result<()> {
     let (live, rest): (Vec<Task>, Vec<Task>) = tasks
         .iter()
         .cloned()
         .partition(|task| matches!(task, Task::Live { .. }));
-    // Live tracks go straight to their own queue, which sees no other work. Without it, they
-    // use the main queue, which still gives them the live transfer slot.
-    let (Ok(sent_live) | Err(sent_live)) = send_to(env, LIVE_QUEUE, &live).await;
+    // Live tracks go straight to their lane's queue, which sees no other work. Without it, they
+    // use the main queue, which still gives them a live transfer slot.
+    let mut by_lane = vec![Vec::new(); LIVE_QUEUES.len()];
+    for task in live {
+        let lane = match &task {
+            Task::Live { job, .. } => lanes.get(job).copied().unwrap_or(0),
+            _ => 0,
+        };
+        by_lane[usize::from(lane).min(LIVE_QUEUES.len() - 1)].push(task);
+    }
+    let mut unsent = Vec::new();
+    for (binding, tasks) in LIVE_QUEUES.iter().zip(by_lane) {
+        let (Ok(sent) | Err(sent)) = send_to(env, binding, &tasks).await;
+        unsent.extend(tasks.into_iter().skip(sent));
+    }
     let (light, mut main): (Vec<Task>, Vec<Task>) = rest
         .into_iter()
         .partition(|task| matches!(task, Task::Track { .. } | Task::Assets { .. }));
-    main.extend(live.into_iter().skip(sent_live));
+    main.extend(unsent);
     let routed: Vec<Task> = light
         .iter()
         .map(|task| match task {
@@ -295,7 +327,8 @@ pub(crate) async fn send_to_copies(env: &Env, task: Task) -> worker::Result<()> 
 
 const QUEUE: &str = "JOBS";
 const COPY_QUEUE: &str = "JOBS_COPY";
-const LIVE_QUEUE: &str = "JOBS_LIVE";
+/// One queue per live lane, in lane order.
+const LIVE_QUEUES: [&str; 2] = ["JOBS_LIVE", "JOBS_LIVE_2"];
 
 /// Send in batches of at most 100. A failed batch stops the send: the result is the count of tasks
 /// accepted so far when it fails, so a caller can resend only the rest.
