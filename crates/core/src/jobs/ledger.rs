@@ -16,7 +16,7 @@ const TRANSFER_INTERVAL_MS: u64 = 2_000;
 /// the next start for this long.
 const LIVE_HOLD_MS: u64 = 3_000;
 /// Transfers live tracks may run at once, in addition to the background cap.
-const LIVE_TRANSFERS: usize = 1;
+const LIVE_TRANSFERS: usize = 2;
 pub const MAX_RETRY_AFTER_SECONDS: u32 = 300;
 pub const SESSION_CONFLICT_CODE: &str = "session_conflict";
 /// The Worker could not reach this ledger mid-track, for example while a deploy restarts it.
@@ -2593,18 +2593,24 @@ mod tests {
         assert_eq!(meta.acquire(&mut background, 1, 1, 4_000), Acquire::Wait);
         let mut second = live_job("second");
         second.tracks[0].track_id = "98".into();
-        assert_eq!(meta.acquire(&mut second, 0, 1, 4_000), Acquire::Wait);
+        assert!(matches!(
+            meta.acquire(&mut second, 0, 1, 6_000),
+            Acquire::Go { .. }
+        ));
+        let mut third = live_job("third");
+        third.tracks[0].track_id = "97".into();
+        assert_eq!(meta.acquire(&mut third, 0, 1, 8_000), Acquire::Wait);
     }
 
     #[test]
     fn live_jobs_have_their_own_limit_and_do_not_use_the_job_cap() {
         let mut meta = Meta::default();
-        for id in ["a", "b"] {
+        for id in ["a", "b", "c", "d"] {
             assert_eq!(meta.admit(&live_job(id), 1, 0), Admission::Admitted);
         }
         assert_eq!(
-            meta.admit(&live_job("c"), 1, 0),
-            Admission::Busy { in_flight: 2 }
+            meta.admit(&live_job("e"), 1, 0),
+            Admission::Busy { in_flight: 4 }
         );
         assert_eq!(meta.admit(&job("n", 1, false), 1, 0), Admission::Admitted);
         assert_eq!(meta.jobs_in_flight("owner", 0), 1);
@@ -2622,7 +2628,7 @@ mod tests {
             meta.admit(&job("next", 1, false), 1, 5),
             Admission::Admitted
         );
-        for id in ["a", "b"] {
+        for id in ["a", "b", "c", "d"] {
             meta.admit(&live_job(id), 1, 5);
         }
         let mut late = job("late", 1, false);

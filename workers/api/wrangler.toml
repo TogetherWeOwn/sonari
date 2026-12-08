@@ -72,8 +72,9 @@ max_retries = 100
 max_concurrency = 3
 dead_letter_queue = "catalog-api-jobs-dead"
 
-# Live tracks enter here and skip the copy queue. One message at a time keeps a live transfer
-# from waiting behind another live track, and the ledger gives it a slot of its own.
+# Live tracks enter here and skip the copy queue. The ledger gives live tracks two transfer
+# slots of their own, so two consumers run one message each and a live track never waits for
+# the transfer of the one before it.
 [[queues.producers]]
 binding = "JOBS_LIVE"
 queue = "catalog-api-jobs-live"
@@ -83,7 +84,7 @@ queue = "catalog-api-jobs-live"
 max_batch_size = 1
 max_batch_timeout = 0
 max_retries = 100
-max_concurrency = 1
+max_concurrency = 2
 dead_letter_queue = "catalog-api-jobs-dead"
 
 [[durable_objects.bindings]]
@@ -158,7 +159,7 @@ queue = "catalog-api-jobs-staging-live"
 max_batch_size = 1
 max_batch_timeout = 0
 max_retries = 100
-max_concurrency = 1
+max_concurrency = 2
 dead_letter_queue = "catalog-api-jobs-staging-dead"
 
 [[env.staging.durable_objects.bindings]]

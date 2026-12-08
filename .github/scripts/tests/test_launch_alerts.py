@@ -18,13 +18,13 @@ class LaunchAlertTest(unittest.TestCase):
     def test_inclusive_thresholds(self):
         metrics = {
             "http_5xx": 3, "http_5xx_rate": 0.05, "dead_letter_depth": 1,
-            "oldest_queued_seconds": 600, "per_key_429": {"caller": 20},
+            "oldest_queued_seconds": 600, "per_key_429": {"caller": 20}, "session_expired": 1,
         }
         self.assertEqual(check.evaluate(metrics), [
-            "http_5xx_rate", "dead_letter_depth", "oldest_queued_seconds", "per_key_429",
+            "http_5xx_rate", "dead_letter_depth", "oldest_queued_seconds", "session_expired", "per_key_429",
         ])
         metrics.update(http_5xx=2, dead_letter_depth=0, oldest_queued_seconds=599,
-                       per_key_429={"caller": 19, "other": 19})
+                       per_key_429={"caller": 19, "other": 19}, session_expired=0)
         self.assertEqual(check.evaluate(metrics), [])
 
     def test_empty_telemetry_and_unavailable_metrics_have_distinct_status(self):
@@ -34,6 +34,7 @@ class LaunchAlertTest(unittest.TestCase):
         collector.request_log_count.return_value = 0
         collector.dead_letter_depth.return_value = 0
         collector.queue_age.return_value = 0
+        collector.session_rejections.return_value = 0
         quiet = check.collect(collector, self.now, "1" * 40)
         self.assertTrue(quiet["ok"])
         self.assertIsNone(quiet["metrics"]["http_5xx_rate"])
@@ -77,7 +78,7 @@ class LaunchAlertTest(unittest.TestCase):
         self.assertGreaterEqual(collector.queue_age(), 600)
 
     def test_backlog_age_is_the_older_of_the_copy_and_transfer_queues(self):
-        target = check.Target("catalog.example.com", "catalog", "jobs", "jobs-dead", "1" * 32, "jobs-copy")
+        target = check.Target("catalog.example.com", "catalog", "jobs", "jobs-dead", "1" * 32, ("jobs-copy",))
         collector = check.Collector("account", target, None, None, self.now, self.now)
         ten_minutes_ago = datetime.now(timezone.utc) - timedelta(minutes=10)
         waiting = {"backlog_count": 1, "oldest_message_timestamp_ms": int(ten_minutes_ago.timestamp() * 1000)}
@@ -85,16 +86,40 @@ class LaunchAlertTest(unittest.TestCase):
         collector.queue_metrics = Mock(side_effect=lambda name: waiting if name == "jobs-copy" else empty)
         self.assertGreaterEqual(collector.queue_age(), 600)
 
+    def test_backlog_age_includes_the_live_queue(self):
+        target = check.Target("catalog.example.com", "catalog", "jobs", "jobs-dead", "1" * 32,
+                              ("jobs-copy", "jobs-live"))
+        collector = check.Collector("account", target, None, None, self.now, self.now)
+        ten_minutes_ago = datetime.now(timezone.utc) - timedelta(minutes=10)
+        waiting = {"backlog_count": 1, "oldest_message_timestamp_ms": int(ten_minutes_ago.timestamp() * 1000)}
+        empty = {"backlog_count": 0, "oldest_message_timestamp_ms": 0}
+        collector.queue_metrics = Mock(side_effect=lambda name: waiting if name == "jobs-live" else empty)
+        self.assertGreaterEqual(collector.queue_age(), 600)
+
+    def test_a_rejected_store_sign_in_is_counted_from_error_logs(self):
+        response = {"result": {
+            "run": {"status": "COMPLETED"},
+            "calculations": [{"calculation": "count", "aggregates": [{"groups": [], "value": 2}]}],
+        }}
+        logs = Mock(return_value=response)
+        collector = check.Collector("account", self.target, None, logs, self.now, self.now)
+        self.assertEqual(collector.session_rejections(), 2)
+        _, body = logs.call_args.args
+        self.assertEqual(body["parameters"]["filters"][1]["value"], "session_expired")
+        response["result"]["calculations"][0]["aggregates"] = []
+        self.assertEqual(collector.session_rejections(), 0)
+
     def test_targets_follow_the_transfer_queue_and_add_the_copy_queue(self):
         import tomllib
         from pathlib import Path
         config = tomllib.loads(Path("workers/api/wrangler.toml").read_text())
         target = check.Target.from_config(config, "1" * 32, None)
-        self.assertEqual((target.queue, target.copy_queue), ("catalog-api-jobs", "catalog-api-jobs-copy"))
+        self.assertEqual((target.queue, target.front_queues),
+                         ("catalog-api-jobs", ("catalog-api-jobs-copy", "catalog-api-jobs-live")))
         self.assertEqual(target.dead_letter_queue, "catalog-api-jobs-dead")
         site = check.Target.from_config(
             {"env": {"test-site": {"name": "ts-sonari"}}}, None, "ts-sonari-pr1-api.example.workers.dev")
-        self.assertEqual(site.copy_queue, "ts-sonari-pr1-jobs-copy")
+        self.assertEqual(site.front_queues, ("ts-sonari-pr1-jobs-copy", "ts-sonari-pr1-jobs-live"))
 
     def test_blocker_opens_on_breach_only_and_closes_on_confirmed_recovery(self):
         with TemporaryDirectory() as directory:

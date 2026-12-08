@@ -23,6 +23,7 @@ THRESHOLDS = {
     "http_5xx_rate": 0.05,
     "dead_letter_depth": 1,
     "oldest_queued_seconds": 600,
+    "session_expired": 1,
     "per_key_429": 20,
 }
 STATUS_QUERY = """query($zone: String!, $host: String!, $start: Time!, $end: Time!) {
@@ -90,7 +91,7 @@ class Target:
     queue: str
     dead_letter_queue: str
     zone: str | None
-    copy_queue: str | None = None
+    front_queues: tuple[str, ...] = ()
 
     @classmethod
     def from_config(cls, config, zone, test_hostname):
@@ -102,18 +103,18 @@ class Target:
                 raise Unavailable("invalid_test_site")
             site = match[1]
             return cls(test_hostname, f"{site}-api", f"{site}-jobs", f"{site}-jobs-dead", None,
-                       f"{site}-jobs-copy")
+                       (f"{site}-jobs-copy", f"{site}-jobs-live"))
 
         if not zone or not re.fullmatch(r"[a-f0-9]{32}", zone):
             raise Unavailable("invalid_zone_id")
         route, = config["routes"]
-        # The transfer queue and the copy queue in front of it share one dead letter queue.
+        # The transfer queue and the copy and live queues in front of it share one dead letter queue.
         producers = {p["binding"]: p["queue"] for p in config["queues"]["producers"]}
         consumer, = (c for c in config["queues"]["consumers"] if c["queue"] == producers["JOBS"])
         if not route["custom_domain"] or config["workers_dev"]:
             raise Unavailable("invalid_production_route")
         return cls(route["pattern"], config["name"], consumer["queue"], consumer["dead_letter_queue"], zone,
-                   producers.get("JOBS_COPY"))
+                   tuple(producers[name] for name in ("JOBS_COPY", "JOBS_LIVE") if name in producers))
 
 
 class Collector:
@@ -146,9 +147,8 @@ class Collector:
         return self.analytics(f"{self.prefix}/queues/{queue_id}/metrics")["result"]
 
     def queue_age(self):
-        """The oldest wait in either queue: jobs enter the copy queue before the transfer queue."""
-        return max(self.single_queue_age(name)
-                   for name in (self.target.queue, self.target.copy_queue) if name)
+        """The oldest wait in any queue: tracks enter the copy or live queue before the transfer queue."""
+        return max(self.single_queue_age(name) for name in (self.target.queue, *self.target.front_queues))
 
     def single_queue_age(self, name):
         metrics = self.queue_metrics(name)
@@ -188,6 +188,11 @@ class Collector:
                 or len(rows) >= GROUP_LIMIT):
             raise Unavailable("incomplete_log_aggregation")
         return rows
+
+    def session_rejections(self):
+        """Logs where the store rejected the owner sign-in: the hourly keep-alive, a request or a track."""
+        rows = self.log_counts([{"key": "error", "type": "string", "operation": "eq", "value": "session_expired"}])
+        return count(rows[0]["value"]) if rows else 0
 
     def request_log_count(self):
         rows = self.log_counts([{"key": "status", "type": "number", "operation": "exists"}])
@@ -237,6 +242,7 @@ def collect(collector, started, version):
         "dead_letter_depth": collector.dead_letter_depth,
         "oldest_queued_seconds": collector.queue_age,
         "per_key_429": collector.per_key_429,
+        "session_expired": collector.session_rejections,
     }
     if collector.target.zone:
         readers["request_logs"] = collector.request_log_count
@@ -277,7 +283,7 @@ def evaluate(metrics):
     if (rate is not None and rate >= THRESHOLDS["http_5xx_rate"]
             and metrics["http_5xx"] >= THRESHOLDS["http_5xx_min_count"]):
         breaches.append("http_5xx_rate")
-    for name in ("dead_letter_depth", "oldest_queued_seconds"):
+    for name in ("dead_letter_depth", "oldest_queued_seconds", "session_expired"):
         if metrics[name] is not None and metrics[name] >= THRESHOLDS[name]:
             breaches.append(name)
     if any(n >= THRESHOLDS["per_key_429"] for n in (metrics["per_key_429"] or {}).values()):
