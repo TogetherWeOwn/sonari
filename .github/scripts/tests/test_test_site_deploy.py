@@ -311,6 +311,23 @@ class TestSiteDeploy(unittest.TestCase):
         write.assert_called_once_with("POST", "/accounts/account/queues", {"queue_name": dead_letter})
 
     @patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "account"})
+    @patch.object(deploy, "cloudflare_write")
+    @patch.object(deploy, "cloudflare")
+    def test_provision_refuses_a_download_bucket_anyone_can_reach(self, cloudflare, write):
+        private = {"managed": {"enabled": False}, "custom": {"domains": []}}
+        for reachable, error in (({}, None),
+                                 ({"managed": {"enabled": True}}, "public r2.dev access"),
+                                 ({"custom": {"domains": [{"domain": "files.example"}]}}, "custom domain")):
+            with self.subTest(error=error):
+                answers = {"lifecycle": deploy.LIFECYCLE, **private, **reachable}
+                cloudflare.side_effect = lambda path, **_: answers.get(path.rsplit("/", 1)[1], {})
+                if error is None:
+                    deploy.provision({"r2_buckets": [{"bucket_name": "downloads"}]})
+                    continue
+                with self.assertRaisesRegex(SystemExit, error):
+                    deploy.provision({"r2_buckets": [{"bucket_name": "downloads"}]})
+
+    @patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "account"})
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "cloudflare_write")
     @patch.object(deploy, "cloudflare")
