@@ -1,6 +1,6 @@
 use catalog_core::catalog::tags::{cover_urls, track_tags};
 use catalog_core::catalog::upstream::{Album, Track};
-use catalog_core::jobs::SourceVersion;
+use catalog_core::jobs::{SourceVersion, LEASE_MS};
 use catalog_core::resolve::Kind;
 use catalog_core::tagger::{Format, Picture, Tagger, Tags, MAX_PICTURE_BYTES};
 use futures_util::{future, stream, Stream, StreamExt};
@@ -19,6 +19,10 @@ use crate::{now_ms, track_file, upstream, upstream_body, ApiError, RequestLog};
 
 const FILE_HEADERS_TIMEOUT_MS: u64 = 30_000;
 const FILE_TIMEOUT_MS: u32 = 600_000;
+const _: () = assert!(
+    (FILE_TIMEOUT_MS as u64) < LEASE_MS,
+    "a file fetch must end before the account transfer lease it holds expires"
+);
 
 pub(crate) async fn route(
     env: &Env,
