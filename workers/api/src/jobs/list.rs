@@ -247,7 +247,7 @@ pub(super) async fn visit_jobs(
             let job = serde_wasm_bindgen::from_value(records.get(&key))
                 .map_err(|_| Error::RustError("invalid job ledger record".to_owned()))?;
             visit(job)?;
-            // start is inclusive.
+            // start is inclusive, so a trailing byte moves past this key.
             start = format!(
                 "{}!",
                 key.as_string()
