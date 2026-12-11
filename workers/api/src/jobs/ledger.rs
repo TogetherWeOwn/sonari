@@ -79,6 +79,28 @@ pub(crate) struct UsageReport {
     pub snapshots: Vec<UsageSnapshot>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(from = "Option<String>", into = "Option<String>")]
+pub(crate) enum ReadAs {
+    Key(String),
+    Internal,
+}
+
+impl From<Option<String>> for ReadAs {
+    fn from(key: Option<String>) -> Self {
+        key.map_or(Self::Internal, Self::Key)
+    }
+}
+
+impl From<ReadAs> for Option<String> {
+    fn from(read: ReadAs) -> Self {
+        match read {
+            ReadAs::Key(key) => Some(key),
+            ReadAs::Internal => None,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Command {
@@ -94,10 +116,7 @@ pub(crate) enum Command {
     },
     Get {
         id: String,
-        key_sha256: String,
-    },
-    Load {
-        id: String,
+        key_sha256: ReadAs,
     },
     Lane {
         id: String,
@@ -483,12 +502,12 @@ impl DurableObject for JobLedger {
                 )
             }
             Command::Get { id, key_sha256 } => {
-                let job = load(&storage, &id)
-                    .await?
-                    .filter(|job| job.owned_by(&key_sha256));
+                let job = load(&storage, &id).await?.filter(|job| match &key_sha256 {
+                    ReadAs::Key(key) => job.owned_by(key),
+                    ReadAs::Internal => true,
+                });
                 Response::from_json(&job)
             }
-            Command::Load { id } => Response::from_json(&load(&storage, &id).await?),
             Command::Lane { id } => Response::from_json(&meta(&storage).await?.lane(&id)),
             Command::Status { id, key_sha256 } => {
                 let placed = match load(&storage, &id)
@@ -1257,6 +1276,54 @@ mod tests {
         assert!(!needs_alarm(Some(1_000_000 + ALARM_MS as i64), now));
         assert!(needs_alarm(Some(2 * 1_000_000 + ALARM_MS as i64), now));
         assert_eq!(ALARM_DELAY.as_millis(), u128::from(ALARM_MS));
+    }
+
+    #[test]
+    fn job_reads_keep_the_wire_shape_of_the_previous_release() {
+        let read = |key_sha256| {
+            serde_json::to_value(Command::Get {
+                id: "job".into(),
+                key_sha256,
+            })
+            .unwrap()
+        };
+        let by_key = json!({"op": "get", "id": "job", "key_sha256": "hash"});
+        let internal = json!({"op": "get", "id": "job", "key_sha256": null});
+        let mixed = "the other release parses this read during a deploy or rollback";
+        assert_eq!(read(ReadAs::Key("hash".into())), by_key, "{mixed}");
+        assert_eq!(read(ReadAs::Internal), internal, "{mixed}");
+        let parsed = |value| match serde_json::from_value(value) {
+            Ok(Command::Get { key_sha256, .. }) => Option::<String>::from(key_sha256),
+            _ => panic!("{mixed}"),
+        };
+        assert_eq!(parsed(by_key), Some("hash".into()));
+        assert_eq!(parsed(internal), None);
+    }
+
+    #[test]
+    fn only_queue_work_and_the_canary_read_a_job_without_a_key() {
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let allowed = ["jobs/consumer.rs", "jobs/ledger.rs", "canary.rs"]
+                    .iter()
+                    .any(|file| path.ends_with(file));
+                let source = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    allowed || !source.contains(concat!("ReadAs::", "Internal")),
+                    "{}: a read for a caller must name the caller's key, so the ledger checks it owns the job",
+                    path.display()
+                );
+            }
+        }
     }
 
     fn body<'a>(source: &'a str, header: &str) -> &'a str {

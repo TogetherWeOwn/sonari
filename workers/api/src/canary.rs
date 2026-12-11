@@ -9,7 +9,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::{console_error, console_log, Env, Method, Request, RequestInit, Response, Url};
 
-use crate::jobs::{self, ledger::Command};
+use crate::jobs::{
+    self,
+    ledger::{Command, ReadAs},
+};
 use crate::routes::{Access, Route};
 use crate::{authenticate, health, normalize_catalog, now_ms, random_id, ApiError, Caller};
 
@@ -230,8 +233,9 @@ fn fixture_search() -> Result<(), ApiError> {
 async fn probe_job(env: &Env) -> Result<(), ApiError> {
     let job: Option<Job> = jobs::ledger::call(
         env,
-        &Command::Load {
+        &Command::Get {
             id: JOB_ID.to_owned(),
+            key_sha256: ReadAs::Internal,
         },
     )
     .await?;

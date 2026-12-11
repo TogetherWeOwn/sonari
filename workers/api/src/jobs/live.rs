@@ -223,7 +223,7 @@ impl Reader {
             &self.env,
             &Command::Get {
                 id: self.job.id.clone(),
-                key_sha256: self.key_sha256.clone(),
+                key_sha256: ledger::ReadAs::Key(self.key_sha256.clone()),
             },
         )
         .await?;
