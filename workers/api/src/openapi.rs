@@ -180,6 +180,73 @@ mod tests {
     }
 
     #[test]
+    fn job_contract_unions_match_the_openapi_enums() {
+        let spec = document("Example").unwrap();
+        let typescript = include_str!("../job-contract.ts");
+        let unions: [(&str, &[&str]); 5] = [
+            (
+                "JobQuality",
+                &[
+                    "JobSummary/properties/quality",
+                    "JobRequest/properties/quality/anyOf/0",
+                    "JobRequest/properties/quality/anyOf/1",
+                ],
+            ),
+            (
+                "JobStatus",
+                &["JobSummary/properties/status", "JobFiles/properties/status"],
+            ),
+            (
+                "JobKind",
+                &["JobSummary/properties/type", "JobRequest/properties/type"],
+            ),
+            (
+                "JobPriority",
+                &[
+                    "JobSummary/properties/priority",
+                    "JobRequest/properties/priority/anyOf/0",
+                ],
+            ),
+            (
+                "TaskStatus",
+                &[
+                    "Job/allOf/1/properties/tracks/items/properties/status",
+                    "Job/allOf/1/properties/assets/items/properties/status",
+                ],
+            ),
+        ];
+        for (name, pointers) in unions {
+            let (_, union) = typescript
+                .split_once(&format!("type {name} = "))
+                .unwrap_or_else(|| panic!("job-contract.ts has no type {name}"));
+            let union: BTreeSet<_> = union
+                .lines()
+                .next()
+                .unwrap()
+                .split('|')
+                .map(|value| value.trim().trim_matches('\'').to_owned())
+                .collect();
+            for pointer in pointers {
+                let published: BTreeSet<_> = spec
+                    .pointer(&format!("/components/schemas/{pointer}/enum"))
+                    .and_then(Value::as_array)
+                    .unwrap_or_else(|| panic!("openapi.json has no enum at {pointer}"))
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map_or_else(|| value.to_string(), str::to_owned)
+                    })
+                    .collect();
+                assert_eq!(
+                    union, published,
+                    "job-contract.ts {name} and openapi.json {pointer} must change together"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn every_worker_error_matches_the_openapi_contract() {
         let spec = document("Example").unwrap();
         let catalog = spec["x-error-codes"].as_object().unwrap();
