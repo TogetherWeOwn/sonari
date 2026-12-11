@@ -10,7 +10,7 @@ use crate::{cost, now_ms, session, upstream, ApiError, CatalogResponse};
 
 const ATTEMPTS: u32 = 3;
 const ATTEMPT_TIMEOUT_MS: u32 = 2_000;
-const MAX_INLINE_COOLDOWN_MS: u64 = 5_000;
+const MAX_INLINE_COOLDOWN_MS: u64 = upstream::DEFAULT_COOLDOWN_SECONDS as u64 * 1_000;
 const FAILURES_TO_OPEN: u8 = 3;
 const OPEN_MS: u64 = 15_000;
 
@@ -99,9 +99,11 @@ impl Failure {
     fn response(self) -> ApiError {
         match self {
             Self::RateLimited(seconds) => ApiError::UPSTREAM_RATE_LIMITED.with_retry_after(seconds),
-            Self::Unavailable(seconds) => {
-                ApiError::UPSTREAM_UNAVAILABLE.with_retry_after(seconds.unwrap_or(5).max(1))
-            }
+            Self::Unavailable(seconds) => ApiError::UPSTREAM_UNAVAILABLE.with_retry_after(
+                seconds
+                    .unwrap_or(upstream::DEFAULT_COOLDOWN_SECONDS.into())
+                    .max(1),
+            ),
             Self::Timeout => ApiError::UPSTREAM_CATALOG_TIMEOUT.with_retry_after(5),
         }
     }

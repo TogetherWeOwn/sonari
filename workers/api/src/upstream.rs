@@ -63,9 +63,11 @@ pub(crate) async fn observe(env: &Env, response: &Response) -> Result<(), ApiErr
     Err(error.with_retry_after(seconds))
 }
 
+pub(crate) const DEFAULT_COOLDOWN_SECONDS: u32 = 5;
+
 pub(crate) async fn record_cooldown(env: &Env, headers: &Headers) -> Result<u64, ApiError> {
     let seconds = retry_hint(headers)
-        .unwrap_or(5)
+        .unwrap_or(DEFAULT_COOLDOWN_SECONDS)
         .clamp(1, MAX_RETRY_AFTER_SECONDS);
     ledger::call::<u64>(
         env,
