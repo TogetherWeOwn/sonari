@@ -356,11 +356,11 @@ class P(unittest.TestCase):
                     return 200, {"result": {"buckets": [{"name": "b2"}]}, "result_info": {}}
                 return 200, {"result": {"buckets": [{"name": "b1"}]}, "result_info": {"cursor": "c1"}}
             n = int(url.split("page=")[1].split("&")[0])
-            if "d1" in url:
+            if "queues" in url:
                 return 200, {"result": [{"name": f"d{i}"} for i in range((n-1)*100, min(n*100, 150))], "result_info": {"total_count": 150}}
             return 200, {"result": [{"id": "same"}] * 100}
         cf = S.Cloudflare("t", "a", http=http)
-        self.assertEqual(len(cf.get_all("d1/database")), 150)
+        self.assertEqual(len(cf.get_all("queues")), 150)
         self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])
         self.assertEqual(len(cf.get_all("workers/scripts")), 100)
     def test_keys_never_merge(self):
