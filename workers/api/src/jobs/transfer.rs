@@ -10,6 +10,7 @@ use futures_util::{stream, StreamExt};
 use serde_json::json;
 use worker::{console_log, Bucket, Env, FixedLengthStream, MultipartUpload, Object, UploadedPart};
 
+use super::audio::TransferToken;
 use super::ledger::{self, Checkpointed, Idempotent};
 use super::source::{Chunks, SourceError};
 use super::storage::MAX_OBJECT_BYTES;
@@ -22,7 +23,7 @@ pub(super) struct Transfer<'a> {
     pub bucket: &'a Bucket,
     pub job: &'a Job,
     pub track: usize,
-    pub token: u64,
+    pub token: TransferToken,
     pub opened: &'a Cell<bool>,
 }
 
@@ -87,7 +88,7 @@ impl Transfer<'_> {
         if source.bytes > MAX_OBJECT_BYTES {
             return Err(SourceError::fatal("file_too_large"));
         }
-        let key = self.key(self.token);
+        let key = self.key(self.token.get());
         usage.class_a += 1;
         let upload = cost::timed(
             Phase::MultipartCreate,
@@ -96,7 +97,7 @@ impl Transfer<'_> {
         .await
         .map_err(|_| storage_error())?;
         let mut checkpoint = TransferCheckpoint {
-            generation: self.token,
+            generation: self.token.get(),
             upload_id: upload.upload_id().await,
             source,
             parts: Vec::new(),
@@ -243,7 +244,7 @@ impl Transfer<'_> {
             phase,
             ledger::call_idempotent(
                 self.env,
-                &Idempotent::can_write_transfer(self.job.id.clone(), self.track, self.token),
+                &Idempotent::can_write_transfer(self.job.id.clone(), self.track, self.token.get()),
             ),
         )
         .await
@@ -266,7 +267,7 @@ impl Transfer<'_> {
                 &Idempotent::checkpoint_transfer(
                     self.job.id.clone(),
                     self.track,
-                    self.token,
+                    self.token.get(),
                     transfer,
                 ),
             ),

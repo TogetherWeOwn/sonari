@@ -112,6 +112,37 @@ fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
 
 pub(super) struct Retained(CachedTrack);
 
+/// A copy lease is outside the account transfer cap and the transfer start interval, so it holds
+/// the retained audio it serves and no transfer token: no upstream transfer can start under it.
+pub(super) enum Lease {
+    Copy(u64, Retained),
+    Transfer(TransferToken),
+}
+
+impl Lease {
+    pub(super) fn new(token: u64, retained: Option<Retained>) -> Self {
+        match retained {
+            Some(retained) => Self::Copy(token, retained),
+            None => Self::Transfer(TransferToken(token)),
+        }
+    }
+
+    fn token(&self) -> u64 {
+        match self {
+            Self::Copy(token, _) | Self::Transfer(TransferToken(token)) => *token,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TransferToken(u64);
+
+impl TransferToken {
+    pub(super) fn get(self) -> u64 {
+        self.0
+    }
+}
+
 pub(super) async fn retained(
     env: &Env,
     job: &Job,
@@ -139,21 +170,17 @@ pub(super) enum Stored {
     HandedOff(u64),
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the delivery state is passed as it is, not bundled for one caller"
-)]
 pub(super) async fn store_track(
     env: &Env,
     job: &Job,
     index: usize,
-    token: u64,
+    lease: Lease,
     recover_only: bool,
     handed_off: bool,
-    retained: Option<Retained>,
     usage: &mut R2Usage,
 ) -> Result<Stored, SourceError> {
     let task = &job.tracks[index];
+    let token = lease.token();
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| SourceError::retryable("storage_unavailable"))?;
@@ -179,15 +206,15 @@ pub(super) async fn store_track(
     }
     let key = track_cache_key(&task.track_id, job.quality)
         .ok_or_else(|| SourceError::fatal("invalid_identifier"))?;
-    let copy_only = retained.is_some();
-    let mut cached = match retained {
-        Some(Retained(cached)) => {
+    let copy_only = matches!(lease, Lease::Copy(..));
+    let mut cached = match lease {
+        Lease::Copy(_, Retained(cached)) => {
             if !handed_off {
                 crate::cost::cache(true);
             }
             cached
         }
-        None => {
+        Lease::Transfer(token) => {
             get_or_fill(
                 usage,
                 async |usage| read_track(&bucket, &key, job.quality, usage).await,

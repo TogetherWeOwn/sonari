@@ -254,10 +254,9 @@ async fn run_track(
         env,
         &job,
         index,
-        token,
+        audio::Lease::new(token, retained),
         acquired.recover_only,
         acquired.handed_off,
-        retained,
         &mut usage,
     ))
     .await;
