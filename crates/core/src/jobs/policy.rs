@@ -292,6 +292,10 @@ mod tests {
         assert!(reader.allows(Scope::Catalog));
         assert!(!reader.allows(Scope::Download));
         assert_eq!(owner.callback_key("https://hooks.example/done"), None);
+        let hash = super::super::hex(&sha(7));
+        let unscoped =
+            Policies::parse(Some(&format!(r#"{{"svc": {{"key_sha256": "{hash}"}}}}"#))).unwrap();
+        assert!(!unscoped.policy("svc").allows(Scope::Download));
     }
 
     #[test]
