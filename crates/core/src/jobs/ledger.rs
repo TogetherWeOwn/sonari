@@ -1591,6 +1591,7 @@ mod tests {
         assert_eq!(job.tracks[1].error, None);
         assert_eq!(job.failure_reason, None);
         assert_eq!(job.finished_at, None);
+        assert_eq!((job.created_at, job.started_at()), (before.created_at, now));
         assert_eq!(meta.reconcile(&mut job, now + 1), Reconcile::default());
         assert_eq!(
             meta.record_callback(&mut job, callback, Some(204), now),
