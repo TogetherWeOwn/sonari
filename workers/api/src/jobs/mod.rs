@@ -72,17 +72,19 @@ pub(crate) fn policies(env: &Env) -> Result<Policies, ApiError> {
     parse(raw.as_deref()).map_err(|_| ApiError::INTERNAL)
 }
 
-pub(crate) async fn bounded_body(req: &Request, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
-    let length = req
-        .headers()
-        .get("Content-Length")
-        .ok()
-        .flatten()
+fn declared_length(header: Option<&str>, max_bytes: usize) -> Result<(), ApiError> {
+    let length = header
         .and_then(|value| value.trim().parse::<usize>().ok())
         .ok_or(ApiError::LENGTH_REQUIRED)?;
     if length > max_bytes {
         return Err(ApiError::BODY_TOO_LARGE);
     }
+    Ok(())
+}
+
+pub(crate) async fn bounded_body(req: &Request, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    let header = req.headers().get("Content-Length").ok().flatten();
+    declared_length(header.as_deref(), max_bytes)?;
     let body = req
         .clone()
         .map_err(|_| ApiError::INTERNAL)?
@@ -1012,6 +1014,22 @@ mod tests {
     use catalog_core::jobs::{hex, Access};
     use futures_util::FutureExt;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn bodies_need_a_content_length_within_the_limit_before_buffering() {
+        let declared =
+            |header| declared_length(header, MAX_BODY_BYTES).map_err(|error| error.code());
+        assert_eq!(declared(Some("8192")), Ok(()));
+        assert_eq!(declared(Some(" 2 ")), Ok(()));
+        for (header, code) in [
+            (None, "length_required"),
+            (Some("chunked"), "length_required"),
+            (Some("-1"), "length_required"),
+            (Some("8193"), "body_too_large"),
+        ] {
+            assert_eq!(declared(header), Err(code), "{header:?}");
+        }
+    }
 
     #[test]
     fn job_audit_uses_registry_id_from_stored_hash() {

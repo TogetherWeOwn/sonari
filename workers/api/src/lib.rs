@@ -855,7 +855,8 @@ mod tests {
 
     #[test]
     fn request_path_rules_hold_in_source() {
-        let (lib, session) = (include_str!("lib.rs"), include_str!("session.rs"));
+        let lib = include_str!("lib.rs");
+        let (jobs, session) = (include_str!("jobs/mod.rs"), include_str!("session.rs"));
         let rules = [
             (
                 lib,
@@ -907,6 +908,12 @@ mod tests {
                 "fn upstream_request(",
                 &["RequestRedirect::Manual"][..],
                 "manual redirects: a 3xx is a failure, never another host's trace",
+            ),
+            (
+                jobs,
+                "pub(crate) async fn bounded_body(",
+                &["declared_length(", ".bytes()"][..],
+                "refuse oversized or unsized bodies before buffering anything",
             ),
             (
                 session,
