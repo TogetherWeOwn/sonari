@@ -1,5 +1,3 @@
-"""Bounded load against an exact, fixture-only workers.dev deployment."""
-
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -22,7 +20,6 @@ TRACKS = 3
 WAVES = 5
 FILE_BURST = 60
 FRESH_RATE_WINDOW_SECONDS = 61
-# The fixture ledger fails each track's first upload checkpoint on this album.
 FAULT_ALBUM = "load990"
 FAULT_TRACKS = 16
 LEDGER_UNAVAILABLE = "job_ledger_unavailable"
@@ -60,7 +57,6 @@ def summarize(replies):
 
 
 def simultaneous(calls, fn):
-    """Release every caller from the same barrier, including the first connection."""
     gate = Barrier(len(calls), timeout=15)
 
     def invoke(args):
@@ -172,7 +168,6 @@ def check_status(reply):
 
 
 def status_burst(client, jobs):
-    # Balance duplicates across keys while all four jobs are still in flight.
     calls = [(key, f"/v1/jobs/{job}") for key, job in jobs
              for _ in range(6 // CAPS[key])]
     replies = simultaneous(calls, client.request)
@@ -207,7 +202,6 @@ def wait_for_jobs(client, jobs):
 
 
 def job_peaks(terminal):
-    """Check all actual job lifetimes, independent of how fast the clients received 202s."""
     counts = dict.fromkeys(LABELS, 0)
     peaks = dict.fromkeys(LABELS, 0)
     changes = []
@@ -254,7 +248,6 @@ def files_burst(client, terminal):
 
 
 def ledger_fault_album(client):
-    """A ledger restart mid-album must not cost any track its first pass."""
     created = client.request(0, "/v1/jobs", "POST", {"type": "album", "id": FAULT_ALBUM, "quality": 6})
     created.check(202)
     job = created.body.get("id", "")
@@ -278,7 +271,6 @@ def ledger_fault_album(client):
         track.get("status") == "done" and track.get("attempts") == 1
         and track.get("retry_count") == 0 and track.get("last_error_code") == LEDGER_UNAVAILABLE
         for track in tracks), "Fault album did not finish every track on its first pass")
-    # Each track logs its failed delivery and its successful one.
     return {"job": job, "tracks": len(tracks), "track_deliveries": 2 * len(tracks),
             "wall_ms": body["finished_at_ms"] - body["created_at_ms"]}
 
@@ -316,15 +308,11 @@ def run(client, sha, report):
     require(report["minute_rate_burst"]["hot_key"]["http"].get(429, 0) > 0,
             "Hot key never saw a request-rate 429")
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
-    # Seed the empty KV session once. The job waves test the maintained session,
-    # while telemetry still checks for any write errors throughout the run.
     session = client.request(0, "/v1/session/status")
     session.check(200)
     require(session.body.get("active") is True, "Fixture session status not healthy")
     report["session_warmup"] = summarize([session])
     report["catalog"] = catalog_burst(client)
-    # The job admission burst must measure the job cap independently of the
-    # request-rate bucket. Let the catalog window expire and KV propagate.
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["waves"] = []
     terminal, polls = [], []
@@ -347,7 +335,6 @@ def run(client, sha, report):
                                     for _, job in terminal], 0.95),
     }
     report["polling"] = summarize(polls)
-    # Give the file burst a fresh rate-limit window, independent of status polls.
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["files"] = files_burst(client, terminal)
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
@@ -412,9 +399,6 @@ def telemetry(account, token, script, start, end, cpulimit, track_count):
                 "max_batch_size": int(rows.get(f"max({field})", {}).get("value") or 0)}
 
     def transfers():
-        # A track log is emitted when storage finishes. Subtract the storage
-        # duration to estimate its start from the same clock. A transfer hands its
-        # job copy to the copy queue, whose own log for the track is not a transfer.
         result = query("events", [where("event", "job_track"), where("queue", "transfer")],
                        limit=track_count + 1)
         rows = result["events"]["events"]

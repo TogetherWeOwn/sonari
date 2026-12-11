@@ -1,5 +1,3 @@
-"""Live proof for the test-site sweep: create one throwaway workers.dev test
-site, check it answers, let the sweep delete it, check it is gone. No AI."""
 import json, os, sys, time, urllib.request, uuid
 sys.path.insert(0, os.path.dirname(__file__))
 import test_site_sweep as S
@@ -26,7 +24,6 @@ def answers(url):
     except Exception as e:
         return False, repr(e)[:160]
 
-# The account's real workers.dev subdomain comes from Cloudflare; the repo variable is only a fallback.
 c, b = S.http("GET", f"{base}/workers/subdomain", tok)
 sub = ((b or {}).get("result") or {}).get("subdomain") or sub
 assert sub, f"no workers.dev subdomain: API {c}, WORKERS_DEV_SUBDOMAIN unset"
@@ -61,8 +58,8 @@ try:
         raise SystemExit(f"{url} still answers after delete")
     print(f"{now()} {url} no longer answers ({last})")
 finally:
-    c, b = S.http("DELETE", f"{base}/workers/scripts/{name}?force=true", tok)  # never leave the throwaway behind
-    if c not in (200, 404):  # 404 = the sweep already deleted it
+    c, b = S.http("DELETE", f"{base}/workers/scripts/{name}?force=true", tok)
+    if c not in (200, 404):
         print(f"::error::{now()} cleanup DELETE of {name} failed: {c}; the daily sweep retries once it expires")
         raise SystemExit(1)
 print(f"{now()} SELFTEST PASS: sweep deleted {name}; its workers.dev address no longer answers")

@@ -40,7 +40,6 @@ jobs:
     environment:
       name: test-sites
       deployment: false
-    # Secrets go in step env only (workflow policy); the Cloudflare token reaches just the two steps that call Cloudflare.
     env:
       TEST_SITE_KEY: load${{ github.run_id }}x${{ github.run_attempt }}
       TEST_SITE_SHA: ${{ github.sha }}

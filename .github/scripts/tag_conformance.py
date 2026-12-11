@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Verify streamed FLAC and ID3v2.4 fixtures with independent readers."""
 
 import json
 import shutil

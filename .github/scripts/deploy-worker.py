@@ -1,5 +1,3 @@
-"""Deploy the Worker package and smoke-test its version and auth."""
-
 from contextlib import closing
 from http.client import HTTPException, HTTPSConnection
 import fnmatch
@@ -191,10 +189,6 @@ MISSING = object()
 
 
 def cloudflare(path, missing_ok=False, missing_code=None):
-    """GET a Cloudflare API path on a fixed HTTPS host; redirects are failures.
-
-    With `missing_ok`, an HTTP 404 returns None instead of failing. With `missing_code`,
-    only an HTTP 404 carrying that Cloudflare error code returns MISSING."""
     label = path.split("?")[0]
     headers = {"Authorization": "Bearer " + required("CLOUDFLARE_API_TOKEN")}
     try:
@@ -222,11 +216,10 @@ def cloudflare(path, missing_ok=False, missing_code=None):
 
 
 class CloudflareServerError(SystemExit):
-    """A Cloudflare write that failed with HTTP 5xx and may succeed on retry."""
+    pass
 
 
 def cloudflare_write(method, path, body):
-    """Send a JSON write to a Cloudflare API path; anything but success is fatal."""
     label = path.split("?")[0]
     headers = {
         "Authorization": "Bearer " + required("CLOUDFLARE_API_TOKEN"),
@@ -250,8 +243,6 @@ def cloudflare_write(method, path, body):
 
 
 def create_with_retry(path, body, exists):
-    """POST a create, retrying Cloudflare 5xx with backoff. A 5xx can still have
-    created the resource, so check `exists()` before each retry."""
     for delay in (*PROPAGATION_DELAYS, None):
         try:
             return cloudflare_write("POST", path, body)
@@ -265,8 +256,6 @@ def create_with_retry(path, body, exists):
 
 
 DAY = 86400
-# Private download bucket lifecycle (design section 4): scratch 1 day, cache 7 days, job outputs
-# 30 days, abandoned multipart uploads 1 day.
 LIFECYCLE = {
     "rules": [
         *(
@@ -313,12 +302,9 @@ def verify_lifecycle(name, expected, actual):
 
 
 def provision(config, lifecycle=LIFECYCLE):
-    """Create job buckets and queues when missing, apply lifecycle rules and prove the
-    bucket has no public r2.dev or custom-domain access (guardrail G2)."""
     account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
     for bucket in config.get("r2_buckets", []):
         name = bucket["bucket_name"]
-        # Look the bucket up by name: account bucket listings are paginated.
         def bucket_exists(name=name):
             return cloudflare(f"{account}/r2/buckets/{name}", missing_ok=True) is not None
 
@@ -353,7 +339,6 @@ def provision(config, lifecycle=LIFECYCLE):
 
 
 def queue_names(account, wanted):
-    """Queue names in the account, stopping early once every wanted name is seen."""
     names = set()
     for page in range(1, 101):
         existing = cloudflare(f"{account}/queues?page={page}&per_page=100") or []
@@ -380,8 +365,7 @@ SCRIPT_NOT_FOUND = 10007
 
 
 def check_ordinary_routes(name, hostname, deployed):
-    """Fail unless the Custom Domain alone serves the hostname and the Worker.
-
+    """
     Wrangler does not remove ordinary routes when the config holds only a
     Custom Domain, and an ordinary route on the hostname takes precedence
     over the Custom Domain, so either would bypass it.
@@ -425,11 +409,10 @@ def verify_production_routing(name, hostname):
 
 
 class ConcurrencyMismatch(SystemExit):
-    """A readback did not match the deployed settings."""
+    pass
 
 
 def verify_transfer_concurrency(config):
-    """Wait for Worker and Queue settings to propagate, then require an exact match."""
     cf = Cloudflare(required("CLOUDFLARE_API_TOKEN"), required("CLOUDFLARE_ACCOUNT_ID"))
     for delay in PROPAGATION_DELAYS:
         try:
@@ -491,8 +474,6 @@ def check_test_site_routing(name, deployed=False):
 
 
 def health_check(base_url, sha):
-    # A new custom domain can take a while to issue its certificate, and the
-    # previous version can answer until the new one propagates.
     for attempt in range(12):
         if attempt:
             time.sleep(10)
@@ -507,7 +488,6 @@ def health_check(base_url, sha):
     return status, health
 
 
-# Catalog views checked live on every deploy; each must answer 200 with a JSON object.
 CATALOG_PATHS = (
     ("/v1/search?q=miles+davis&type=story", "items", list),
     ("/v1/search?q=miles+davis&type=popular", "items", list),
@@ -531,7 +511,6 @@ CATALOG_PATHS = (
     ("/v1/me/purchases?limit=5", "albums", dict),
 )
 def matches(item, expected):
-    """`isrc_prefix` must start the candidate's ISRC; other keys compare exactly."""
     for key, value in expected.items():
         if key == "isrc_prefix":
             if not str(item.get("isrc") or "").startswith(value):
@@ -541,11 +520,9 @@ def matches(item, expected):
     return True
 
 
-# One live proof per /v1/match lookup type; each must return a candidate with these values.
 MATCH_PATHS = (
     ("/v1/match?isrc=USQX91300101", {"isrc": "USQX91300101", "upc": "0886443927087"}),
     ("/v1/match?upc=3618116394219", {"upc": "3618116394219", "track_id": "451640945", "disc_number": 1}),
-    # limit=1: the single candidate must be the original (Daft Punk's registrant code), not a cover.
     ("/v1/match?artist=Daft+Punk&title=Get+Lucky&limit=1", {"title": "Get Lucky", "isrc_prefix": "USQX9"}),
 )
 ISRC_PATH, ISRC = "/v1/search?q=USSM19900543&type=isrc", "USSM19900543"
@@ -556,8 +533,6 @@ def smoke_search(base_url, owner, sha):
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
-    # A different edge can briefly return a platform error after /health has seen the Worker.
-    # Repeat only this rejected-key probe, which neither authenticates nor calls Qobuz.
     status, denied = request(base_url, path, "deploy-smoke-unknown-key")
     for delay in PROPAGATION_DELAYS:
         if status not in (404, 522) or request_id(denied):
@@ -585,7 +560,6 @@ def smoke(base_url, owner, sha):
     for catalog_path, field, kind in CATALOG_PATHS:
         status, body = request(base_url, catalog_path, owner)
         results.append(f"{catalog_path}={status}")
-        # Fixed diagnostics only: response content never reaches the CI log.
         value = body.get(field) if isinstance(body, dict) else None
         if catalog_path == ISRC_PATH and isinstance(value, list):
             exact = value and all(isinstance(item, dict) and item.get("isrc") == ISRC for item in value)
@@ -770,7 +744,6 @@ def manage_rehearsal(args):
 
 
 def test_site_contract(config, base_url, owner, sha):
-    """Set policy only on an existing keyed test site with the requested build."""
     api = job_contract.Client(base_url)
     health, _ = api.request("contract site build", "/health", None, (200,))
     job_contract.require(health.get("ok") is True and health.get("commit") == sha,
@@ -882,7 +855,6 @@ def test_site_coexistence(key):
         provision(config, SITE_LIFECYCLE)
         deploy(config, secrets, sha)
         check_test_site_routing(script, deployed=True)
-        # Wait for the new version before giving the rehearsal its owner key.
         status, health = health_check(base_url, sha)
         if status != 200 or health.get("upstream") != "load-fixtures":
             raise SystemExit("Coexistence rehearsal requires the fixture-only artifact")
@@ -1004,7 +976,6 @@ def main():
             raise SystemExit(f"Job contract failed: {exc}") from None
         return
     if hostname:
-        # A stale route would serve the new version before the readback runs.
         check_ordinary_routes(config["name"], hostname, deployed=False)
     if key is not None:
         check_test_site_routing(config["name"])
@@ -1030,8 +1001,6 @@ def main():
         smoke_canary(base_url, secrets["OWNER_API_KEY"], sha)
     except SmokeUnreachable:
         raise SystemExit(f"Smoke request to {base_url} failed") from None
-    # Post-quantum readiness is reported, not gated: Cloudflare owns both TLS stacks and
-    # classic X25519 stays as the fallback, so a classic result is a follow-up, not a rollback.
     report_pqc(base_url, secrets["OWNER_API_KEY"])
 
 
@@ -1039,10 +1008,8 @@ PQC_LINE = re.compile(r"PQC live: [A-Za-z0-9 =./:()_-]{1,120}")
 
 
 def report_pqc(base_url, owner):
-    """The Worker's outbound key exchange, reported but never fatal once the Worker is live."""
     env = {**os.environ, "OWNER_API_KEY": owner}
     try:
-        # A child process with a hard timeout: nothing it does can fail or stall this deploy.
         result = subprocess.run(
             [sys.executable, "-I", str(Path(__file__).with_name("pqc_check.py")), "live", base_url],
             env=env, capture_output=True, text=True, timeout=90,

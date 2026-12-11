@@ -102,19 +102,16 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["queues"]["consumers"][0]["queue"], f"{prefix}-jobs")
             self.assertEqual(config["queues"]["consumers"][0]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertEqual(config["queues"]["consumers"][0]["max_concurrency"], 1)
-            # The copy queue is the site's own, and only the transfer queue is single-file.
             self.assertEqual(config["queues"]["producers"][1]["binding"], "JOBS_COPY")
             self.assertEqual(config["queues"]["producers"][1]["queue"], f"{prefix}-jobs-copy")
             self.assertEqual(config["queues"]["consumers"][1]["queue"], f"{prefix}-jobs-copy")
             self.assertEqual(config["queues"]["consumers"][1]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertGreater(config["queues"]["consumers"][1]["max_concurrency"], 1)
-            # Live tracks have their own single-file queue on the site.
             self.assertEqual(config["queues"]["producers"][2]["binding"], "JOBS_LIVE")
             self.assertEqual(config["queues"]["producers"][2]["queue"], f"{prefix}-jobs-live")
             self.assertEqual(config["queues"]["consumers"][2]["queue"], f"{prefix}-jobs-live")
             self.assertEqual(config["queues"]["consumers"][2]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertEqual(config["queues"]["consumers"][2]["max_concurrency"], 1)
-            # The second live lane is a queue of its own on the site too.
             self.assertEqual(config["queues"]["producers"][3]["binding"], "JOBS_LIVE_2")
             self.assertEqual(config["queues"]["producers"][3]["queue"], f"{prefix}-jobs-live-2")
             self.assertEqual(config["queues"]["consumers"][3]["queue"], f"{prefix}-jobs-live-2")
@@ -310,7 +307,6 @@ class TestSiteDeploy(unittest.TestCase):
         self.assertEqual(write.call_count, 2)
         sleep.assert_called_once_with(deploy.PROPAGATION_DELAYS[0])
 
-        # A 5xx that still created the queue is not created twice.
         write.reset_mock(side_effect=True)
         sleep.reset_mock()
         write.side_effect = [error]
@@ -318,7 +314,6 @@ class TestSiteDeploy(unittest.TestCase):
         deploy.provision(config)
         write.assert_called_once()
 
-        # Client errors fail at once and persistent 5xx fails after the backoff.
         for side_effect, calls in ((SystemExit("HTTP 400"), 1),
                                    (error, len(deploy.PROPAGATION_DELAYS) + 1)):
             with self.subTest(calls=calls):

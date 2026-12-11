@@ -1,6 +1,3 @@
-// Workflow safety rules, checked on every pull request (node --test, no dependencies).
-// Generic form of the template repo's workflow-credentials.test.cjs: a reviewer
-// cannot reliably spot these mistakes in YAML, so a test does it.
 const assert = require("node:assert/strict");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
@@ -9,7 +6,6 @@ const { test } = require("node:test");
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
   .filter((f) => /\.ya?ml$/.test(f))
-  // Comment lines are dropped so prose such as "reach secrets." is not read as code.
   .map((f) => ({
     file: f,
     text: readFileSync(join(dir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
@@ -38,7 +34,6 @@ for (const { file, text } of workflows) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
     for (const m of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
       const ref = m[1];
-      // ./ and $/ are actions in this repository; $/ reads them at the workflow's own commit.
       if (ref.startsWith("./") || ref.startsWith("$/") || ref.startsWith("docker://")) continue;
       assert.match(ref, /@[0-9a-f]{40}$/, `${ref} is not pinned to a commit SHA`);
     }
@@ -55,7 +50,7 @@ for (const { file, text } of workflows) {
     const top = text.split(/^jobs:\n/m)[0];
     assert.doesNotMatch(top, /secrets\./, "workflow-level env holds a secret");
     for (const [name, block] of Object.entries(jobs(text))) {
-      if (/^ {4}uses: /m.test(block)) continue; // reusable workflow call passes secrets: explicitly
+      if (/^ {4}uses: /m.test(block)) continue;
       const env = /^ {4}env:\n((?: {6}.*\n)*)/m.exec(header(block))?.[1] ?? "";
       assert.doesNotMatch(env, /secrets\./, `${name} puts a secret in job-level env`);
     }

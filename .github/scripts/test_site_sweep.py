@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""Delete finished parallel test sites on Cloudflare. No AI, stdlib only.
-
-Owner rule 2026-12-04 (via MausBot): test sites live on *.workers.dev only and
-are cleaned up automatically. Canonical copy:
-/home/ubuntu/t3-handoff/tools/test-site-sweep/test_site_sweep.py
-
-Owner tag = name prefix. Every test-site resource is named
-    ts-<project>-<key>[-<role>]
-where <key> is `pr<N>` for a pull request or a row slug of lower-case
-letters and digits only (no hyphens: the first hyphen after the key starts
-the role). The Worker
-and its D1 databases, R2 buckets, queues, KV namespaces and Hyperdrive configs
-share the `ts-<project>-<key>` prefix, so deleting a key deletes all of it
-(Worker secrets go with the Worker).
-
-A key is deleted when ANY of:
-  * its keyed PR is merged, closed, or missing;
-  * nothing under it changed for --idle-hours (default 24);
-  * it is older than --max-hours (default 24), counted from first creation;
-    a longer-lived site is deleted and recreated, never kept.
-A test site with a custom domain or route fails preflight before any writes.
-
-Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
-GITHUB_REPOSITORY. Without --apply the sweep only reads inventory.
-"""
 import argparse, datetime as dt, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 import tomllib
@@ -117,9 +92,9 @@ class Cloudflare:
             try:
                 return ts(body["seen"])
             except Exception:
-                pass  # unreadable marker: rewrite it below
+                pass
         elif code != 404:
-            return None  # cannot read: age unknown, keep it this run
+            return None
         if mark:
             c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
             if c != 200:
@@ -156,7 +131,6 @@ def script_missing(body):
     return any(error.get("code") == 10007 for error in body.get("errors") or [])
 
 def inventory(cf, prefix, now=None, *, read_kv=True, include_databases=True):
-    """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
         if w["id"].startswith(prefix):
@@ -202,12 +176,11 @@ def pr_state(repo, number, token, http=http):
     return "merged" if body.get("merged_at") else body.get("state")
 
 def decide(groups, now, idle_h, max_h, pr_lookup):
-    """groups: key -> items. Returns key -> reason for keys to delete."""
     out = {}
     for key, items in groups.items():
         times_c = [i["created"] for i in items if i["created"]]
         times_m = [i["modified"] or i["created"] for i in items if (i["modified"] or i["created"])]
-        m = re.search(r"-pr(\d+)$", key)  # key has no hyphen after the prefix
+        m = re.search(r"-pr(\d+)$", key)
         state = pr_lookup(int(m.group(1))) if m else None
         if state in ("merged", "closed", "missing"):
             out[key] = f"PR {state}"
@@ -272,7 +245,6 @@ def detach_queues(cf, items):
             and isinstance(binding.get("type"), str) for binding in bindings
         ):
             raise RuntimeError(f"Invalid bindings for {worker}")
-        # Inherit retained bindings by name, including secrets, without sending their values.
         retained = [{"name": binding["name"], "type": "inherit"} for binding in bindings
                     if not (binding["type"] == "queue" and binding.get("queue_name") in queue_names)]
         if len(retained) != len(bindings):
@@ -374,7 +346,6 @@ def report_inventory(cf, items, due):
         action = "would delete" if due else "keep"
         print(f"  {action} {kind} {name}")
         if kind == "worker":
-            # The Secrets API returns names and types. Log only the names.
             secrets = cf.get_all(f"workers/scripts/{name}/secrets")
             if secrets:
                 print(f"    Worker secrets {json.dumps(sorted(secret['name'] for secret in secrets))}")
@@ -422,8 +393,6 @@ def delete_site(cf, prefix, key, include_databases, allow_storage_leftovers=Fals
     if not (failed or remaining):
         return 0
     if allow_storage_leftovers:
-        # Buckets are deleted last, so a leftover bucket means the Worker, queues and
-        # KV are gone. A private bucket serves nothing; the daily sweep removes it.
         left = [item for item in inventory(cf, prefix, read_kv=False, include_databases=include_databases)
                 if site_key(item["name"], prefix) == target]
         if left and all(item["kind"] == "r2" for item in left):
@@ -479,8 +448,6 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
                 deleted += site_deleted
                 failed += site_failed
             elif not any(item["created"] for item in items):
-                # KV listings have no creation stamp. Track first sight only for
-                # orphaned namespaces that have no dated resource in their site.
                 for item in items:
                     if item["kind"] == "kv":
                         cf.kv_seen(item["id"], now, mark=True)

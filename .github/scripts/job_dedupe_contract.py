@@ -1,9 +1,3 @@
-"""Verify dedupe against a disposable Worker built with load-fixtures.
-
-Set DEDUPE_BASE_URL, TEST_SITE_SHA, DEDUPE_OWNER_API_KEY, DEDUPE_OTHER_API_KEY,
-CLOUDFLARE_ACCOUNT_ID and DEDUPE_OBSERVABILITY_TOKEN for a fresh fixture site.
-"""
-
 import os
 import time
 from urllib.parse import urlsplit

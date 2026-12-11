@@ -151,7 +151,7 @@ class T(unittest.TestCase):
     def test_bucket_delete_retries_until_emptying_propagates(self, sleep):
         cf = FakeCF(r2=[{"name": "ts-sonari-pr5-files", "creation_date": iso(1)}], r2_full={"ts-sonari-pr5-files"})
         bucket_path = "r2/buckets/ts-sonari-pr5-files"
-        cf.data[f"{bucket_path}/objects"] = []  # listing already empty, delete still 409
+        cf.data[f"{bucket_path}/objects"] = []
         delete = cf.delete
         def settle(path):
             if path == bucket_path and len([p for p in cf.deleted if p == bucket_path]) == 2:
@@ -171,7 +171,7 @@ class T(unittest.TestCase):
 class KV(unittest.TestCase):
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-sonari-cache-kv", "id": "k1"}])
-        rc, out = run(cf, "--apply")  # first sight: marker written, kept
+        rc, out = run(cf, "--apply")
         self.assertEqual(cf.deleted, []); self.assertIn("k1", cf.kv_marks)
         cf.kv_marks["k1"] = NOW - dt.timedelta(hours=73)
         run(cf, "--apply")
@@ -201,7 +201,7 @@ class ImmediateDelete(unittest.TestCase):
                     kv=[{"title": "ts-sonari-pr1-credentials", "id": "k1"},
                         {"title": "ts-sonari-pr10-credentials", "id": "k10"}], propagate=False)
         rc, out = run(cf, "--apply", "--delete-key", "pr1")
-        self.assertEqual(rc, 1)  # FakeCF does not remove deleted entries from inventory.
+        self.assertEqual(rc, 1)
         self.assertIn("ts-sonari-pr1: 2 resources remaining", out)
         self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr1-api?force=true",
                                       "storage/kv/namespaces/k1"])
@@ -352,9 +352,9 @@ class P(unittest.TestCase):
                     return 200, {"result": {"buckets": [{"name": "b2"}]}, "result_info": {}}
                 return 200, {"result": {"buckets": [{"name": "b1"}]}, "result_info": {"cursor": "c1"}}
             n = int(url.split("page=")[1].split("&")[0])
-            if "d1" in url:  # 150 dbs, no total_pages
+            if "d1" in url:
                 return 200, {"result": [{"name": f"d{i}"} for i in range((n-1)*100, min(n*100, 150))], "result_info": {"total_count": 150}}
-            return 200, {"result": [{"id": "same"}] * 100}  # ignores paging
+            return 200, {"result": [{"id": "same"}] * 100}
         cf = S.Cloudflare("t", "a", http=http)
         self.assertEqual(len(cf.get_all("d1/database")), 150)
         self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])

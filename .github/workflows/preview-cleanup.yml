@@ -1,12 +1,5 @@
 name: Clean up preview
 
-# Tears down test site `pr<n>` when `preview` is removed or the PR closes. A failed
-# teardown is retried by the daily test-site-sweep, which deletes sites whose keyed PR is
-# gone, so no teardown marker label is needed.
-#
-# This runs under pull_request_target, so the workflow and the scripts come from the
-# default branch. No PR code runs here, which is why a PR cannot edit its own teardown to
-# reach secrets.
 on:
   pull_request_target:
     types: [unlabeled, closed]
