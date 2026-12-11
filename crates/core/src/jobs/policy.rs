@@ -450,6 +450,30 @@ mod tests {
     }
 
     #[test]
+    fn every_key_candidate_is_compared_in_constant_time() {
+        let source = include_str!("policy.rs");
+        let item = |start: &str, end: &str| {
+            source
+                .split(start)
+                .nth(1)
+                .and_then(|rest| rest.split(end).next())
+                .unwrap_or_else(|| panic!("{start:?} not found"))
+        };
+        let identify = item("\n    pub fn identify(", "\n    }\n");
+        assert_eq!(identify.matches("if ct_eq(key_sha256, ").count(), 3);
+        let identify = identify.replace("found == Identity::Unknown", "");
+        for variable_time in ["==", "!=", ".eq(", "contains(", ".position(", ".cmp("] {
+            assert!(
+                !identify.contains(variable_time),
+                "identify uses {variable_time}"
+            );
+        }
+        let ct_eq = item("\nfn ct_eq(", "\n}\n");
+        assert!(ct_eq.contains(".fold(") && !ct_eq.contains("return"));
+        assert_eq!(ct_eq.matches("==").count(), 1);
+    }
+
+    #[test]
     fn reader_labels_use_the_hash_prefix() {
         assert_eq!(reader_label(&[0xab; 32]), "key-abababababababab");
     }
