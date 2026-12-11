@@ -326,6 +326,7 @@ pub(crate) async fn send_to_copies(env: &Env, task: Task) -> worker::Result<()> 
 const QUEUE: &str = "JOBS";
 const COPY_QUEUE: &str = "JOBS_COPY";
 const LIVE_QUEUES: [&str; 2] = ["JOBS_LIVE", "JOBS_LIVE_2"];
+const MAX_SEND_BATCH: usize = 100;
 
 async fn send_to(env: &Env, binding: &str, tasks: &[Task]) -> Result<usize, usize> {
     if tasks.is_empty() {
@@ -335,7 +336,7 @@ async fn send_to(env: &Env, binding: &str, tasks: &[Task]) -> Result<usize, usiz
         return Err(0);
     };
     let mut sent = 0;
-    for chunk in tasks.chunks(100) {
+    for chunk in tasks.chunks(MAX_SEND_BATCH) {
         let mut batch = BatchMessageBuilder::new();
         for task in chunk {
             batch = batch.message(task.clone());
