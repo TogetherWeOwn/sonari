@@ -263,7 +263,7 @@ pub(super) async fn store_track(
                         Err((error, original)) => {
                             if let Some(key) = original
                                 .and_then(|original| original.temporary_key)
-                                .filter(|_| !error.retryable)
+                                .filter(|_| discards_original(Some(&error)))
                             {
                                 let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;
                             }
@@ -292,7 +292,7 @@ pub(super) async fn store_track(
                     .await;
                     if let Some(key) = original
                         .temporary_key
-                        .filter(|_| result.as_ref().err().is_none_or(|error| !error.retryable))
+                        .filter(|_| discards_original(result.as_ref().err()))
                     {
                         let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;
                     }
@@ -401,6 +401,10 @@ pub(super) async fn store_track(
     )
     .await?;
     Ok(Stored::File(file, false))
+}
+
+fn discards_original(failure: Option<&SourceError>) -> bool {
+    failure.is_none_or(|error| !error.retryable)
 }
 
 async fn hand_off_copy(
@@ -684,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_failure_after_the_transfer_finished_returns_the_original() {
+    fn a_tag_failure_returns_the_original_and_only_a_retryable_one_keeps_it() {
         let result = drive(overlap(
             async {
                 pause().await;
@@ -694,6 +698,9 @@ mod tests {
             async { Ok::<u8, SourceError>(7) },
         ));
         assert_eq!(result, Err((SourceError::fatal("tags"), Some(7))));
+        assert!(discards_original(Some(&SourceError::fatal("tags"))));
+        assert!(!discards_original(Some(&SourceError::retryable("tags"))));
+        assert!(discards_original(None));
     }
 
     #[test]
