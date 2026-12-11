@@ -3,14 +3,17 @@ import importlib
 from copy import deepcopy
 import io
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sys
 import unittest
 from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 deploy = importlib.import_module("deploy-worker")
+from committed import ROOT, committed_files
 from test_test_site_sweep import FakeCF
 
 
@@ -96,6 +99,38 @@ class TestSiteDeploy(unittest.TestCase):
         actual["rules"][-1]["deleteObjectsTransition"]["condition"]["maxAge"] = 1
         with self.assertRaisesRegex(SystemExit, "lifecycle readback differs"):
             deploy.verify_lifecycle("downloads", deploy.LIFECYCLE, actual)
+
+    def test_download_lifecycle_expires_every_key_the_worker_writes_except_retained_audio(self):
+        keys = {
+            key
+            for path in committed_files()
+            if path.startswith(("crates/core/src/", "workers/api/src/"))
+            and path.endswith(".rs") and not path.endswith("/tests.rs")
+            for key in re.findall(r'format!\(\s*"([a-z][a-z0-9_-]*/[^"{]*)', (ROOT / path).read_text())
+        }
+        self.assertIn("audio/v1/", keys)
+
+        def ages(transition, key):
+            return [
+                rule[transition]["condition"]["maxAge"] for rule in deploy.LIFECYCLE["rules"]
+                if transition in rule and key.startswith(rule["conditions"]["prefix"])
+            ]
+
+        for key in sorted(keys):
+            with self.subTest(key=key):
+                self.assertTrue(ages("abortMultipartUploadsTransition", key), "abandoned uploads are never aborted")
+                expiry = ages("deleteObjectsTransition", key)
+                if key.startswith("audio/"):
+                    self.assertEqual(expiry, [], "retained audio must never expire")
+                else:
+                    self.assertTrue(expiry, "no lifecycle rule expires these objects")
+
+        ledger = (ROOT / "workers/api/src/jobs/ledger.rs").read_text()
+        retention = re.search(r"const RETENTION_MS: u64 = ([\d_ *]+);", ledger)
+        self.assertIsNotNone(retention, "RETENTION_MS is no longer a product of integer literals")
+        retention_ms = math.prod(int(factor.replace("_", "")) for factor in retention[1].split("*"))
+        self.assertEqual([age * 1000 for age in ages("deleteObjectsTransition", "jobs/")], [retention_ms],
+                         "job records must live exactly as long as their files")
 
     @patch.dict(os.environ, {
         "GITHUB_SHA": "c" * 40, "TEST_SITE_SHA": "a" * 40, "CREDENTIALS_KV_ID": "b" * 32,
