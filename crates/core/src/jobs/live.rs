@@ -3,6 +3,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 pub const PIECE_BYTES: u64 = 1024 * 1024;
+const _: () = assert!((super::PART_BYTES as u64).is_multiple_of(PIECE_BYTES));
 pub const LIVE_STALL_MS: u64 = 25_000;
 pub const LIVE_JOBS_IN_FLIGHT_LIMIT: usize = 4;
 
