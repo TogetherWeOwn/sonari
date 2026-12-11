@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+/// Reference host whose trace reports the key exchange its client negotiated.
 pub const TRACE_URL: &str = "https://pq.cloudflareresearch.com/cdn-cgi/trace";
 
 const POST_QUANTUM: &[&str] = &["X25519MLKEM768", "X25519Kyber768Draft00"];

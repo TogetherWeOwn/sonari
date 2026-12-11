@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// The Worker is the bucket's only client (no public access), so its own counts are the
+/// bucket's billable class A/B operations.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct R2Usage {
     pub class_a: u64,
@@ -25,6 +27,7 @@ pub fn utc_day(ms: u64) -> String {
 }
 
 pub(crate) fn civil_from_days(days: i64) -> String {
+    // Civil-from-days (Howard Hinnant), valid for the proleptic Gregorian calendar.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

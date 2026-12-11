@@ -542,6 +542,8 @@ impl Resource {
                     let mut page = filter_page(results, |entry| {
                         (public(entry) == Some(true)).then(|| playlist(entry))
                     });
+                    // Upstream counts before private entries are dropped, so its
+                    // total could reveal that a hidden match exists.
                     page["total"] = Value::Null;
                     page
                 })

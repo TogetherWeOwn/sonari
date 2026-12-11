@@ -182,6 +182,7 @@ pub struct SourceVersion {
     pub format_id: u8,
 }
 
+/// Part numbers are implicit and start at one.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TransferCheckpoint {
     pub generation: u64,
@@ -1164,6 +1165,7 @@ impl Meta {
             } => {
                 let retry_at = now + u64::from(retry_delay.min(MAX_RETRY_AFTER_SECONDS)) * 1_000;
                 if error == SESSION_CONFLICT_CODE {
+                    // Other tracks and direct downloads use the same upstream account.
                     self.next_transfer_at = self.next_transfer_at.max(retry_at);
                 }
                 if retryable

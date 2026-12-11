@@ -31,6 +31,8 @@ fn fold(text: &str) -> String {
             continue;
         }
         if is_combining_mark(character) {
+            // Strip marks from decomposed Latin letters. Keep marks that form part of
+            // non-Latin words, such as Japanese dakuten and Indic vowel signs.
             if keep_mark {
                 result.push(character);
             }

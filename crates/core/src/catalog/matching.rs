@@ -71,6 +71,7 @@ impl Match {
     }
 }
 
+/// Normalise a UPC/EAN/GTIN to the 13-digit form the store uses.
 pub fn upc(input: &str) -> Option<String> {
     let digits = input.trim();
     if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -92,6 +93,7 @@ fn canonical_upc(value: &str) -> String {
     }
 }
 
+/// Upstream may send a UPC as a number, which drops its leading zeros.
 pub fn same_upc(upstream: &str, code: &str) -> bool {
     let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
     !upstream.is_empty()

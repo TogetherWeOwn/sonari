@@ -26,9 +26,19 @@ enum State {
     Magic,
     StreamInfo,
     Header,
-    Copy { remaining: usize, last: bool },
-    Skip { remaining: usize, last: bool },
-    Comment { remaining: usize, last: bool },
+    Copy {
+        remaining: usize,
+        last: bool,
+    },
+    Skip {
+        remaining: usize,
+        last: bool,
+    },
+    Comment {
+        remaining: usize,
+        last: bool,
+    },
+    /// Reading the first two audio bytes, which must be a frame sync code.
     FrameSync,
     Audio,
 }
