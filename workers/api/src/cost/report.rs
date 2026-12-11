@@ -171,6 +171,8 @@ fn write_points(
     route_result.and(summary_result)
 }
 
+const CPU_QUERY_CONNECTIONS: usize = 4;
+
 struct Observability {
     endpoint: String,
     token: String,
@@ -251,7 +253,7 @@ impl Observability {
                     activity.cpu = self.cpu(route).await.unwrap_or_default();
                     (route, activity)
                 })
-                .buffer_unordered(4)
+                .buffer_unordered(CPU_QUERY_CONNECTIONS)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
