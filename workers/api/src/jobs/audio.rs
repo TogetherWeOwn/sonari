@@ -114,13 +114,9 @@ pub(super) struct Retained(CachedTrack);
 
 pub(super) use lease::{Lease, TransferToken};
 
-/// Only `Lease::new` makes a `TransferToken`, so the rest of this file cannot start a transfer.
 mod lease {
     use super::Retained;
 
-    /// A copy lease is outside the account transfer cap and the transfer start interval, so it
-    /// holds the retained audio it serves and no transfer token: no upstream transfer can start
-    /// under it.
     pub(in crate::jobs) enum Lease {
         Copy(u64, Retained),
         Transfer(TransferToken),

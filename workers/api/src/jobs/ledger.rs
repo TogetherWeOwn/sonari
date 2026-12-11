@@ -302,7 +302,6 @@ pub(crate) async fn call<T: DeserializeOwned>(
     call_at(env, OBJECT, "/command", command).await
 }
 
-/// A read or a same-value store: the only commands `call_idempotent` may resend.
 pub(crate) struct Idempotent(Command);
 
 impl Idempotent {
@@ -1272,7 +1271,6 @@ mod tests {
         &source[start..start + end]
     }
 
-    /// These orderings span R2, KV, Queues and Durable Object storage, which no host test can run.
     #[test]
     fn each_durable_step_runs_before_the_step_that_relies_on_it() {
         let rules = [

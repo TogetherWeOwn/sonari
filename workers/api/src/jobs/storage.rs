@@ -280,8 +280,6 @@ mod tests {
         }
     }
 
-    /// Retained audio under `audio/` is kept indefinitely, so each R2 delete is listed here once it
-    /// is shown not to reach it. Temporary sources live under `tmp/` and job files under `jobs/`.
     #[test]
     fn no_r2_delete_reaches_retained_audio() {
         let mut found = Vec::new();
@@ -296,7 +294,8 @@ mod tests {
                 "audio.rs: let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;",
                 "audio.rs: let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;",
                 "storage.rs: bucket.delete_multiple(keys).await?;",
-            ]
+            ],
+            "retained audio under audio/ is kept indefinitely; list a new R2 delete here only once it cannot reach audio/"
         );
     }
 }

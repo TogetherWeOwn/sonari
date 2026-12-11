@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// The Worker is the bucket's only client (no public access), so its own counts are the
-/// bucket's billable class A/B operations.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct R2Usage {
     pub class_a: u64,
