@@ -10,6 +10,10 @@ use crate::{catalog_cache, now_ms, upstream, ApiError, RequestLog};
 
 const MAX_ITEMS: usize = 50;
 const MAX_BODY_BYTES: usize = 96 * 1024;
+const _: () = assert!(
+    MAX_BODY_BYTES >= MAX_ITEMS * 2 * crate::matching::MAX_TERM * "\\u0000".len(),
+    "the body limit must admit every artist and title pair at its longest, JSON-escaped"
+);
 
 struct Batch {
     positions: Vec<Result<String, ApiError>>,

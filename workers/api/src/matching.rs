@@ -12,7 +12,7 @@ use crate::meta::isrc;
 use crate::routes::{cache_key, Call, Query, SEARCH_TTL};
 use crate::{cost, now_ms, ApiError};
 
-const MAX_TERM: usize = 128;
+pub(crate) const MAX_TERM: usize = 128;
 const DEFAULT_LIMIT: u32 = 10;
 const STRONG_MATCH: u64 = 98;
 
