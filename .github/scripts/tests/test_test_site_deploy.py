@@ -294,6 +294,24 @@ class TestSiteDeploy(unittest.TestCase):
         self.assertTrue(all(probe.args[-1] == "deploy-smoke-unknown-key" for probe in request.call_args_list[1:]))
         self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)])
 
+    @patch.object(deploy, "smoke_search")
+    @patch.object(deploy, "request")
+    def test_a_failed_catalog_view_never_prints_the_owner_profile(self, request, search):
+        profile = {"id": "owner-account-4471", "display_name": "Owner Name", "plan": "owner-plan"}
+
+        def reply(base_url, path, key=None):
+            if path == "/v1/me":
+                return 200, profile
+            field, kind = next((field, kind) for view, field, kind in deploy.CATALOG_PATHS if view == path)
+            return 200, {field: [{"isrc": deploy.ISRC}] if path == deploy.ISRC_PATH else kind()}
+
+        request.side_effect = reply
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as failed:
+            deploy.smoke("https://example.test", "owner", "a" * 40)
+        self.assertIn("/v1/me", str(failed.exception))
+        for value in profile.values():
+            self.assertNotIn(value, str(failed.exception) + log.getvalue())
+
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "request")
     def test_smoke_does_not_retry_an_app_404(self, request, sleep):
