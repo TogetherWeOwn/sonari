@@ -423,5 +423,12 @@ mod tests {
                 "jobs_today": 2
             })
         );
+
+        let catalog_only = json!({"owner": {"scopes": ["catalog"]}}).to_string();
+        let policies = Policies::parse(Some(&catalog_only)).unwrap();
+        let idle = json!({"jobs_in_flight": 0, "requests_today": 0, "jobs_today": 0});
+        let usage = serde_json::from_value(idle).unwrap();
+        let owner = to_value(KeyUsage::new(&policies, OWNER.into(), false, usage)).unwrap();
+        assert_eq!(owner["scopes"], json!(["catalog", "download"]));
     }
 }
