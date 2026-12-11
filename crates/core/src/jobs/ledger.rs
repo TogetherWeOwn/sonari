@@ -572,6 +572,10 @@ impl Job {
     pub fn owned_by(&self, key_sha256: &str) -> bool {
         !self.key_sha256.is_empty() && self.key_sha256 == key_sha256
     }
+
+    pub fn prunable(&self, cutoff: u64, now: u64) -> bool {
+        self.started_at() < cutoff && self.replay_until.is_none_or(|until| until <= now)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2390,6 +2394,17 @@ mod tests {
         assert_eq!(album.tracks[0].retry_count, MAX_ATTEMPTS - 1);
         assert!(album.tracks[0].upload.is_none());
         assert_eq!(meta.acquire(&mut album, 0, 4, now), Acquire::Skip);
+    }
+
+    #[test]
+    fn a_job_is_kept_until_retention_and_its_newest_replay_record_expire() {
+        let mut job = job("j1", 1, false);
+        let cutoff = job.started_at() + 1;
+        assert!(!job.prunable(job.started_at(), cutoff));
+        assert!(job.prunable(cutoff, cutoff));
+        job.replay_until = Some(cutoff + 5);
+        assert!(!job.prunable(cutoff, cutoff + 4));
+        assert!(job.prunable(cutoff, cutoff + 5));
     }
 
     #[test]

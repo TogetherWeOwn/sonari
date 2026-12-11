@@ -1133,7 +1133,7 @@ async fn prune(storage: &Storage, now: u64) -> Result<()> {
     let cutoff = now.saturating_sub(RETENTION_MS);
     for key in keys(storage, JOB_PREFIX).await? {
         let job: Option<Job> = storage.get(&key).await?;
-        if job.is_none_or(|job| job.started_at() < cutoff && job.replay_until.unwrap_or(0) <= now) {
+        if job.is_none_or(|job| job.prunable(cutoff, now)) {
             storage.delete(&key).await?;
         }
     }
