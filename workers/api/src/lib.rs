@@ -857,6 +857,7 @@ mod tests {
     fn request_path_rules_hold_in_source() {
         let lib = include_str!("lib.rs");
         let (jobs, session) = (include_str!("jobs/mod.rs"), include_str!("session.rs"));
+        let playlist = include_str!("jobs/playlist.rs");
         let rules = [
             (
                 lib,
@@ -914,6 +915,12 @@ mod tests {
                 "pub(crate) async fn bounded_body(",
                 &["declared_length(", ".bytes()"][..],
                 "refuse oversized or unsized bodies before buffering anything",
+            ),
+            (
+                playlist,
+                "pub(super) async fn load(",
+                &["owner_catalog(env, &call, request_id)"][..],
+                "the owner session can read private playlists without using the catalog cache",
             ),
             (
                 session,
