@@ -644,6 +644,7 @@ mod tests {
 
     #[test]
     fn rotation_preserves_owner_access_until_expiry_or_revocation() {
+        assert!(Registry::default().role("bootstrap", Some(Role::Owner), 0) == Some(Role::Owner));
         let mut registry = rotated();
         assert!(registry.role("new", None, 10) == Some(Role::Owner));
         assert!(registry.role("old", None, 9) == Some(Role::Owner));
