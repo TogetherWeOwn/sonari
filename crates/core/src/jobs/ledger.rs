@@ -129,6 +129,13 @@ pub enum TrackStage {
 }
 
 impl TrackTask {
+    pub fn file_stem(&self, token: u64) -> String {
+        match self.upload {
+            Some(_) => format!("{}-{token}", self.stem),
+            None => self.stem.clone(),
+        }
+    }
+
     pub fn progress(&self) -> TrackProgress {
         let (stage, bytes_done, bytes_total) = match self.state {
             TaskState::Failed => (None, None, None),
@@ -1993,6 +2000,17 @@ mod tests {
             etag: "retained".into(),
             handoff,
         }
+    }
+
+    #[test]
+    fn a_lease_after_a_recorded_upload_writes_under_its_own_name() {
+        let mut album = job("j1", 1, false);
+        let track = &mut album.tracks[0];
+        assert_eq!(track.file_stem(7), track.stem);
+        track.upload = Some(handed_off_upload(false));
+        let recorded = track.upload.as_ref().map(|upload| upload.file.name.clone());
+        assert_ne!(Some(format!("{}.flac", track.file_stem(7))), recorded);
+        assert_ne!(track.file_stem(7), track.file_stem(8));
     }
 
     #[test]

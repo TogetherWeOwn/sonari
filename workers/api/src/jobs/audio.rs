@@ -326,18 +326,12 @@ pub(super) async fn store_track(
         .map(|upload| upload.file.clone());
     let file = match &recorded {
         Some(file) => file.clone(),
-        None => {
-            let stem = match task.upload {
-                Some(_) => format!("{}-{token}", task.stem),
-                None => task.stem.clone(),
-            };
-            StoredFile {
-                name: format!("{stem}.{}", cached.format.extension()),
-                bytes: size,
-                content_type: cached.format.mime().to_owned(),
-                format_id: Some(cached.format_id),
-            }
-        }
+        None => StoredFile {
+            name: format!("{}.{}", task.file_stem(token), cached.format.extension()),
+            bytes: size,
+            content_type: cached.format.mime().to_owned(),
+            format_id: Some(cached.format_id),
+        },
     };
     storage::ensure_job_can_write(env, job).await?;
     let hand_off = !copy_only && !cached.refresh_due(now_ms().saturating_add(HANDOFF_FRESH_MS));
