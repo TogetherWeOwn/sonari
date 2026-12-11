@@ -853,6 +853,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn request_path_rules_hold_in_source() {
+        let (lib, session) = (include_str!("lib.rs"), include_str!("session.rs"));
+        let rules = [
+            (
+                lib,
+                "async fn fetch(",
+                &[
+                    "Ok(response) if (400..600).contains(&response.status_code())",
+                    "render_error(ApiError::INTERNAL)",
+                ][..],
+                "only ApiError carries public failure codes",
+            ),
+            (
+                lib,
+                "async fn handle(",
+                &[
+                    "let caller = if route.access() == Access::Public {",
+                    "authenticate(req, env, route.access())",
+                    "ApiError::NOT_FOUND",
+                    "ApiError::METHOD_NOT_ALLOWED",
+                ][..],
+                "only /health answers without a key, so unknown paths and methods reveal nothing",
+            ),
+            (
+                lib,
+                "async fn handle(",
+                &[
+                    "ApiError::METHOD_NOT_ALLOWED",
+                    "rate_limit(env, caller.rate_key())",
+                ][..],
+                "only routed requests spend the key's request budget",
+            ),
+            (
+                lib,
+                "async fn handle(",
+                &["release_types::resolve(", "catalog_cache::respond("][..],
+                "an unknown release category is rejected before the paced upstream release call",
+            ),
+            (
+                lib,
+                "async fn authenticate(",
+                &[
+                    "registry::is_minted_owner(key)",
+                    "rate_limit(env, format!(\"credential-probe:{ip}\"))",
+                    "registry::check(",
+                ][..],
+                "bound lookups for keys that could have been minted by the registry",
+            ),
+            (
+                lib,
+                "fn upstream_request(",
+                &["RequestRedirect::Manual"][..],
+                "manual redirects: a 3xx is a failure, never another host's trace",
+            ),
+            (
+                session,
+                "pub(crate) async fn coordinate(",
+                &[
+                    "source.kv_key != request.key",
+                    "SessionError::Unavailable",
+                    ".kv(\"CREDENTIALS\")",
+                ][..],
+                "a caller from a previous deployment may be using the old secret",
+            ),
+        ];
+        for (source, function, markers, rule) in rules {
+            let mut rest = source
+                .split(&format!("\n{function}"))
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .unwrap_or_else(|| panic!("{function} not found"));
+            for marker in markers {
+                let at = rest
+                    .find(marker)
+                    .unwrap_or_else(|| panic!("{rule}: {function} lost or reordered {marker}"));
+                rest = &rest[at + marker.len()..];
+            }
+        }
+    }
+
     fn hex_sha(key: &str) -> String {
         catalog_core::jobs::hex(&Sha256::digest(key.as_bytes()))
     }
