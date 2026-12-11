@@ -184,8 +184,8 @@ impl<'a> Route<'a> {
             | Self::JobFiles(_)
             | Self::JobFile(..)
             | Self::JobLive(_) => Access::Download,
-            Self::Health
-            | Self::Search
+            Self::Health => Access::Public,
+            Self::Search
             | Self::Entity(..)
             | Self::ArtistReleases(_)
             | Self::Genres
@@ -874,6 +874,10 @@ mod tests {
         let tls = Route::from_path("/v1/ops/tls");
         assert_eq!((tls.name(), tls.access()), ("/v1/ops/tls", Access::Owner));
         assert_eq!(Route::from_path("/v1/albums/1").access(), Access::Catalog);
-        assert_eq!(Route::from_path("/v1/jobs/a/files/b/c").name(), "unmatched");
+        let unknown = Route::from_path("/v1/jobs/a/files/b/c");
+        assert_eq!(
+            (unknown.name(), unknown.access()),
+            ("unmatched", Access::Catalog)
+        );
     }
 }

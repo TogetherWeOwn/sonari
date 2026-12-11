@@ -197,7 +197,7 @@ async fn handle(
     route: Route<'_>,
     log: &mut RequestLog,
 ) -> std::result::Result<Response, ApiError> {
-    let caller = if matches!(route, Route::Health) {
+    let caller = if route.access() == Access::Public {
         None
     } else {
         let caller = authenticate(req, env, route.access()).await?;
@@ -391,7 +391,7 @@ fn configured_grant(
 
 fn denial(access: Access) -> ApiError {
     match access {
-        Access::AnyKey | Access::Catalog => ApiError::UNAUTHORIZED,
+        Access::Public | Access::AnyKey | Access::Catalog => ApiError::UNAUTHORIZED,
         Access::Owner | Access::Download => ApiError::FORBIDDEN,
     }
 }

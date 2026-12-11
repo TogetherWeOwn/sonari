@@ -66,12 +66,12 @@ mod tests {
                 methods,
                 "{template}"
             );
-            let (access, denial) = match (route, route.access()) {
-                (Route::Health, _) => ("public", "405"),
-                (_, Access::AnyKey) => ("any-key", "401"),
-                (_, Access::Catalog) => ("catalog", "401"),
-                (_, Access::Owner) => ("owner", "403"),
-                (_, Access::Download) => ("download", "403"),
+            let (access, denial) = match route.access() {
+                Access::Public => ("public", "405"),
+                Access::AnyKey => ("any-key", "401"),
+                Access::Catalog => ("catalog", "401"),
+                Access::Owner => ("owner", "403"),
+                Access::Download => ("download", "403"),
             };
             for method in methods {
                 let operation = &operations[&method];
@@ -96,7 +96,7 @@ mod tests {
                         "{template} must document the route's authentication failure"
                     );
                 }
-                if matches!(route, Route::Health) {
+                if route.access() == Access::Public {
                     assert_eq!(operation["security"], serde_json::json!([]));
                 } else {
                     assert!(

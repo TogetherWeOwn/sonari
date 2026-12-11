@@ -29,6 +29,7 @@ pub enum Scope {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
+    Public,
     AnyKey,
     Catalog,
     Owner,
@@ -176,7 +177,7 @@ impl Policies {
 
     pub fn authorize(&self, identity: Identity, access: Access) -> Result<String, u16> {
         let denied = match access {
-            Access::AnyKey | Access::Catalog => 401,
+            Access::Public | Access::AnyKey | Access::Catalog => 401,
             Access::Owner | Access::Download => 403,
         };
         let label = match identity {
@@ -185,7 +186,7 @@ impl Policies {
             Identity::Revoked(_) | Identity::Unknown => return Err(denied),
         };
         let allowed = match access {
-            Access::AnyKey => true,
+            Access::Public | Access::AnyKey => true,
             Access::Owner => false,
             Access::Catalog => self.policy(&label).allows(Scope::Catalog),
             Access::Download => self.policy(&label).allows(Scope::Download),
