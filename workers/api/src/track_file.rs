@@ -31,13 +31,49 @@ pub(crate) struct TrackFile {
     pub(crate) format_id: u8,
     pub(crate) bit_depth: Option<u64>,
     pub(crate) sampling_rate: Option<f64>,
-    restrictions: Vec<String>,
+    restrictions: Vec<StoreCode>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(transparent)]
+pub(crate) struct StoreCode(String);
+
+impl StoreCode {
+    pub(crate) fn parse(raw: &str, sensitive: &[&str]) -> Option<Self> {
+        let code = match raw {
+            "Track is not streamable" | "Track is not available for streaming" => {
+                "TrackNotStreamable"
+            }
+            _ => raw,
+        };
+        // Upstream descriptions and arbitrary strings may echo sensitive request data.
+        let is_store_code = code
+            .strip_prefix("TrackRestrictedBy")
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix.len() <= 48
+                    && suffix.bytes().all(|byte| byte.is_ascii_alphabetic())
+            })
+            || code == "TrackNotStreamable";
+        (is_store_code && !sensitive.iter().any(|value| code.contains(value)))
+            .then(|| Self(code.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<&str> for StoreCode {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
 }
 
 enum Reply {
     File(TrackFile),
-    FormatRestricted(String),
-    Restricted(Option<String>),
+    FormatRestricted(StoreCode),
+    Restricted(Option<StoreCode>),
     RejectedApp,
 }
 
@@ -108,11 +144,11 @@ async fn resolve_quality(
         match send(format).await? {
             Reply::File(file) => return Ok(file),
             Reply::FormatRestricted(code) => restriction = Some(code),
-            Reply::Restricted(code) => return Err(ApiError::track_restricted(code.as_deref())),
+            Reply::Restricted(code) => return Err(ApiError::track_restricted(code.as_ref())),
             Reply::RejectedApp => return Err(ApiError::CREDENTIALS),
         }
     }
-    Err(ApiError::track_restricted(restriction.as_deref()))
+    Err(ApiError::track_restricted(restriction.as_ref()))
 }
 
 fn secret(env: &Env, name: &str) -> Option<Redacted> {
@@ -287,7 +323,7 @@ fn interpret(
     let restrictions = restriction_codes(body, sensitive);
     let refusal = restrictions
         .iter()
-        .find(|code| !is_format_restriction(code));
+        .find(|code| !is_format_restriction(code.as_str()));
     if refusal.is_some() || (status == 200 && body["sample"] == true) {
         return Ok(Reply::Restricted(refusal.cloned()));
     }
@@ -330,33 +366,16 @@ fn rejects_app(message: &str) -> bool {
         || message == "invalidrequestsignature"
 }
 
-fn restriction_codes(body: &Value, sensitive: &[&str]) -> Vec<String> {
+fn restriction_codes(body: &Value, sensitive: &[&str]) -> Vec<StoreCode> {
     let mut codes = Vec::new();
     let restrictions = body["restrictions"].as_array().into_iter().flatten();
     for candidate in restrictions.chain([&body["code"], &body["message"]]) {
-        let Some(raw) = candidate.as_str().or_else(|| candidate["code"].as_str()) else {
+        let code = candidate.as_str().or_else(|| candidate["code"].as_str());
+        let Some(code) = code.and_then(|raw| StoreCode::parse(raw, sensitive)) else {
             continue;
         };
-        let code = match raw {
-            "Track is not streamable" | "Track is not available for streaming" => {
-                "TrackNotStreamable"
-            }
-            _ => raw,
-        };
-        // Upstream descriptions and arbitrary strings may echo sensitive request data.
-        let is_store_code = code
-            .strip_prefix("TrackRestrictedBy")
-            .is_some_and(|suffix| {
-                !suffix.is_empty()
-                    && suffix.len() <= 48
-                    && suffix.bytes().all(|byte| byte.is_ascii_alphabetic())
-            })
-            || code == "TrackNotStreamable";
-        if is_store_code
-            && !sensitive.iter().any(|value| code.contains(value))
-            && !codes.iter().any(|known| known == code)
-        {
-            codes.push(code.to_owned());
+        if !codes.contains(&code) {
+            codes.push(code);
         }
     }
     codes

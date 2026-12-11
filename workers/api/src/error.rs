@@ -5,6 +5,8 @@ use catalog_core::{
 use serde_json::{json, Value};
 use worker::{Response, Result};
 
+use crate::track_file::StoreCode;
+
 #[derive(Clone)]
 pub(crate) struct ApiError {
     status: u16,
@@ -167,9 +169,9 @@ impl ApiError {
         self.restriction.as_deref()
     }
 
-    pub(crate) fn track_restricted(restriction: Option<&str>) -> Self {
+    pub(crate) fn track_restricted(restriction: Option<&StoreCode>) -> Self {
         Self {
-            restriction: restriction.map(Box::from),
+            restriction: restriction.map(|code| Box::from(code.as_str())),
             ..Self::TRACK_RESTRICTED
         }
     }

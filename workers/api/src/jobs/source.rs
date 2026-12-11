@@ -94,6 +94,7 @@ pub(super) fn job_query() -> Result<Query, SourceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::track_file::StoreCode;
 
     #[test]
     fn source_failures_keep_safe_codes_and_bounded_retry_hints() {
@@ -114,9 +115,8 @@ mod tests {
             assert_eq!(error.retry_after, 300);
             assert_eq!(error.restriction, None);
         }
-        let error = SourceError::from_upstream(ApiError::track_restricted(Some(
-            "TrackRestrictedByTerritory",
-        )));
+        let code = StoreCode::parse("TrackRestrictedByTerritory", &[]);
+        let error = SourceError::from_upstream(ApiError::track_restricted(code.as_ref()));
         assert_eq!(error.code, "track_restricted");
         assert!(!error.retryable);
         assert_eq!(
