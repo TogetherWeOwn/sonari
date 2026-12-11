@@ -8,11 +8,10 @@ NOW = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)
 def iso(h): return (NOW - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
 class FakeCF:
-    def __init__(self, scripts=(), d1=(), r2=(), domains=(), r2_full=(), kv=(), kv_seen=None, queues=(),
-                 hyperdrive=(), propagate=True):
+    def __init__(self, scripts=(), r2=(), domains=(), r2_full=(), kv=(), kv_seen=None, queues=(), propagate=True):
         self.kv_marks = dict(kv_seen or {})
-        self.data = {"workers/scripts": list(scripts), "d1/database": list(d1), "r2/buckets": list(r2),
-                     "queues": list(queues), "storage/kv/namespaces": list(kv), "hyperdrive/configs": list(hyperdrive), "workers/domains": list(domains)}
+        self.data = {"workers/scripts": list(scripts), "r2/buckets": list(r2),
+                     "queues": list(queues), "storage/kv/namespaces": list(kv), "workers/domains": list(domains)}
         self.deleted, self.r2_full, self.propagate = [], set(r2_full), propagate
         self.bindings, self.patched, self.failures = {}, [], set()
         self.http = lambda *a, **k: (200, {})
@@ -41,9 +40,8 @@ class FakeCF:
             bucket = path.split("/objects/")[0]
             self.r2_full.remove(bucket.split("/")[-1])
         elif self.propagate:
-            for collection, field in (("workers/scripts", "id"), ("d1/database", "uuid"),
-                                      ("r2/buckets", "name"), ("queues", "queue_id"),
-                                      ("storage/kv/namespaces", "id"), ("hyperdrive/configs", "id")):
+            for collection, field in (("workers/scripts", "id"), ("r2/buckets", "name"),
+                                      ("queues", "queue_id"), ("storage/kv/namespaces", "id")):
                 if path.startswith(collection + "/"):
                     self.data[collection] = [entry for entry in self.data[collection]
                                              if entry[field] != path.split("/")[-1].split("?")[0]]
@@ -59,29 +57,35 @@ def run(cf, *args, prs=None):
 class T(unittest.TestCase):
     def test_merged_pr_site_deleted_with_all_resources(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr42-api", "created_on": iso(1), "modified_on": iso(1)}],
-                    d1=[{"name": "ts-sonari-pr42-db", "uuid": "u1", "created_at": iso(1)}],
                     r2=[{"name": "ts-sonari-pr42-files", "creation_date": iso(1)}])
         rc, out = run(cf, "--apply", prs={42: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr42-api?force=true", "d1/database/u1", "r2/buckets/ts-sonari-pr42-files"])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr42-api?force=true", "r2/buckets/ts-sonari-pr42-files"])
     def test_merged_pr_deletes_every_resource_type_in_order(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr6-api", "created_on": iso(1), "modified_on": iso(1)}],
-                    d1=[{"name": "ts-sonari-pr6-db", "uuid": "u6", "created_at": iso(1)}],
                     r2=[{"name": "ts-sonari-pr6-files", "creation_date": iso(1)}],
                     queues=[{"queue_name": "ts-sonari-pr6-jobs", "queue_id": "q6", "created_on": iso(1), "modified_on": iso(1)},
                             {"queue_name": "sonari-jobs", "queue_id": "qreal", "created_on": iso(900)}],
-                    kv=[{"title": "ts-sonari-pr6-kv", "id": "k6"}],
-                    hyperdrive=[{"name": "ts-sonari-pr6-pg", "id": "h6", "created_on": iso(1)},
-                                {"name": "sonari-pg", "id": "hreal", "created_on": iso(900)}])
+                    kv=[{"title": "ts-sonari-pr6-kv", "id": "k6"}])
         rc, out = run(cf, "--apply", prs={6: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr6-api?force=true", "queues/q6", "hyperdrive/configs/h6",
-                                      "storage/kv/namespaces/k6", "d1/database/u6", "r2/buckets/ts-sonari-pr6-files"])
-    def test_queue_and_hyperdrive_only_site_deleted_when_old(self):
-        cf = FakeCF(queues=[{"queue_name": "ts-sonari-load-jobs", "queue_id": "q1", "created_on": iso(80), "modified_on": iso(80)}],
-                    hyperdrive=[{"name": "ts-sonari-load-pg", "id": "h1", "created_on": iso(80)}])
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-pr6-api?force=true", "queues/q6",
+                                      "storage/kv/namespaces/k6", "r2/buckets/ts-sonari-pr6-files"])
+    def test_queue_only_site_deleted_when_old(self):
+        cf = FakeCF(queues=[{"queue_name": "ts-sonari-load-jobs", "queue_id": "q1", "created_on": iso(80), "modified_on": iso(80)}])
         run(cf, "--apply")
-        self.assertEqual(cf.deleted, ["queues/q1", "hyperdrive/configs/h1"])
+        self.assertEqual(cf.deleted, ["queues/q1"])
+    def test_every_workflow_sweep_command_parses(self):
+        root = pathlib.Path(__file__).resolve().parents[3]
+        commands = [line.split("test_site_sweep.py", 1)[1].split("|")[0].split()
+                    for workflow in sorted((root / ".github/workflows").glob("*.yml"))
+                    for line in workflow.read_text().splitlines() if "scripts/test_site_sweep.py" in line]
+        self.assertTrue(commands)
+        for argv in commands:
+            with self.subTest(argv=argv):
+                argv = [arg.replace('"$TEST_SITE_KEY"', "pr1") for arg in argv]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(S.main(argv, cf=FakeCF(), now=NOW, pr_lookup=lambda n: "open"), 0)
     def test_open_recent_pr_kept(self):
         cf = FakeCF(scripts=[{"id": "ts-sonari-pr7-api", "created_on": iso(2), "modified_on": iso(1)}])
         rc, out = run(cf, "--apply")

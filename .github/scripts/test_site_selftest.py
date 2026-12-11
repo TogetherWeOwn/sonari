@@ -43,7 +43,7 @@ try:
         time.sleep(5)
     else:
         raise SystemExit(f"{now()} test site never answered at {url} (last: {last})")
-    rc = S.main(["--project", "sonari", "--apply", "--no-databases", "--only", name, "--max-hours", "0"])
+    rc = S.main(["--project", "sonari", "--apply", "--only", name, "--max-hours", "0"])
     assert rc == 0, f"sweep rc {rc}"
     c, _ = S.http("GET", f"{base}/workers/scripts/{name}/settings", tok)
     assert c == 404, f"worker still there after sweep: {c}"

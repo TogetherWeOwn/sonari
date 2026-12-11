@@ -130,15 +130,12 @@ class Cloudflare:
 def script_missing(body):
     return any(error.get("code") == 10007 for error in body.get("errors") or [])
 
-def inventory(cf, prefix, now=None, *, read_kv=True, include_databases=True):
+def inventory(cf, prefix, now=None, *, read_kv=True):
     items = []
     for w in cf.get_all("workers/scripts"):
         if w["id"].startswith(prefix):
             items.append({"kind": "worker", "name": w["id"], "id": w["id"],
                           "created": ts(w.get("created_on")), "modified": ts(w.get("modified_on"))})
-    for d in cf.get_all("d1/database") if include_databases else ():
-        if d["name"].startswith(prefix):
-            items.append({"kind": "d1", "name": d["name"], "id": d["uuid"], "created": ts(d.get("created_at")), "modified": None})
     for b in cf.get_all("r2/buckets"):
         if b["name"].startswith(prefix):
             items.append({"kind": "r2", "name": b["name"], "id": b["name"], "created": ts(b.get("creation_date")), "modified": None})
@@ -150,10 +147,6 @@ def inventory(cf, prefix, now=None, *, read_kv=True, include_databases=True):
         if k["title"].startswith(prefix):
             seen = cf.kv_seen(k["id"], now) if read_kv else None
             items.append({"kind": "kv", "name": k["title"], "id": k["id"], "created": seen, "modified": None})
-    for h in cf.get_all("hyperdrive/configs") if include_databases else ():
-        if h["name"].startswith(prefix):
-            items.append({"kind": "hyperdrive", "name": h["name"], "id": h["id"],
-                          "created": ts(h.get("created_on")), "modified": ts(h.get("modified_on"))})
     return items
 
 def site_key(name, prefix):
@@ -190,7 +183,7 @@ def decide(groups, now, idle_h, max_h, pr_lookup):
             out[key] = f"idle over {idle_h} h"
     return out
 
-ORDER = {"worker": 0, "queue": 1, "hyperdrive": 2, "kv": 3, "d1": 4, "r2": 5}
+ORDER = {"worker": 0, "queue": 1, "kv": 2, "r2": 3}
 
 def queue_attachments(cf, item):
     queue = cf.read(f"queues/{item['id']}")
@@ -259,14 +252,10 @@ def remove(cf, item):
     k = item["kind"]
     if k == "worker":
         return cf.delete(f"workers/scripts/{item['id']}?force=true")
-    if k == "d1":
-        return cf.delete(f"d1/database/{item['id']}")
     if k == "queue":
         return cf.delete(f"queues/{item['id']}")
     if k == "kv":
         return cf.delete(f"storage/kv/namespaces/{item['id']}")
-    if k == "hyperdrive":
-        return cf.delete(f"hyperdrive/configs/{item['id']}")
     if k == "r2":
         path = f"r2/buckets/{item['id']}"
         ok, code, body = cf.delete(path)
@@ -369,31 +358,31 @@ def cleanup(cf, key, items):
         deleted += 1
     return deleted, 0
 
-def verify_cleanup(cf, prefix, include_databases, keys, failed):
-    remaining = inventory(cf, prefix, read_kv=False, include_databases=include_databases)
+def verify_cleanup(cf, prefix, keys, failed):
+    remaining = inventory(cf, prefix, read_kv=False)
     pending = sum(site_key(item["name"], prefix) in keys for item in remaining)
     for delay in PROPAGATION_DELAYS:
         if failed or not pending:
             break
         time.sleep(delay)
-        remaining = inventory(cf, prefix, read_kv=False, include_databases=include_databases)
+        remaining = inventory(cf, prefix, read_kv=False)
         pending = sum(site_key(item["name"], prefix) in keys for item in remaining)
     return len(remaining), pending
 
-def delete_site(cf, prefix, key, include_databases, allow_storage_leftovers=False):
+def delete_site(cf, prefix, key, allow_storage_leftovers=False):
     target = prefix + key
-    items = [item for item in inventory(cf, prefix, read_kv=False, include_databases=include_databases)
+    items = [item for item in inventory(cf, prefix, read_kv=False)
              if site_key(item["name"], prefix) == target]
     if items:
         check_scope(cf, prefix, items)
         report_inventory(cf, items, True)
     _, failed = cleanup(cf, target, items)
-    _, remaining = verify_cleanup(cf, prefix, include_databases, {target}, failed)
+    _, remaining = verify_cleanup(cf, prefix, {target}, failed)
     print(f"{target}: {remaining} resources remaining")
     if not (failed or remaining):
         return 0
     if allow_storage_leftovers:
-        left = [item for item in inventory(cf, prefix, read_kv=False, include_databases=include_databases)
+        left = [item for item in inventory(cf, prefix, read_kv=False)
                 if site_key(item["name"], prefix) == target]
         if left and all(item["kind"] == "r2" for item in left):
             print(f"::warning::{target}: {len(left)} private bucket(s) left for the daily sweep")
@@ -408,7 +397,6 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
     ap.add_argument("--max-hours", type=float, default=24)
     ap.add_argument("--only", help="limit to one site key or resource name")
     ap.add_argument("--delete-key", help="delete one site immediately and check that all its resources are gone")
-    ap.add_argument("--no-databases", action="store_true", help="skip D1 and Hyperdrive for Workers-only sites")
     ap.add_argument("--allow-storage-leftovers", action="store_true",
                     help="with --delete-key, warn instead of failing when only private R2 buckets remain")
     a = ap.parse_args(argv)
@@ -421,12 +409,12 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
             ap.error("--delete-key requires --apply and cannot be used with --only")
     cf = cf or Cloudflare(os.environ["CLOUDFLARE_API_TOKEN"], os.environ["CLOUDFLARE_ACCOUNT_ID"])
     if a.delete_key is not None:
-        return delete_site(cf, prefix, a.delete_key, not a.no_databases, a.allow_storage_leftovers)
+        return delete_site(cf, prefix, a.delete_key, a.allow_storage_leftovers)
     now = now or dt.datetime.now(dt.timezone.utc)
     if pr_lookup is None:
         repo, gh = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")
         pr_lookup = (lambda n: pr_state(repo, n, gh)) if repo and gh else (lambda n: None)
-    items = inventory(cf, prefix, now, include_databases=not a.no_databases)
+    items = inventory(cf, prefix, now)
     groups = {}
     for i in items:
         groups.setdefault(site_key(i["name"], prefix), []).append(i)
@@ -451,7 +439,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
                 for item in items:
                     if item["kind"] == "kv":
                         cf.kv_seen(item["id"], now, mark=True)
-        remaining, due_remaining = verify_cleanup(cf, prefix, not a.no_databases, doomed, failed)
+        remaining, due_remaining = verify_cleanup(cf, prefix, doomed, failed)
         print(f"verified inventory: {remaining} test resources remaining, {due_remaining} due")
     print(f"summary: {len(groups)} test sites, {len(doomed)} due, {deleted} resources deleted, {failed} failed")
     return int(bool(failed or due_remaining))

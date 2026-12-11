@@ -713,7 +713,7 @@ def manage_rehearsal(args):
     key = REHEARSAL_KEYS[stage]
     if command == "rehearsal-cleanup":
         cf = Cloudflare(required("CLOUDFLARE_API_TOKEN"), required("CLOUDFLARE_ACCOUNT_ID"))
-        raise SystemExit(delete_site(cf, prefix, key, include_databases=False))
+        raise SystemExit(delete_site(cf, prefix, key))
 
     site = prefix + key
     subdomain = required("WORKERS_DEV_SUBDOMAIN")
@@ -862,7 +862,7 @@ def test_site_coexistence(key):
         print(f"Coexistence rehearsal at {base_url} for {sha}", flush=True)
         session_coexistence.exercise(base_url, sha, (owner, reader))
     finally:
-        if delete_site(cf, prefix, key, include_databases=False):
+        if delete_site(cf, prefix, key):
             raise SystemExit("Coexistence site cleanup did not pass")
 
 

@@ -1,5 +1,7 @@
+from contextlib import redirect_stdout
 import importlib
 from copy import deepcopy
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 deploy = importlib.import_module("deploy-worker")
+from test_test_site_sweep import FakeCF
 
 
 class TestSiteDeploy(unittest.TestCase):
@@ -32,6 +35,19 @@ class TestSiteDeploy(unittest.TestCase):
             deploy.rehearsal_policy(raw, "rehearsal-client", callback, "different-signing-key")
         with self.assertRaises(ValueError):
             deploy.rehearsal_policy(raw, "missing-client", callback, signing_key)
+
+    @patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account"})
+    @patch.object(deploy, "Cloudflare")
+    def test_rehearsal_cleanup_deletes_only_the_rehearsal_site(self, cloudflare):
+        cloudflare.return_value = cf = FakeCF(scripts=[
+            {"id": "ts-sonari-rehearsalprod-rehearsal", "created_on": "2026-12-01T00:00:00Z"},
+            {"id": "ts-sonari-pr1-api", "created_on": "2026-12-01T00:00:00Z"},
+        ])
+        argv = ["deploy-worker.py", "rehearsal-cleanup", "production"]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as done:
+            deploy.main()
+        self.assertEqual(done.exception.code, 0)
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-rehearsalprod-rehearsal?force=true"])
 
     @patch.dict(os.environ, {"OWNER_API_KEY": "configured-owner", "QOBUZ_APP_SECRET": "configured-app"})
     def test_load_credentials_are_generated_or_synthetic(self):
