@@ -2,7 +2,7 @@ pub(crate) mod registry;
 
 use std::collections::BTreeSet;
 
-use catalog_core::jobs::{hex, reader_label, utc_day, Policies, Scope, OWNER};
+use catalog_core::jobs::{hex, utc_day, Identity, Policies, Scope, OWNER};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use worker::{console_log, Context, Env, Request, Response};
@@ -257,20 +257,27 @@ fn configured_keys(
     owner: &Caller,
     policies: &Policies,
 ) -> Result<Vec<(String, [u8; 32], bool)>, ApiError> {
+    let readers = reader_hashes(&reader_keys(env))?;
+    Ok(configured(owner.hash, policies, &readers))
+}
+
+pub(crate) fn configured(
+    owner: [u8; 32],
+    policies: &Policies,
+    readers: &[[u8; 32]],
+) -> Vec<(String, [u8; 32], bool)> {
     let mut seen = BTreeSet::new();
-    Ok(std::iter::once((OWNER.to_owned(), owner.hash, false))
-        .chain(
-            policies
-                .service_keys()
-                .map(|(label, hash, revoked)| (label.to_owned(), hash, revoked)),
-        )
-        .chain(
-            reader_hashes(&reader_keys(env))?
-                .into_iter()
-                .map(|hash| (reader_label(&hash), hash, false)),
-        )
-        .filter(|(_, hash, _)| seen.insert(*hash))
-        .collect())
+    std::iter::once(owner)
+        .chain(policies.service_keys().map(|(_, hash, _)| hash))
+        .chain(readers.iter().copied())
+        .filter(|hash| seen.insert(*hash))
+        .filter_map(|hash| match policies.identify(&hash, &owner, readers) {
+            Identity::Owner => Some((OWNER.to_owned(), hash, false)),
+            Identity::Service(label) | Identity::Reader(label) => Some((label, hash, false)),
+            Identity::Revoked(label) => Some((label, hash, true)),
+            Identity::Unknown => None,
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -348,7 +355,28 @@ fn usage_days(from: Option<&str>, to: Option<&str>, now: u64) -> Result<Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use catalog_core::jobs::reader_label;
     use serde_json::{json, to_value};
+
+    #[test]
+    fn inventory_labels_a_shared_credential_as_authentication_does() {
+        let [owner, service, revoked, reader] = [[1; 32], [2; 32], [3; 32], [4; 32]];
+        let raw = json!({
+            "service-a": {"key_sha256": hex(&service), "scopes": ["catalog"]},
+            "service-b": {"key_sha256": hex(&revoked), "revoked": true},
+        });
+        let policies = Policies::parse(Some(&raw.to_string())).unwrap();
+        let mut keys = configured(owner, &policies, &[reader, service, revoked, owner]);
+        keys.sort();
+        let mut expected = vec![
+            (OWNER.to_owned(), owner, false),
+            ("service-a".to_owned(), service, false),
+            ("service-b".to_owned(), revoked, true),
+            (reader_label(&reader), reader, false),
+        ];
+        expected.sort();
+        assert_eq!(keys, expected);
+    }
 
     #[test]
     fn usage_dates_are_inclusive_canonical_and_bounded_by_retention() {

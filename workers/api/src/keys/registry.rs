@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use catalog_core::jobs::{callback_signature, hex, reader_label, unhex32, OWNER};
+use catalog_core::jobs::{callback_signature, hex, unhex32, OWNER};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::{
@@ -326,20 +326,13 @@ impl Registry {
 
 fn configured_keys(
     env: &Env,
-    bootstrap: &str,
+    owner: [u8; 32],
 ) -> Result<BTreeMap<String, (String, bool)>, ApiError> {
-    let policies = jobs::policies(env)?;
     let readers = reader_hashes(&reader_keys(env))?;
-    let mut keys = BTreeMap::from([(bootstrap.to_owned(), (OWNER.to_owned(), false))]);
-    for (label, hash, revoked) in policies.service_keys() {
-        keys.entry(key_id(&hash))
-            .or_insert_with(|| (label.to_owned(), revoked));
-    }
-    for hash in readers {
-        keys.entry(key_id(&hash))
-            .or_insert_with(|| (reader_label(&hash), false));
-    }
-    Ok(keys)
+    Ok(super::configured(owner, &jobs::policies(env)?, &readers)
+        .into_iter()
+        .map(|(label, hash, revoked)| (key_id(&hash), (label, revoked)))
+        .collect())
 }
 
 fn last_used_key(id: &str) -> String {
@@ -510,11 +503,12 @@ async fn execute(storage: &Storage, env: &Env, command: Command) -> worker::Resu
         return Ok(Reply::Role(role));
     }
     let owner = owner_secret(env).map_err(|_| Error::RustError("missing_owner_key".into()))?;
-    let bootstrap = key_id(&Sha256::digest(owner.as_bytes()).into());
+    let owner: [u8; 32] = Sha256::digest(owner.as_bytes()).into();
+    let bootstrap = key_id(&owner);
     let current = registry.current(&bootstrap);
     match command {
         Command::List { actor } if actor == current => {
-            let configured = configured_keys(env, &bootstrap)
+            let configured = configured_keys(env, owner)
                 .map_err(|_| Error::RustError("invalid_key_configuration".into()))?;
             let mut keys = registry.inventory(configured, &bootstrap, now);
             for key in &mut keys {
@@ -542,7 +536,7 @@ async fn execute(storage: &Storage, env: &Env, command: Command) -> worker::Resu
             if id == current {
                 return Ok(Reply::Rejected(Rejection::CannotRevokeCurrentOwner));
             }
-            let configured = configured_keys(env, &bootstrap)
+            let configured = configured_keys(env, owner)
                 .map_err(|_| Error::RustError("invalid_key_configuration".into()))?;
             if !registry.retired.contains_key(&id)
                 && !registry.revoked.contains(&id)
