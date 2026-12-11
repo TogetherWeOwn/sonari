@@ -151,3 +151,15 @@ pub async fn retry_unauthorized<T, S>(
         result => result,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_prints_redacted() {
+        let secret = Secret::new("fake-user-token".into()).unwrap();
+        let printed = format!("{secret} {secret:?}");
+        assert!(!printed.contains("fake-user-token"), "{printed}");
+    }
+}
