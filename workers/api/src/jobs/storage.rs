@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use catalog_core::jobs::{multipart_etag, object_checksum, Job, PartBuffer, R2Usage, PART_BYTES};
+use catalog_core::jobs::{
+    multipart_etag, object_checksum, Job, PartBuffer, R2Usage, OUTPUT_PART_BYTES, PART_BYTES,
+};
 use futures_util::{stream, stream::LocalBoxStream, StreamExt};
 use worker::{Bucket, Env, Error, HttpMetadata};
 
@@ -9,7 +11,6 @@ use super::source::{Chunks, SourceError};
 use crate::cost::{self, Phase};
 
 pub(super) const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
 pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), SourceError> {

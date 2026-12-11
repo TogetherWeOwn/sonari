@@ -9,10 +9,9 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use catalog_core::jobs::{PartBuffer, PART_BYTES};
+use catalog_core::jobs::{PartBuffer, OUTPUT_PART_BYTES, PART_BYTES};
 use catalog_core::tagger::{Tagger, Tags};
 
-const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 const INPUT_FLAC: &[u8] = include_bytes!("../src/tagger/testdata/input.flac");
 
 struct Counting;

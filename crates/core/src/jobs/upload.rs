@@ -1,5 +1,6 @@
 /// R2 multipart parts must all share one size except the last, and be at least 5 MiB.
 pub const PART_BYTES: usize = 6 * 1024 * 1024;
+pub const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 
 /// R2 computes the multipart ETag from the concatenated binary checksums of the parts.
 pub fn multipart_etag(parts: impl Iterator<Item = String>) -> Option<String> {
