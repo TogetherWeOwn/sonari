@@ -655,7 +655,7 @@ async fn serve_job_file(
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-    let key = object_key(job.output_id(), name);
+    let key = object_key(job.output_id(), &file.name);
     let head = req.inner().method() == "HEAD";
     let header = |name| req.headers().get(name).map_err(|_| ApiError::INTERNAL);
     let if_none_match = header("If-None-Match")?;
