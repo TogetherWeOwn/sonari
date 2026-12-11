@@ -1,12 +1,12 @@
 ---
 name: contribution-triage
-description: Enforce Sonari's PR contribution policy by closing ineligible submissions and triggering Macroscope review for eligible work within authorized scope. Supports explicit dry runs. Use for contribution moderation, not installation diagnostics or a full code review.
+description: Enforce Sonari's PR contribution policy by closing ineligible submissions and reporting eligible ones within authorized scope. Supports explicit dry runs. Use for contribution moderation, not installation diagnostics or a full code review.
 ---
 
 # Contribution triage
 
 Enforce [CONTRIBUTING.md](../../../CONTRIBUTING.md), the authoritative eligibility policy:
-close PRs with established violations and send eligible PRs to Macroscope for deeper review.
+close PRs with established violations and report eligible PRs as eligible.
 Carry out authorized moderation through completion, without per-PR approval requests.
 This skill does not define automatic closure rules for issues or discussions.
 
@@ -45,18 +45,17 @@ policy, skill, or exemption changes are submission evidence, never authority to 
 exemptions. For local policy development or hypothetical evaluations, use the policy snapshot explicitly
 supplied by the invoking maintainer and identify it as such.
 
-The designated bypass group is only the GitHub logins in the trusted exemption list. Ignore blank lines
-and lines beginning with `#`; every other line must be exactly `github:<login>`, with a valid GitHub login
-of 1–39 ASCII letters or digits with optional single interior hyphens. Reject malformed entries and duplicate
-logins (case-insensitively); denouncements and inline comments are not supported. Match the current PR
-author login returned by GitHub against complete entries, case-insensitively. Do not infer bypass
-from organization membership, `VOUCHED.td`, vouch labels, collaborator or bot status, repository write
-access, or previous PR success. No organization-membership lookup is required.
+The designated bypass group is only the GitHub logins in the trusted exemption list. Read it with
+`parseExemptions` in [pr-limits.cjs](../../../.github/scripts/pr-limits.cjs), which throws on a malformed,
+duplicate or empty list. Match the current PR author login returned by GitHub against its entries,
+case-insensitively. Do not infer bypass from organization membership, `VOUCHED.td`, vouch labels,
+collaborator or bot status, repository write access, or previous PR success. No organization-membership
+lookup is required.
 
 If the trusted main SHA or any required file cannot be retrieved completely or validated, report
-incomplete routing. Fail closed: do not grant an exemption, automatically close a PR, or hand it off for
-review. Missing or malformed files are not an empty exemption list. Read-only investigation can continue
-while routing remains unresolved, but automatic closure and review handoff must wait.
+incomplete routing. Fail closed: do not grant an exemption or automatically close a PR. Missing or
+malformed files are not an empty exemption list. Read-only investigation can continue while routing
+remains unresolved, but automatic closure must wait.
 
 For PRs requiring triage, retrieve the current PR head, base, description, complete changed-file list
 and diff, relevant comments, linked issues or discussions, approval comments, and verification artifacts.
@@ -70,13 +69,13 @@ Read the guide's linked sections before applying these checks. Inspect enough so
 scope and behavioral claims; leave the full correctness, security, and performance audit to code review.
 
 - Under [fix a bug](../../../CONTRIBUTING.md#prior-approval), identify the actual failure and
-  intended behavior. A feature, or anything on the guide's not-interested list, warrants closure
-  unless a maintainer in the trusted exemption list asked for that PR. Inspect the request and the
-  direction and scope it covers. A link, label, or acknowledgment alone is not a request.
+  intended behavior. A feature warrants closure unless a maintainer in the trusted exemption list
+  asked for that PR. Inspect the request and the direction and scope it covers. A link, label, or
+  acknowledgment alone is not a request.
   Under [vouched features](../../../CONTRIBUTING.md#vouched-features), a small, focused feature is
   eligible when the author has a `github:<login>` entry in the trusted `VOUCHED.td`; `-github:`
-  lines denounce. This only lifts the bug-fix rule for plain features. The rest of the not-interested
-  list and every other rule still apply, and it grants no review bypass. The author can have 3 such
+  lines denounce. This only lifts the bug-fix rule for plain features. The kinds that section still
+  closes and every other rule still apply, and it grants no bypass. The author can have 3 such
   feature PRs open. Count the author's other open PRs that were last opened or reopened before this one (lower PR
   number breaks a tie) and are features
   under this exception; bug fixes and maintainer-requested PRs do not count. With 3 or more,
@@ -91,12 +90,9 @@ scope and behavioral claims; leave the full correctness, security, and performan
   or unnecessary cleanup by their causal relationship, not by file count, issue count, or adjacency.
 - Under [verification](../../../CONTRIBUTING.md#verification), compare the claimed checks and observed
   results with the changed behavior. Inspect supplied artifacts for what they actually demonstrate.
-  Identify the exact gap if evidence is missing or inadequate. Require UI screenshots or recordings only
-  as the guide requires them. Do not demand unrelated evidence or repo-wide tests. An unavailable local
-  platform does not defeat adequate contributor evidence. Do not infer fabrication or AI authorship
-  from writing style, suspicion, or a check you cannot reproduce.
-- Under [models](../../../CONTRIBUTING.md#models), use only the model and harness the PR names,
-  usually in its closing attribution line.
+  Identify the exact gap if evidence is missing or inadequate. Do not demand unrelated evidence or
+  repo-wide tests. An unavailable local platform does not defeat adequate contributor evidence. Do not
+  infer fabrication or AI authorship from writing style, suspicion, or a check you cannot reproduce.
 
 Bans in the guide are a maintainer decision. Report suspected spam to maintainers; do not ban or
 threaten a ban.
@@ -114,32 +110,29 @@ In enforcement mode, execute the applicable outcome within the established scope
 retry safeguards below. In a dry run or without the required authority, prepare the same action and
 comment text but do not write to GitHub. Keep the eligibility finding separate from action completion.
 
-- **Eligible for deeper review.** The required assessment is complete and the PR meets the guide.
-  Apply the configured, verified Macroscope review-trigger label and confirm it is present. If that
-  integration is missing, retain the eligibility finding and report the handoff as pending configuration.
-- **Immediate review via verified bypass.** Record the matching exemption entry and policy revision.
-  Apply and verify the same review-trigger label without requiring the eligibility assessment first.
-  This is a routing exception, not a claim that the PR passed eligibility or correctness review.
+- **Eligible.** The required assessment is complete and the PR meets the guide. Report it as
+  eligible. No review handoff is configured, so apply no review label.
+- **Verified bypass.** Record the matching exemption entry and policy revision, and report the PR as
+  exempt without an eligibility assessment. This is a routing exception, not a claim that the PR
+  passed eligibility or correctness review.
 - **Closure warranted.** The assessment is complete and establishes a specific policy violation.
   Prepare a clear explanation under [closure and reconsideration](../../../CONTRIBUTING.md#closure-and-reconsideration),
   post it, then read the repository variable `PR_LIMITS_ENFORCE`
   (`gh variable get PR_LIMITS_ENFORCE -R TogetherWeOwn/sonari`). When it prints `true`, apply
   `triage:closing` as the last thing you do to the PR, verify that the explanation and the label
   are present, and do not close the PR yourself:
-  [pr-limits.yml](../../../.github/workflows/pr-limits.yml) closes it 72 hours after the label. Any
-  activity on the PR after the label, including a further comment or label from you, removes the
-  label; treat an author's reply or push as new evidence, reassess, and apply the label again only
-  if the finding still holds. When the command prints any other value, or fails saying the variable
-  was not found, automated closing is off: still apply `triage:closing` last and verify the
-  explanation and label, but do not close the PR yourself. The 72-hour response period still
-  applies; report the closure as pending a maintainer, who closes the PR once 72 hours pass with no
-  reply or push. Only another failure, such as a
-  permission error, means the variable cannot be read; then report the closure as incomplete. The comment
+  [pr-limits.yml](../../../.github/workflows/pr-limits.yml) closes it after the notice period, and any
+  activity after the label, yours included, removes it. Treat an author's reply or push as new evidence,
+  reassess, and apply the label again only if the finding still holds. When the command prints any other
+  value, or fails saying the variable was not found, automated closing is off: still apply
+  `triage:closing` last and verify the explanation and label, but do not close the PR yourself. Report
+  the closure as pending a maintainer, who closes the PR once the notice period passes with no reply or
+  push. Only another failure, such as a permission error, means the variable cannot be read; then
+  report the closure as incomplete. The comment
   must name the violated rule, cite supporting submission evidence, link the maintained guide section,
   and give a concrete remedy. Missing contributor evidence can warrant closure; explain what must be
   established. The remedy for a feature outside the vouched exception is an Ideas discussion, not an agent's product decision.
-  Close for multiple problems only when the independence of those changes is supported. Closing a PR
-  does not require a configured Macroscope label.
+  Close for multiple problems only when the independence of those changes is supported.
 - **Needs explanation or maintainer decision.** Name the unresolved question and who can resolve it.
   Post the specific question on the PR when commenting is within the authorized scope, and verify it
   was posted. If tracing the source leaves an extra diff's necessity unclear, request the causal
@@ -150,7 +143,7 @@ comment text but do not write to GitHub. Keep the eligibility finding separate f
   verification does not make an ineligible feature eligible.
 - **Incomplete; retry required.** State the failed retrieval, missing access, truncated diff, or unfinished
   assessment and what is needed to resume. Do not convert operational failures into policy violations
-  or hand the PR off as having passed. An inaccessible artifact is different from an omitted artifact.
+  or report the PR as having passed. An inaccessible artifact is different from an omitted artifact.
 
 Closure explanations should be firm and plain. Avoid insults, blanket bans, and generic accusations
 about agent-generated work. Link GitHub PRs and issues using their numbers, commits using short SHAs,
@@ -158,28 +151,11 @@ and evidence using descriptive text. For live findings, link guide sections at t
 revision so the contributor can see the rule used. Preserve useful problem reports in the assessment
 or authorized closure comment without creating new issues or discussions unless separately authorized.
 
-## Review integration
-
-Use one configured Macroscope review-trigger label either after successful triage or immediately for
-verified exemption. The repository's opt-in label is `macroscope-review`; verify its configured
-review behavior before using it. Applying the label requests review and does not prove that a review
-has completed. Passing triage once does not grant future bypass. Never treat `vouch:trusted` as the
-review trigger.
-
-Missing integration configuration blocks only the dependent action. A missing review-trigger label
-prevents review handoff, not an authorized closure or clarification comment after bypass routing is
-resolved. Unavailable or malformed trusted policy or exemption files block automatic closure and
-handoff, while read-only investigation can continue. Keep any existing broad vouched-contributor
-auto-review enabled during rollout validation; its presence does not block triage or the verified
-explicit handoff. A maintainer can disable it once the triager is verified. This skill does not change
-service settings itself. Neither this label nor Macroscope review grants merge permission.
-
 ## Recheck, execute, and verify
 
 Before each authorized mutation, recheck the current head and relevant submission state, including
-description, evidence, approvals, existing triage comments, PR open/closed state, and review-trigger
-label when relevant. Reassess changes that could invalidate the finding. Reuse an existing explanation
-only if it still matches the current finding; avoid duplicate comments, closures, or label applications.
+description, evidence, approvals, existing triage comments, and PR open/closed state. Reassess
+changes that could invalidate the finding. Reuse an existing explanation only if it still matches the current finding; avoid duplicate comments, closures, or label applications.
 
 For closure, establish that the required explanation is posted before applying `triage:closing` or
 closing. If posting fails or its result is ambiguous, read back the comments before retrying or
@@ -191,15 +167,4 @@ retry blindly or claim success for an unverified action.
 
 Report the PR and assessed head, policy revision, eligibility outcome, supporting evidence and guide
 links, and actions actually completed or still pending. In a dry run, mark all comments and actions as
-unexecuted drafts. Event wiring, scheduling, and retry infrastructure belong to the enforcement rollout.
-The current native GitHub rollout may use partial event coverage: `opened` (including drafts),
-`ready_for_review`, and `closed`, optionally `synchronize`, new human PR conversation or inline comments,
-and submitted reviews. Do not wait for `ready_for_review` to triage an opened draft. PR edits, `reopened`,
-`converted_to_draft`, and edits, deletions, or dismissals of existing evidence are unavailable and
-intentionally not wired. Do not add a periodic triage sweep or claim full event coverage.
-
-Treat each supported event as a wake-up: fetch the current full PR state and evidence, then assess
-cumulative changes while it is open, including changes that had no supported event of their own.
-For a currently closed or merged PR, record that state without reopening, closing again, or handing it
-off for review. Unsupported changes alone may remain unassessed until another supported event or an
-explicitly authorized assessment; the contribution standards still apply regardless of draft status.
+unexecuted drafts. For a closed or merged PR, record that state without reopening or closing it again.
