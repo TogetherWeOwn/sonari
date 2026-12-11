@@ -1259,4 +1259,111 @@ mod tests {
         assert!(needs_alarm(Some(2 * 1_000_000 + ALARM_MS as i64), now));
         assert_eq!(ALARM_DELAY.as_millis(), u128::from(ALARM_MS));
     }
+
+    fn body<'a>(source: &'a str, header: &str) -> &'a str {
+        let start = source
+            .find(header)
+            .unwrap_or_else(|| panic!("no `{header}`"));
+        let line = source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let close = format!("\n{}}}", &source[line..start]);
+        let end = source[start..]
+            .find(&close)
+            .unwrap_or_else(|| panic!("no end to `{header}`"));
+        &source[start..start + end]
+    }
+
+    /// These orderings span R2, KV, Queues and Durable Object storage, which no host test can run.
+    #[test]
+    fn each_durable_step_runs_before_the_step_that_relies_on_it() {
+        let rules = [
+            (
+                "the upload checkpoint commits before the track object becomes visible in R2",
+                include_str!("audio.rs"),
+                "pub(super) async fn store_track(",
+                "Idempotent::checkpoint(",
+                "copy_track(",
+            ),
+            (
+                "the copy is queued before the transfer lease ends",
+                include_str!("audio.rs"),
+                "async fn hand_off_copy(",
+                "send_to_copies(",
+                "Command::Handoff",
+            ),
+            (
+                "recovery is armed before a new job or its replay record commits",
+                include_str!("ledger.rs"),
+                "async fn create_job(",
+                "arm(storage, now)",
+                "job_batch(&job)",
+            ),
+            (
+                "a retired upload's checkpoint is cleared under the current lease before the abort",
+                include_str!("transfer.rs"),
+                "pub async fn open(",
+                "self.save_checkpoint(None)",
+                "upload.abort()",
+            ),
+            (
+                "a part's ETag is kept before its checkpoint is sent, so a lost reply keeps the parts",
+                include_str!("transfer.rs"),
+                "async fn write_part(",
+                "checkpoint.parts.push(",
+                "self.save_checkpoint(",
+            ),
+            (
+                "a resumed finish reads back a possible commit before completing the upload",
+                include_str!("transfer.rs"),
+                "async fn finish(",
+                ".get(&key)",
+                ".complete(",
+            ),
+            (
+                "the generation is recorded before KV publication",
+                include_str!("../refresh.rs"),
+                "pub(crate) async fn publish<",
+                "checkpoint.save(storage)",
+                "self.write_saved(",
+            ),
+            (
+                "a refresh stores its recovery deferral",
+                include_str!("../refresh.rs"),
+                "pub(crate) async fn begin(",
+                "RECOVERY_MS",
+                "self.save(storage)",
+            ),
+            (
+                "the bundle refresh stores its deferral before its upstream outcome is unknown",
+                include_str!("../credentials.rs"),
+                "pub(crate) async fn coordinate(",
+                ".begin(storage)",
+                "fetch_bundle(",
+            ),
+            (
+                "the session refresh stores its deferral before its upstream outcome is unknown",
+                include_str!("../session.rs"),
+                "pub(crate) async fn coordinate(",
+                ".begin(storage)",
+                "login(",
+            ),
+            (
+                "an unreadable batch is retried, never acked",
+                include_str!("consumer.rs"),
+                "pub(crate) async fn consume(",
+                "batch.retry_all",
+                "return;",
+            ),
+        ];
+        for (rule, source, function, first, then) in rules {
+            let body = body(source, function);
+            let at = |step| {
+                body.find(step)
+                    .unwrap_or_else(|| panic!("{rule}: `{step}` is gone from `{function}`"))
+            };
+            assert!(
+                at(first) < at(then),
+                "{rule}: `{first}` must come before `{then}`"
+            );
+        }
+    }
 }
