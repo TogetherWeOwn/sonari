@@ -644,10 +644,7 @@ async fn serve_job_file(
     job: &Job,
     name: &str,
 ) -> Result<Response, ApiError> {
-    let file = job
-        .files()
-        .find(|file| file.name == name)
-        .ok_or(ApiError::NOT_FOUND)?;
+    let (file, key) = job.stored_file(name).ok_or(ApiError::NOT_FOUND)?;
     let title = job.tracks.iter().find_map(|track| {
         track.file.as_ref().filter(|file| file.name == name)?;
         track.title.as_deref()
@@ -655,7 +652,6 @@ async fn serve_job_file(
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-    let key = object_key(job.output_id(), &file.name);
     let head = req.inner().method() == "HEAD";
     let header = |name| req.headers().get(name).map_err(|_| ApiError::INTERNAL);
     let if_none_match = header("If-None-Match")?;

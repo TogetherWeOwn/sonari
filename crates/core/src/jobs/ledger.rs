@@ -460,6 +460,11 @@ impl Job {
             .chain(self.assets.iter().filter_map(|asset| asset.file.as_ref()))
     }
 
+    pub fn stored_file(&self, name: &str) -> Option<(&StoredFile, String)> {
+        let file = self.files().find(|file| file.name == name)?;
+        Some((file, super::object_key(self.output_id(), &file.name)))
+    }
+
     pub fn summary(&self) -> Value {
         json!({
             "id": self.id,
@@ -2412,6 +2417,22 @@ mod tests {
         assert_eq!(album.tracks[0].retry_count, MAX_ATTEMPTS - 1);
         assert!(album.tracks[0].upload.is_none());
         assert_eq!(meta.acquire(&mut album, 0, 4, now), Acquire::Skip);
+    }
+
+    #[test]
+    fn a_job_serves_only_a_file_it_recorded_under_its_output_prefix() {
+        let mut job = job("j1", 1, false);
+        job.output_id = Some("first-run".into());
+        job.tracks[0].file = Some(StoredFile {
+            name: "01-01-7.flac".into(),
+            bytes: 10,
+            content_type: "audio/flac".into(),
+            format_id: Some(27),
+        });
+        assert!(job.stored_file("01-01.flac").is_none());
+        let (file, key) = job.stored_file("01-01-7.flac").unwrap();
+        assert_eq!(file.content_type, "audio/flac");
+        assert_eq!(key, "jobs/first-run/01-01-7.flac");
     }
 
     #[test]
