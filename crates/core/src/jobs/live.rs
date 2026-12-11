@@ -31,10 +31,6 @@ impl Manifest {
         let manifest: Self = serde_json::from_slice(body).ok()?;
         (manifest.size > 0 && manifest.piece_bytes == PIECE_BYTES).then_some(manifest)
     }
-
-    pub fn pieces(&self) -> u64 {
-        self.size.div_ceil(PIECE_BYTES)
-    }
 }
 
 pub fn live_prefix(job: &str, track: usize) -> String {
