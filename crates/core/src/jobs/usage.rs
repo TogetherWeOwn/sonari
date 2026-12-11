@@ -1,8 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// R2 operations made by this Worker in one UTC day. The Worker is the bucket's only client
-/// (no public access), so its own counts are the bucket's billable class A/B operations.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct R2Usage {
     pub class_a: u64,
@@ -22,10 +20,8 @@ impl R2Usage {
     }
 }
 
-/// `YYYY-MM-DD` for a Unix time in milliseconds (UTC).
 pub fn utc_day(ms: u64) -> String {
     let days = (ms / 86_400_000) as i64;
-    // Civil-from-days (Howard Hinnant), valid for the proleptic Gregorian calendar.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -44,7 +40,6 @@ struct ObjectTotals {
     stored_bytes: u64,
 }
 
-/// Object counts and bytes grouped by storage prefix.
 #[derive(Default, Serialize)]
 pub struct R2Inventory {
     #[serde(rename = "tmp/")]
@@ -71,7 +66,6 @@ impl R2Inventory {
         totals.stored_bytes += bytes;
     }
 
-    /// Return the object count and stored bytes across all prefixes.
     pub fn totals(&self) -> (u64, u64) {
         let (mut objects, mut stored_bytes) = (0, 0);
         for prefix in [&self.tmp, &self.cache, &self.jobs, &self.audio, &self.other] {
@@ -82,18 +76,14 @@ impl R2Inventory {
     }
 }
 
-/// Retained audio (`audio/`) is kept indefinitely. The R2 free tier is 10 GB (decimal); the
-/// watch line counts the days left until this part of it.
+/// The R2 free tier is 10 GB (decimal); the watch line counts the days left until this part
+/// of it.
 pub const RETAINED_WATCH_BYTES: u64 = 8_000_000_000;
 
-/// How the retained audio (`audio/`) changed since the previous day's snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct RetainedWatch {
     pub retained_bytes: u64,
-    /// Signed: refreshing tags can rewrite an object smaller. Absent without a previous snapshot.
     pub retained_growth_bytes: Option<i64>,
-    /// Days until `RETAINED_WATCH_BYTES` at the day's growth, to one decimal. Absent when the
-    /// growth is unknown or not positive. Zero once the bound is reached.
     pub days_to_8gb: Option<f64>,
 }
 
@@ -117,14 +107,11 @@ impl RetainedWatch {
 }
 
 impl R2Inventory {
-    /// Bytes under the retained-audio prefix.
     pub fn retained_bytes(&self) -> u64 {
         self.audio.stored_bytes
     }
 }
 
-/// The daily log line Finance reads. `previous_retained` is the retained-audio byte count the
-/// previous day's report saw, if any.
 pub fn daily_usage_entry(
     day: &str,
     inventory: Option<R2Inventory>,
@@ -221,7 +208,6 @@ mod tests {
     #[test]
     fn retained_watch_projects_days_to_the_bound() {
         let gb = 1_000_000_000;
-        // The 12-05 figures: 0.25 GB to 1.37 GB is about 1.12 GB a day.
         let watch = RetainedWatch::new(1_372_715_007, Some(250_000_000));
         assert_eq!(watch.retained_growth_bytes, Some(1_122_715_007));
         assert_eq!(watch.days_to_8gb, Some(5.9));

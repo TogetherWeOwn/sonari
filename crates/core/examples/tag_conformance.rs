@@ -1,5 +1,3 @@
-//! Emits conformance samples for the external readers in .github/scripts/tag_conformance.py.
-
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::{env, fs, io};

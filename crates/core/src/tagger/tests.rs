@@ -31,7 +31,6 @@ fn tags() -> Tags {
     }
 }
 
-/// Compares against `testdata/<name>`; `UPDATE_GOLDEN=1 cargo test` rewrites it.
 fn golden(name: &str, actual: &[u8]) {
     let path = format!("{}/src/tagger/testdata/{name}", env!("CARGO_MANIFEST_DIR"));
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
@@ -51,7 +50,6 @@ fn chunked(audio: &[u8], size: usize) -> Vec<u8> {
     out
 }
 
-/// Offset of the first FLAC frame.
 fn flac_audio_start(file: &[u8]) -> usize {
     let mut at = 4;
     loop {
@@ -336,7 +334,6 @@ fn reads_jpeg_and_png_dimensions() {
     assert_eq!(picture_size(b"not an image"), (0, 0));
 }
 
-/// `fLaC` + STREAMINFO from the fixture, then `blocks`, then `audio`.
 fn flac_with(blocks: &[(u8, Vec<u8>)], audio: &[u8]) -> Vec<u8> {
     let mut file = b"fLaC".to_vec();
     file.push(0);
@@ -590,7 +587,6 @@ fn fingerprint_follows_what_the_writers_emit() {
     changed(&|t| t.work = None);
     changed(&|t| t.cover = None);
     changed(&|t| t.cover.as_mut().unwrap().data.push(0));
-    // Input the writers drop does not change the file, so it does not change the digest.
     let mut same = tags();
     same.title = Some("  Night Drive (Live)  ".into());
     same.label = Some("Example Records".into());

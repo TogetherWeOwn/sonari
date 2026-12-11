@@ -1,14 +1,9 @@
-//! Store metadata -> file tags.
-
 use super::upstream::{Album, Image, Track};
 use super::{
     artists, cover_image, credited_composers, performer_composers, performers, replaygain_values,
 };
 use crate::tagger::Tags;
 
-/// Tags for `track`. `album` (e.g. from an album lookup with its track list) wins over the
-/// album embedded in the track; its track list gives per-disc track totals.
-/// The cover is left empty: fetch one of [`cover_urls`] and set it.
 pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
     let album = album.or(track.album.as_deref());
     let credits = performers(track.credits.performers.as_deref().unwrap_or_default());
@@ -106,7 +101,6 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
     }
 }
 
-/// Cover image URLs for `track`, largest first.
 pub fn cover_urls(track: &Track, album: Option<&Album>) -> Vec<String> {
     let image: Option<&Image> = track
         .image
@@ -143,8 +137,6 @@ fn with_version(title: &str, version: Option<&str>) -> String {
     }
 }
 
-/// Tracks on this disc when the album's track list is known; otherwise the album total,
-/// but only for single-disc albums where that is the same number.
 fn track_total(album: &Album, disc: Option<u32>, discs: Option<u32>) -> Option<u32> {
     let listed = album.tracks.as_ref().and_then(|page| page.items.as_ref());
     let complete = listed.is_some_and(|items| {

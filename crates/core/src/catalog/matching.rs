@@ -1,6 +1,3 @@
-//! Match candidates: the identifiers a caller needs to line a catalog track up with its own
-//! record (ISRC, album UPC, disc/track number, duration, available quality).
-
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -12,9 +9,7 @@ pub use text::Credit;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Match {
-    /// `track/search` results.
     Tracks,
-    /// Every track of one `album/get` release.
     Album,
 }
 
@@ -58,8 +53,6 @@ impl Match {
             }
             Self::Album => {
                 let mut album: Album = serde_json::from_str(body)?;
-                // The fetched release is the identity (UPC, title, quality fallback) a UPC
-                // lookup asked for, so drop any shorter album copy embedded in a track.
                 let mut tracks = album
                     .tracks
                     .take()
@@ -78,7 +71,6 @@ impl Match {
     }
 }
 
-/// Normalise a UPC/EAN/GTIN to the 13-digit form the store uses.
 pub fn upc(input: &str) -> Option<String> {
     let digits = input.trim();
     if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -92,7 +84,6 @@ pub fn upc(input: &str) -> Option<String> {
     }
 }
 
-/// Restores the leading zeros of a numeric UPC so it reads as the 13-digit code `upc()` accepts.
 fn canonical_upc(value: &str) -> String {
     if value.len() < 13 && !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
         format!("{value:0>13}")
@@ -101,8 +92,6 @@ fn canonical_upc(value: &str) -> String {
     }
 }
 
-/// Whether two digit strings name the same product code. Upstream may send a UPC as a
-/// number, which drops its leading zeros.
 pub fn same_upc(upstream: &str, code: &str) -> bool {
     let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
     !upstream.is_empty()
@@ -153,8 +142,6 @@ impl Preferences {
     }
 }
 
-/// Adds a heuristic confidence from 0 to 100 and an explanation, then orders candidates.
-/// Upstream relevance and track order break ties. UPC confidence identifies the release.
 pub fn rank(items: &mut [Value], identity: Identity<'_>, preferences: Preferences) {
     for item in items.iter_mut() {
         let (points, mut reasons, explicit) = match identity {

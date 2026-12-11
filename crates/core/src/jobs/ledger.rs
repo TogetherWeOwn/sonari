@@ -5,49 +5,34 @@ use serde_json::{json, Value};
 
 use super::{CreateRequest, JobKind, Plan, Priority, LIVE_JOBS_IN_FLIGHT_LIMIT};
 
-/// A track transfer holds an account slot at most this long; a crashed consumer frees it on expiry.
 pub const LEASE_MS: u64 = 20 * 60 * 1_000;
-/// Total transfer attempts per track, including lost deliveries that took a lease.
 pub const MAX_ATTEMPTS: u32 = 3;
-/// Extra track attempts shared by the whole job.
 pub const MAX_JOB_RETRIES: u32 = 6;
 const TRANSFER_INTERVAL_MS: u64 = 2_000;
-/// A live track that is waiting for the start interval keeps background tracks from taking
-/// the next start for this long.
 const LIVE_HOLD_MS: u64 = 3_000;
-/// Transfers live tracks may run at once, in addition to the background cap.
 const LIVE_TRANSFERS: usize = 2;
 /// Live queues, one transfer consumer each: the platform adds a second consumer to one queue
 /// too slowly for a live track to wait on it.
 pub const LIVE_LANES: u8 = LIVE_TRANSFERS as u8;
 pub const MAX_RETRY_AFTER_SECONDS: u32 = 300;
 pub const SESSION_CONFLICT_CODE: &str = "session_conflict";
-/// The Worker could not reach this ledger mid-track, for example while a deploy restarts it.
 pub const LEDGER_UNAVAILABLE_CODE: &str = "job_ledger_unavailable";
-/// Attempts per track that a ledger outage may return to the retry budget.
 pub const MAX_LEDGER_RETRIES: u32 = 8;
 
-/// Delay before retrying a failed transfer. A server hint can extend the backoff up to the cap.
 pub fn track_retry_delay(attempt: u32, jitter: f64, retry_after: u32) -> u32 {
     let base = 8 << attempt.saturating_sub(1).min(5);
     let delay = base + (f64::from(base) * jitter.clamp(0.0, 1.0) / 2.0) as u32;
     delay.max(retry_after).min(MAX_RETRY_AFTER_SECONDS)
 }
 
-/// Identity for both the R2 object and its in-flight lease. IDs are canonical decimal numbers.
 pub fn track_cache_key(id: &str, quality: u8) -> Option<String> {
     let id = id.parse::<u64>().ok().filter(|&id| id > 0)?;
     Some(format!("audio/v1/{id}/{quality}"))
 }
-/// Callback deliveries before giving up.
 pub const CALLBACK_ATTEMPTS: u32 = 8;
-/// A job still open after this long no longer counts against its key (lost queue messages).
 pub const STALE_JOB_MS: u64 = 12 * 60 * 60 * 1_000;
-/// An open job with no ledger activity and no live lease for this long gets its messages resent.
 pub const REDISPATCH_MS: u64 = 30 * 60 * 1_000;
-/// One callback delivery holds its claim this long, so duplicate deliveries do not race.
 pub const CALLBACK_CLAIM_MS: u64 = 60 * 1_000;
-/// A callback this far past its due time with no attempt gets re-enqueued.
 pub const CALLBACK_REDRIVE_MS: u64 = 10 * 60 * 1_000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -81,18 +66,12 @@ pub struct StoredFile {
     pub format_id: Option<u8>,
 }
 
-/// Custom metadata on a job track copy naming the ETag of the retained object it copies.
 pub const SOURCE_ETAG_METADATA: &str = "source-etag";
 
-/// Expected identity persisted before making a complete track object visible in R2.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct UploadCheckpoint {
     pub file: StoredFile,
-    /// The ETag of the retained object a job copy streams from. Checkpoints written
-    /// before job copies became single writes hold the copy's own R2 ETag.
     pub etag: String,
-    /// The transfer that stored the retained object passes the copy to the copy queue and
-    /// frees its transfer slot. The first copy lease afterwards writes `file` as recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub handoff: bool,
 }
@@ -102,7 +81,6 @@ impl UploadCheckpoint {
         self.file.bytes == size && self.etag == etag
     }
 
-    /// Match a stored job object by its own ETag or by its [`SOURCE_ETAG_METADATA`].
     pub fn matches_object(&self, size: u64, etag: &str, source_etag: Option<&str>) -> bool {
         self.matches(size, etag) || source_etag.is_some_and(|source| self.matches(size, source))
     }
@@ -115,7 +93,6 @@ pub struct TrackTask {
     pub number: u32,
     pub title: Option<String>,
     pub isrc: Option<String>,
-    /// File name without extension; the extension follows the format the upstream served.
     pub stem: String,
     pub state: TaskState,
     pub attempts: u32,
@@ -127,14 +104,12 @@ pub struct TrackTask {
     pub retry_count: u32,
     #[serde(default)]
     pub last_error_code: Option<String>,
-    /// The recognized store reason behind the current `track_restricted` error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restriction: Option<String>,
     #[serde(default)]
     pub upload: Option<UploadCheckpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<TransferCheckpoint>,
-    /// Attempts returned to the budget because the ledger was unreachable.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ledger_retries: u32,
 }
@@ -143,7 +118,6 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-/// Where a track is in its transfer, as reported on job status.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrackStage {
@@ -155,10 +129,6 @@ pub enum TrackStage {
 }
 
 impl TrackTask {
-    /// The stage and byte counters read from state the ledger already holds. Nothing here
-    /// needs a ledger write: a running track's stage follows the checkpoints it saves.
-    /// Failed tracks report no stage. `bytes_total` stays unknown until the first part
-    /// of a fresh transfer is checkpointed.
     pub fn progress(&self) -> TrackProgress {
         let (stage, bytes_done, bytes_total) = match self.state {
             TaskState::Failed => (None, None, None),
@@ -205,8 +175,6 @@ pub struct TrackProgress {
     pub bytes_total: Option<u64>,
 }
 
-/// Identifies the immutable CDN representation across signed URLs. The URL itself
-/// never enters the ledger.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SourceVersion {
     pub bytes: u64,
@@ -214,8 +182,6 @@ pub struct SourceVersion {
     pub format_id: u8,
 }
 
-/// The temporary R2 upload and contiguous prefix committed by its current or
-/// preceding queue delivery. Part numbers are implicit and start at one.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TransferCheckpoint {
     pub generation: u64,
@@ -256,27 +222,20 @@ pub struct Callback {
     pub attempts: u32,
     pub last_status: Option<u16>,
     pub at: Option<u64>,
-    /// When the next attempt is due.
     pub next_at: Option<u64>,
-    /// A delivery in progress holds the callback until this time.
     pub claimed_until: Option<u64>,
-    /// Token of the latest claim; only that delivery may record its result.
     pub claim_token: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Job {
     pub id: String,
-    /// Label of the key that created the job (policy and audit trail).
     pub key: String,
-    /// SHA-256 (hex) of the exact credential that created the job. Only that credential can
-    /// read it, and callbacks stop if it is revoked or replaced.
     #[serde(default)]
     pub key_sha256: String,
     kind: JobKind,
     #[serde(default)]
     pub priority: Priority,
-    // Older Workers can still process the job as an album after a rollback.
     #[serde(default)]
     playlist: bool,
     pub catalog_id: String,
@@ -284,16 +243,12 @@ pub struct Job {
     pub title: Option<String>,
     pub upc: Option<String>,
     pub created_at: u64,
-    /// Started time of the current retry. Creation time remains the public job's identity.
     #[serde(default)]
     pub retry_started_at: Option<u64>,
-    /// After cancellation, write to a fresh prefix while the old prefix is swept.
     #[serde(default)]
     pub output_id: Option<String>,
-    /// Keep a job readable until its newest idempotency record expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_until: Option<u64>,
-    /// Last ledger activity; reconciliation resends work for jobs that stall.
     pub touched_at: u64,
     pub finished_at: Option<u64>,
     #[serde(default)]
@@ -306,7 +261,6 @@ pub struct Job {
     pub assets: Vec<AssetTask>,
     #[serde(default)]
     pub retries_used: u32,
-    /// Optional shared limit on extra track transfers and automatic callback deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
 }
@@ -467,7 +421,6 @@ impl Job {
             .count()
     }
 
-    /// Tracks still waiting for or holding a transfer slot. A cancelled or finished job holds none.
     pub fn open_tracks(&self) -> usize {
         if self.cancelled || self.finished_at.is_some() {
             return 0;
@@ -475,7 +428,6 @@ impl Job {
         self.count(TaskState::Queued) + self.count(TaskState::Running)
     }
 
-    /// The job detail plus its place on the account-wide transfer queue.
     pub fn status_detail(&self, tracks_ahead: usize) -> Value {
         let mut value = self.detail();
         value["queue"] = json!({ "tracks_ahead": tracks_ahead });
@@ -489,7 +441,6 @@ impl Job {
             .chain(self.assets.iter().filter_map(|asset| asset.file.as_ref()))
     }
 
-    /// Progress counters shared by the status route and the callback body.
     pub fn summary(&self) -> Value {
         json!({
             "id": self.id,
@@ -622,12 +573,10 @@ fn callback_rejected(status: Option<u16>) -> bool {
     status.is_some_and(|status| (300..500).contains(&status) && status != 408 && status != 429)
 }
 
-/// Exponential backoff for callback deliveries: 30 s doubling, capped at one hour.
 pub fn callback_delay(attempts: u32) -> u32 {
     30u32.saturating_mul(1 << attempts.min(7)).min(3_600)
 }
 
-/// Lease owner for direct downloads; job ids are never empty.
 const DIRECT: &str = "";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -635,7 +584,6 @@ pub struct Lease {
     pub job: String,
     pub track: usize,
     pub until: u64,
-    /// Identifies the delivery that holds the slot; only it may complete the track.
     pub token: u64,
     #[serde(default)]
     pub audio_key: Option<String>,
@@ -643,15 +591,10 @@ pub struct Lease {
     recover_only: bool,
     #[serde(default)]
     discarded: bool,
-    /// Serves a track from retained audio. It makes no upstream request, so it takes no
-    /// account transfer slot and does not advance the transfer start interval.
     #[serde(default)]
     copy: bool,
-    /// The first copy lease after a handoff spent no transfer attempt, so a ledger outage
-    /// has none to return.
     #[serde(default)]
     uncharged: bool,
-    /// Holds the transfer slot reserved for live tracks instead of a background one.
     #[serde(default)]
     live: bool,
 }
@@ -660,29 +603,22 @@ pub struct Lease {
 pub struct ActiveJob {
     pub id: String,
     pub since: u64,
-    /// Live jobs have their own limit and do not count toward the key's job cap.
     #[serde(default)]
     pub live: bool,
-    /// The live queue that carries this job's track. Each lane has its own consumer, so two
-    /// live tracks in different lanes transfer at once.
     #[serde(default)]
     pub lane: u8,
 }
 
-/// Cross-job state: active jobs per key, account-wide transfer leases and pending callbacks.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Meta {
     pub active: BTreeMap<String, Vec<ActiveJob>>,
     pub leases: Vec<Lease>,
     pub next_token: u64,
-    /// Jobs whose completion callback is still pending.
     pub callbacks: Vec<String>,
     #[serde(default)]
     pub next_transfer_at: u64,
-    /// While a live track waits for the next transfer start, background tracks wait too.
     #[serde(default)]
     pub live_waiting_until: u64,
-    /// Cancelled job prefixes to sweep again after any outstanding writes have ended.
     #[serde(default)]
     pub cleanup: BTreeMap<String, u64>,
 }
@@ -696,7 +632,6 @@ pub enum Admission {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Promotion {
     Promoted,
-    /// The key already holds its maximum of open live jobs.
     Busy,
 }
 
@@ -710,17 +645,11 @@ pub enum Retry {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Acquire {
-    /// The caller holds a slot and must call `complete` with this token when done.
     Go { token: u64 },
-    /// No slot free, or another delivery of the same message holds it; try again later.
     Wait,
-    /// The start interval or the last failed attempt's backoff has yet to elapse.
     Later(u32),
-    /// The transfer budget is exhausted. This lease may only verify a committed object.
     Recover { token: u64 },
-    /// The track has neither transfer attempts nor a checkpoint left.
     Exhausted,
-    /// Nothing to do: the track already finished or the job is gone.
     Skip,
 }
 
@@ -740,35 +669,25 @@ pub enum Outcome {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Completion {
-    /// Re-deliver the track message.
     pub retry: bool,
-    /// The job just finished and has a callback to send.
     pub notify: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Claim {
-    /// Send now; the caller holds the claim (with this token) until it records the attempt.
     Go { token: u64 },
-    /// Not due yet, or another delivery holds the claim; look again after this many seconds.
     Later(u32),
-    /// Nothing left to send.
     Drop,
 }
 
-/// What reconciliation decided for one job.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Reconcile {
-    /// Track messages to resend.
     pub tracks: Vec<usize>,
-    /// Resend the cover/booklet message.
     pub assets: bool,
-    /// Enqueue a callback delivery.
     pub callback: bool,
 }
 
 impl Meta {
-    /// Cancel open work, returning whether a completion callback was armed.
     pub fn cancel(&mut self, job: &mut Job, now: u64) -> bool {
         if job.is_terminal() {
             return false;
@@ -797,7 +716,6 @@ impl Meta {
         false
     }
 
-    /// Stale jobs stop counting against the cap while they await reconciliation.
     pub fn jobs_in_flight(&self, label: &str, now: u64) -> usize {
         self.open_jobs(label, now, false)
     }
@@ -835,8 +753,6 @@ impl Meta {
         Admission::Admitted
     }
 
-    /// The live lane with the fewest open live jobs, across every key: queue consumers are
-    /// account-wide.
     fn free_lane(&self, now: u64) -> u8 {
         (0..LIVE_LANES)
             .min_by_key(|&lane| {
@@ -853,7 +769,6 @@ impl Meta {
             .unwrap_or(0)
     }
 
-    /// The live lane of an open job; 0 for any other.
     pub fn lane(&self, id: &str) -> u8 {
         self.active
             .values()
@@ -862,7 +777,6 @@ impl Meta {
             .map_or(0, |open| open.lane)
     }
 
-    /// Make an open track job live: it leaves the key's job cap and takes a live place.
     pub fn promote(&mut self, job: &mut Job, now: u64) -> Promotion {
         if job.is_live() {
             return Promotion::Promoted;
@@ -882,11 +796,7 @@ impl Meta {
         Promotion::Promoted
     }
 
-    /// Open jobs that were admitted before `job` and so have their track messages ahead of
-    /// its own on the queue. Empty while `job` has a transfer running (it holds the slot),
-    /// has no open track left, or is not open.
     pub fn jobs_ahead(&self, job: &Job, now: u64) -> Vec<String> {
-        // Live tracks have their own slot, so they neither wait for nor delay the others.
         if job.open_tracks() == 0 || job.count(TaskState::Running) > 0 || job.is_live() {
             return Vec::new();
         }
@@ -912,7 +822,6 @@ impl Meta {
         ahead.into_iter().map(|(_, id)| id).collect()
     }
 
-    /// Reserve the key's slot and reopen work. Cancellation removed every output.
     pub fn retry(
         &mut self,
         job: &mut Job,
@@ -961,7 +870,6 @@ impl Meta {
             track.transfer = None;
             track.ledger_retries = 0;
         }
-        // Old deliveries retain their account slots until they end, but cannot commit a result.
         for lease in self.leases.iter_mut().filter(|lease| lease.job == job.id) {
             lease.discarded = true;
         }
@@ -980,7 +888,6 @@ impl Meta {
         self.leases.len()
     }
 
-    /// Jobs reconciliation should look at.
     pub fn watched(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .active
@@ -1000,7 +907,6 @@ impl Meta {
             .find(|lease| lease.job == job && lease.track == track && lease.until > now)
     }
 
-    /// Background transfer slots in use. Copies from retained audio and live tracks do not hold one.
     fn transfers_in_flight(&self) -> usize {
         self.leases
             .iter()
@@ -1022,9 +928,6 @@ impl Meta {
         self.acquire_as(job, index, max_concurrency, false, now)
     }
 
-    /// Lease a track that the caller serves from retained audio. The lease is per track, so
-    /// duplicate deliveries still wait, but it is outside the account transfer cap and the
-    /// transfer start interval: the caller must never open an upstream transfer under it.
     pub fn acquire_copy(&mut self, job: &mut Job, index: usize, now: u64) -> Acquire {
         self.acquire_as(job, index, 1, true, now)
     }
@@ -1048,8 +951,6 @@ impl Meta {
         if task.retry_at > now {
             return Acquire::Later(seconds_until(task.retry_at, now));
         }
-        // A copy reads an object that already exists, so it neither waits for nor blocks a
-        // fill of the same audio.
         let audio_key = track_cache_key(&task.track_id, job.quality).filter(|_| !copy);
         let held = self.leases.iter().any(|lease| {
             (lease.job == job.id && lease.track == index)
@@ -1071,8 +972,6 @@ impl Meta {
                 return Acquire::Later(seconds);
             }
         }
-        // The transfer that handed this track on already spent its attempt, and the copy
-        // is not a retry.
         let handed_off = copy && task.upload.as_ref().is_some_and(|upload| upload.handoff);
         let recover = !handed_off && !can_attempt(task.attempts, job.retries_used, job.max_retries);
         if recover && task.upload.is_none() {
@@ -1147,9 +1046,6 @@ impl Meta {
         true
     }
 
-    /// End the transfer lease `token` holds without completing the track: the copy into the
-    /// job continues from the copy queue under its own lease. Needs the upload checkpoint
-    /// that was recorded with `handoff` set. The track stays running.
     pub fn handoff(&mut self, job: &mut Job, index: usize, token: u64, now: u64) -> bool {
         let Some(position) = self.leases.iter().position(|lease| {
             lease.job == job.id
@@ -1184,8 +1080,6 @@ impl Meta {
                 .is_some_and(|track| !track.state.terminal())
     }
 
-    /// Take an account-wide transfer slot for a direct (non-job) download. Direct slots share
-    /// the cap and start interval with job transfers and expire after [`LEASE_MS`] if never released.
     pub fn acquire_direct(&mut self, max_concurrency: u32, now: u64) -> Option<u64> {
         self.leases.retain(|lease| lease.until > now);
         if self.transfer_retry_after(now, false).is_some()
@@ -1211,8 +1105,6 @@ impl Meta {
         Some(token)
     }
 
-    /// Seconds until the next transfer may start. A background transfer also waits for a live
-    /// track that is waiting for that start.
     pub fn transfer_retry_after(&self, now: u64, live: bool) -> Option<u32> {
         let due = if live {
             self.next_transfer_at
@@ -1222,14 +1114,11 @@ impl Meta {
         (due > now).then(|| seconds_until(due, now))
     }
 
-    /// Free the direct slot `token` holds. Unknown or job tokens are ignored.
     pub fn release_direct(&mut self, token: u64) {
         self.leases
             .retain(|lease| !(lease.job == DIRECT && lease.token == token));
     }
 
-    /// Record a track result from the delivery holding `token`. A result from a delivery whose
-    /// lease was taken over by another delivery is ignored.
     pub fn complete(
         &mut self,
         job: &mut Job,
@@ -1238,8 +1127,6 @@ impl Meta {
         outcome: Outcome,
         now: u64,
     ) -> Completion {
-        // Only the delivery holding the outstanding lease may record a result; anything else
-        // (a stale or duplicate delivery) is ignored so it cannot spend the retry budget.
         let Some(position) = self
             .leases
             .iter()
@@ -1277,7 +1164,6 @@ impl Meta {
             } => {
                 let retry_at = now + u64::from(retry_delay.min(MAX_RETRY_AFTER_SECONDS)) * 1_000;
                 if error == SESSION_CONFLICT_CODE {
-                    // Other tracks and direct downloads use the same upstream account.
                     self.next_transfer_at = self.next_transfer_at.max(retry_at);
                 }
                 if retryable
@@ -1286,8 +1172,6 @@ impl Meta {
                     && !lease.uncharged
                     && task.ledger_retries < MAX_LEDGER_RETRIES
                 {
-                    // The outage was ours, not the store's. Return the attempt so a
-                    // restart cannot spend the album's shared retry budget.
                     task.ledger_retries += 1;
                     task.attempts = task.attempts.saturating_sub(1);
                     if task.attempts > 0 {
@@ -1317,7 +1201,6 @@ impl Meta {
         }
     }
 
-    /// Close a track with no transfer attempts or recoverable upload left.
     pub fn exhaust_track(&mut self, job: &mut Job, index: usize, now: u64) -> bool {
         let task = &mut job.tracks[index];
         task.state = TaskState::Failed;
@@ -1330,7 +1213,6 @@ impl Meta {
         self.settle(job, now)
     }
 
-    /// Record asset results, given in the job's asset order.
     pub fn complete_assets(
         &mut self,
         job: &mut Job,
@@ -1359,8 +1241,6 @@ impl Meta {
         self.settle(job, now)
     }
 
-    /// Fail whatever has not finished (for example when the queue refused the messages).
-    /// Running transfers keep their leases (and account slots) until they finish or expire.
     pub fn abandon(&mut self, job: &mut Job, error: &str, now: u64) -> bool {
         let error = Some(error.to_owned());
         if !job.is_terminal() {
@@ -1388,7 +1268,6 @@ impl Meta {
         self.settle(job, now)
     }
 
-    /// Claim the next callback attempt so concurrent deliveries never both send.
     pub fn claim_callback(&mut self, job: &mut Job, now: u64) -> Claim {
         let callback = &mut job.callback;
         if callback.state != CallbackState::Pending {
@@ -1397,8 +1276,6 @@ impl Meta {
         if let Some(until) = callback.claimed_until.filter(|&until| until > now) {
             return Claim::Later(seconds_until(until, now));
         }
-        // The receiver may have seen the request before the consumer lost its claim.
-        // Spend that attempt even if its outcome never reached the ledger.
         if let Some(token) = callback.claim_token {
             return match self.record_callback(job, token, None, now) {
                 CallbackNext::Stop => Claim::Drop,
@@ -1416,7 +1293,6 @@ impl Meta {
         }
     }
 
-    /// Record a claimed callback attempt and say what to do next.
     pub fn record_callback(
         &mut self,
         job: &mut Job,
@@ -1426,7 +1302,6 @@ impl Meta {
     ) -> CallbackNext {
         let callback = &mut job.callback;
         if callback.state != CallbackState::Pending || callback.claim_token != Some(token) {
-            // A delivery whose claim expired and was taken over must not record anything.
             return CallbackNext::Stop;
         }
         callback.claim_token = None;
@@ -1451,16 +1326,12 @@ impl Meta {
             CallbackNext::Retry { delay_seconds }
         };
         if next == CallbackNext::Stop {
-            // The terminal record is the dead letter when the delivery budget is exhausted.
-            // Keep it with the key-owned job for redelivery and remove it from dispatch.
             callback.next_at = None;
             self.callbacks.retain(|id| id != &job.id);
         }
         next
     }
 
-    /// Reopen a failed delivery with a fresh callback attempt count. Any track retries
-    /// already charged to the shared budget still count.
     pub fn redeliver_callback(&mut self, job: &mut Job, now: u64) -> bool {
         if job.callback.state != CallbackState::Failed || job.callback_url.is_none() {
             return false;
@@ -1469,8 +1340,6 @@ impl Meta {
         true
     }
 
-    /// Find work that was lost (queue messages dropped or never sent) and decide what to resend.
-    /// Jobs open past [`STALE_JOB_MS`] are failed instead.
     pub fn reconcile(&mut self, job: &mut Job, now: u64) -> Reconcile {
         let mut plan = Reconcile::default();
         if job.finished_at.is_none() {
@@ -1509,7 +1378,6 @@ impl Meta {
         plan
     }
 
-    /// Close a finished job once: free its key slot and arm its callback.
     fn settle(&mut self, job: &mut Job, now: u64) -> bool {
         if job.finished_at.is_some() || !job.is_terminal() {
             return false;
@@ -1614,7 +1482,6 @@ mod tests {
         };
         assert!(meta.checkpoint_upload(&mut job, 0, token, upload.clone(), 4));
         assert_eq!(fields(&job, 0), (json!("copying"), total.clone(), total));
-        // A retained track copies without a transfer checkpoint of its own.
         let second = go(&mut meta, &mut job, 1, 10_000);
         assert!(meta.checkpoint_upload(&mut job, 1, second, upload, 10_001));
         let size = json!(part * 2 + 9);
@@ -1660,7 +1527,6 @@ mod tests {
             "TrackRestrictedByTerritory"
         );
 
-        // Ledger records written before the field existed still load.
         let mut stored = serde_json::to_value(&job.tracks[0]).unwrap();
         stored.as_object_mut().unwrap().remove("restriction");
         let legacy: TrackTask = serde_json::from_value(stored).unwrap();
@@ -1839,7 +1705,7 @@ mod tests {
         };
         assert!(meta.checkpoint_upload(&mut job, 1, 2, checkpoint.clone(), 2_001));
 
-        assert!(!meta.cancel(&mut job, 2_002)); // No callback was configured.
+        assert!(!meta.cancel(&mut job, 2_002));
         assert_eq!(job.status(), JobStatus::Cancelled);
         assert_eq!(job.files().count(), 0);
         assert_eq!(meta.jobs_in_flight(&job.key, 2_002), 0);
@@ -1950,7 +1816,6 @@ mod tests {
         let now = now + TRANSFER_INTERVAL_MS;
         assert_eq!(meta.acquire(&mut album, 0, 2, now), Acquire::Exhausted);
 
-        // Older records may have a track error and no last_error_code.
         album.tracks[0].last_error_code = None;
         meta.exhaust_track(&mut album, 0, now);
         let detail = album.detail();
@@ -1982,7 +1847,6 @@ mod tests {
         assert_eq!(first.status(), JobStatus::Done);
         assert_eq!(first.finished_at, Some(3_500));
         assert_eq!(meta.admit(&second, 1, 0), Admission::Admitted);
-        // A job whose messages were lost stops blocking its key after a while.
         let third = job("j3", 1, false);
         assert_eq!(meta.admit(&third, 1, 0), Admission::Busy { in_flight: 1 });
         assert_eq!(meta.admit(&third, 1, STALE_JOB_MS), Admission::Admitted);
@@ -2005,7 +1869,6 @@ mod tests {
             meta.acquire(&mut job, 1, 2, TRANSFER_INTERVAL_MS),
             Acquire::Wait
         );
-        // Releasing a job token as if it were direct frees nothing.
         meta.release_direct(direct + 100);
         assert_eq!(meta.in_flight(), 2);
         meta.release_direct(direct);
@@ -2013,7 +1876,6 @@ mod tests {
             meta.acquire(&mut job, 1, 2, 2 * TRANSFER_INTERVAL_MS),
             Acquire::Go { .. }
         ));
-        // A never-released direct slot expires with its lease.
         let mut meta = Meta::default();
         meta.acquire_direct(1, 0).unwrap();
         assert_eq!(meta.acquire_direct(1, LEASE_MS - 1), None);
@@ -2057,17 +1919,13 @@ mod tests {
         let mut meta = Meta::default();
         let mut album = job("album", 4, false);
         meta.admit(&album, 1, 0);
-        // One transfer holds the only account slot and the start interval.
         let transfer = go(&mut meta, &mut album, 0, 0);
         assert_eq!(meta.acquire(&mut album, 1, 1, 100), Acquire::Wait);
-        // Copies need neither: they run beside it and hold no account slot.
         let first = copy_go(&mut meta, &mut album, 1, 100);
         let second = copy_go(&mut meta, &mut album, 2, 101);
         assert_eq!(meta.in_flight(), 3);
         assert_eq!(meta.transfers_in_flight(), 1);
-        // A duplicate delivery of a running copy still waits.
         assert_eq!(meta.acquire_copy(&mut album, 1, 102), Acquire::Wait);
-        // Direct downloads count only transfers against the account cap.
         assert_eq!(meta.acquire_direct(1, TRANSFER_INTERVAL_MS), None);
         meta.complete(&mut album, 1, first, stored("01-02.flac"), 150);
         meta.complete(&mut album, 2, second, stored("01-03.flac"), 151);
@@ -2083,10 +1941,8 @@ mod tests {
         let mut album = job("album", 3, false);
         meta.admit(&album, 1, 0);
         let copy = copy_go(&mut meta, &mut album, 0, 0);
-        // The copy neither holds the slot nor delays the next transfer start.
         let transfer = go(&mut meta, &mut album, 1, 1);
         meta.complete(&mut album, 0, copy, stored("01-01.flac"), 5);
-        // A real transfer still paces the next one.
         assert_eq!(meta.acquire(&mut album, 2, 1, 2), Acquire::Wait);
         meta.complete(&mut album, 1, transfer, stored("01-02.flac"), 3);
         assert_eq!(
@@ -2104,7 +1960,6 @@ mod tests {
         meta.admit(&album, 1, 0);
         meta.admit(&other, 1, 0);
         copy_go(&mut meta, &mut album, 0, 0);
-        // The other job's identical track is not coalesced onto a copy lease.
         assert!(matches!(
             meta.acquire(&mut other, 0, 1, 1),
             Acquire::Go { .. }
@@ -2130,7 +1985,6 @@ mod tests {
         let mut album = job("album", 2, false);
         meta.admit(&album, 1, 0);
         let transfer = go(&mut meta, &mut album, 0, 0);
-        // The last transfer attempt is spent: a copy under the handoff must not count again.
         album.tracks[0].attempts = MAX_ATTEMPTS;
         album.retries_used = MAX_JOB_RETRIES;
         let upload = handed_off_upload(true);
@@ -2138,12 +1992,10 @@ mod tests {
         assert_eq!(meta.acquire(&mut album, 1, 1, 6), Acquire::Wait);
 
         assert!(meta.handoff(&mut album, 0, transfer, 10));
-        // Running, no lease, no account slot: the next track's transfer starts after the interval.
         assert_eq!(album.tracks[0].state, TaskState::Running);
         assert_eq!(meta.in_flight(), 0);
         assert_eq!(album.status(), JobStatus::Running);
         go(&mut meta, &mut album, 1, TRANSFER_INTERVAL_MS);
-        // The old lease can no longer record or hand off anything.
         assert!(!meta.handoff(&mut album, 0, transfer, 11));
         assert_eq!(
             meta.complete(&mut album, 0, transfer, failure(true), 12),
@@ -2153,7 +2005,6 @@ mod tests {
         let copy = copy_go(&mut meta, &mut album, 0, 20);
         assert_eq!(album.tracks[0].attempts, MAX_ATTEMPTS);
         assert_eq!(album.retries_used, MAX_JOB_RETRIES);
-        // The flag is consumed by the first copy lease, so a duplicate delivery waits.
         assert!(!album.tracks[0].upload.as_ref().unwrap().handoff);
         assert_eq!(meta.acquire_copy(&mut album, 0, 21), Acquire::Wait);
         let finished = meta.complete(&mut album, 0, copy, stored("01-01.flac"), 30);
@@ -2181,7 +2032,6 @@ mod tests {
         };
         let done = meta.complete(&mut album, 0, copy, outage, 4);
         assert!(done.retry);
-        // The copy spent nothing, so nothing comes back.
         assert_eq!(album.tracks[0].attempts, 2);
         assert_eq!(album.retries_used, 1);
         assert_eq!(album.tracks[0].ledger_retries, 0);
@@ -2193,22 +2043,18 @@ mod tests {
         let mut album = job("album", 3, false);
         meta.admit(&album, 1, 0);
         let transfer = go(&mut meta, &mut album, 0, 0);
-        // No checkpoint, or one that does not ask for it.
         assert!(!meta.handoff(&mut album, 0, transfer, 1));
         assert!(meta.checkpoint_upload(&mut album, 0, transfer, handed_off_upload(false), 2));
         assert!(!meta.handoff(&mut album, 0, transfer, 3));
         assert!(meta.checkpoint_upload(&mut album, 0, transfer, handed_off_upload(true), 4));
-        // A wrong token or an expired lease cannot hand off.
         assert!(!meta.handoff(&mut album, 0, transfer + 1, 5));
         assert!(!meta.handoff(&mut album, 0, transfer, LEASE_MS));
         assert_eq!(meta.in_flight(), 1);
-        // A retry discards the delivery's lease.
         for lease in &mut meta.leases {
             lease.discarded = true;
         }
         assert!(!meta.handoff(&mut album, 0, transfer, 6));
 
-        // A copy lease never hands off.
         let mut other = job("other", 1, false);
         meta.admit(&other, 2, 0);
         let copy = copy_go(&mut meta, &mut other, 0, 7);
@@ -2224,7 +2070,6 @@ mod tests {
         let transfer = go(&mut meta, &mut album, 0, 0);
         assert!(meta.checkpoint_upload(&mut album, 0, transfer, handed_off_upload(true), 1));
         assert!(meta.handoff(&mut album, 0, transfer, 2));
-        // A redelivered transfer message is an ordinary retry that spends an attempt.
         let retry = go(&mut meta, &mut album, 0, TRANSFER_INTERVAL_MS + 5);
         assert!(retry > transfer);
         assert_eq!(album.tracks[0].attempts, 2);
@@ -2270,7 +2115,6 @@ mod tests {
         let mut album = job("j1", 1, false);
         meta.admit(&album, 1, 0);
         let first = go(&mut meta, &mut album, 0, 0);
-        // The first delivery stalls past its lease; a redelivery takes the track over.
         let second = go(&mut meta, &mut album, 0, LEASE_MS + 1);
         let ignored = meta.complete(&mut album, 0, first, failure(false), LEASE_MS + 2);
         assert_eq!(ignored, Completion::default());
@@ -2310,7 +2154,6 @@ mod tests {
         assert_eq!(album.detail()["failure_reason"], "upstream_error");
         assert_eq!(album.callback.state, CallbackState::Pending);
         assert_eq!(meta.callbacks, vec!["j1".to_owned()]);
-        // Settling twice never re-arms the callback.
         assert!(
             !meta
                 .complete(&mut album, 1, token, stored("01-02.flac"), 20_000)
@@ -2366,8 +2209,6 @@ mod tests {
         assert_eq!(album.status(), JobStatus::Done);
     }
 
-    /// Two rounds of failures across every track of a 16-track album, as when a
-    /// deploy restarts the ledger while the album is in flight.
     fn outage(error: &str) -> Job {
         let mut album = job("restart", 16, false);
         let mut meta = Meta::default();
@@ -2413,7 +2254,6 @@ mod tests {
                 Some(LEDGER_UNAVAILABLE_CODE)
             );
         }
-        // The same failures from the store still exhaust the shared budget.
         let album = outage("upstream_error");
         assert_eq!(album.retries_used, MAX_JOB_RETRIES);
         assert!(album
@@ -2500,7 +2340,6 @@ mod tests {
             handoff: false,
         };
         assert!(meta.checkpoint_upload(&mut album, 0, first, checkpoint.clone(), last_attempt + 1));
-        // The upload committed, but the consumer died before recording completion.
         let mut album: Job = serde_json::from_slice(&serde_json::to_vec(&album).unwrap()).unwrap();
         let now = last_attempt + LEASE_MS + 2;
         let Acquire::Recover { token: next } = meta.acquire(&mut album, 0, 4, now) else {
@@ -2513,7 +2352,6 @@ mod tests {
         assert!(!checkpoint.matches(9, "checksum"));
         assert!(!checkpoint.matches(10, "different"));
         assert!(checkpoint.matches(10, "checksum"));
-        // A single-write copy has its own ETag and records the source ETag in metadata.
         assert!(checkpoint.matches_object(10, "copy", Some("checksum")));
         assert!(checkpoint.matches_object(10, "checksum", None));
         assert!(!checkpoint.matches_object(10, "copy", None));
@@ -2602,7 +2440,6 @@ mod tests {
             .complete(&mut background, 0, first, stored("01-01.flac"), 200)
             .retry
             .eq(&false));
-        // The start interval has passed, but the live track was first in line for it.
         assert_eq!(
             meta.acquire(&mut background, 1, 1, 2_000),
             Acquire::Later(2)
@@ -2800,12 +2637,10 @@ mod tests {
         go(&mut meta, &mut album, 1, 2_000);
         assert!(!meta.abandon(&mut album, "queue_unavailable", 5));
         assert_eq!(album.status(), JobStatus::Failed);
-        // The running transfer keeps its slot until it reports back.
         assert_eq!(meta.in_flight(), 1);
         assert!(meta.active.is_empty());
     }
 
-    /// Tracks ahead of `target` given the full set of jobs behind the ledger.
     fn ahead(meta: &Meta, jobs: &[&Job], target: &Job, now: u64) -> usize {
         meta.jobs_ahead(target, now)
             .iter()
@@ -2829,18 +2664,15 @@ mod tests {
         assert_eq!(ahead(&meta, &refs, &second, 4_000), 3);
         assert_eq!(ahead(&meta, &refs, &third, 4_000), 5);
 
-        // The first job's running transfer still counts for the jobs behind it.
         let token = go(&mut meta, &mut first, 0, 5_000);
         let snapshot = jobs(&first, &second, &third);
         let refs: Vec<&Job> = snapshot.iter().collect();
         assert_eq!(first.open_tracks(), 3);
         assert_eq!(ahead(&meta, &refs, &second, 5_000), 3);
-        // Finishing it leaves two tracks of that job ahead.
         meta.complete(&mut first, 0, token, stored("01-01.flac"), 5_500);
         let snapshot = jobs(&first, &second, &third);
         let refs: Vec<&Job> = snapshot.iter().collect();
         assert_eq!(ahead(&meta, &refs, &second, 6_000), 2);
-        // A job with a transfer running is at the front, whatever else is open.
         go(&mut meta, &mut third, 0, 9_000);
         assert!(meta.jobs_ahead(&third, 9_000).is_empty());
     }
@@ -2855,14 +2687,11 @@ mod tests {
         meta.admit(&second, 8, 1);
         meta.admit(&third, 8, 2);
         assert_eq!(meta.jobs_ahead(&third, 3), ["j1", "j2"]);
-        // A cancelled job leaves the active list and holds no tracks.
         assert!(!meta.cancel(&mut first, 3));
         assert!(first.cancelled);
         assert_eq!(first.open_tracks(), 0);
         assert_eq!(meta.jobs_ahead(&third, 4), ["j2"]);
-        // Open jobs that went stale no longer queue anyone.
         assert!(meta.jobs_ahead(&third, STALE_JOB_MS + 1).is_empty());
-        // A finished job is not on the queue at all.
         let token = go(&mut meta, &mut second, 0, 5);
         meta.complete(&mut second, 0, token, stored("01-01.flac"), 5);
         assert_eq!(second.open_tracks(), 0);
@@ -2894,7 +2723,6 @@ mod tests {
         meta.complete(&mut album, 0, token, stored("01-01.flac"), 0);
         assert!(meta.complete_assets(&mut album, cover(), 0));
         let first = claim(&mut meta, &mut album, 0);
-        // A duplicate delivery waits for the claim instead of sending twice.
         assert_eq!(meta.claim_callback(&mut album, 1_000), Claim::Later(59));
         assert_eq!(
             meta.record_callback(&mut album, first, Some(503), 2_000),
@@ -2934,7 +2762,6 @@ mod tests {
         let mut album = job("j1", 1, true);
         album.callback.state = CallbackState::Pending;
         let stale = claim(&mut meta, &mut album, 0);
-        // The first claim expires and consumes an attempt. A later delivery succeeds.
         assert_eq!(
             meta.claim_callback(&mut album, CALLBACK_CLAIM_MS),
             Claim::Later(60)
@@ -2982,7 +2809,6 @@ mod tests {
         );
         assert_eq!(meta.claim_callback(&mut album, now), Claim::Drop);
 
-        // The persisted record survives a Worker restart and can be reopened once.
         let mut album: Job = serde_json::from_value(serde_json::to_value(album).unwrap()).unwrap();
         assert!(meta.redeliver_callback(&mut album, now));
         assert!(!meta.redeliver_callback(&mut album, now));
@@ -3019,7 +2845,6 @@ mod tests {
         let current = go(&mut meta, &mut album, 0, LEASE_MS + 1);
         meta.complete(&mut album, 0, current, failure(true), LEASE_MS + 2);
         assert_eq!(album.tracks[0].attempts, 2);
-        // The holder released its lease; the older delivery's result is still ignored.
         let ignored = meta.complete(&mut album, 0, stale, failure(true), LEASE_MS + 3);
         assert_eq!(ignored, Completion::default());
         assert_eq!(album.tracks[0].attempts, 2);
@@ -3065,18 +2890,15 @@ mod tests {
         let token = go(&mut meta, &mut album, 0, 0);
         meta.complete(&mut album, 0, token, stored("01-01.flac"), 0);
         go(&mut meta, &mut album, 1, 2_000);
-        // Nothing to resend while there is recent activity or a live lease.
         assert_eq!(meta.reconcile(&mut album, 10), Reconcile::default());
         assert_eq!(
             meta.reconcile(&mut album, LEASE_MS - 1),
             Reconcile::default()
         );
-        // Lease expired and no activity: resend every unfinished track and the assets.
         let plan = meta.reconcile(&mut album, LEASE_MS + REDISPATCH_MS);
         assert_eq!(plan.tracks, vec![1, 2]);
         assert!(plan.assets);
         assert_eq!(album.touched_at, LEASE_MS + REDISPATCH_MS);
-        // Past the stale limit the job fails and its callback is armed.
         let plan = meta.reconcile(&mut album, STALE_JOB_MS);
         assert!(plan.callback && plan.tracks.is_empty());
         assert_eq!(album.status(), JobStatus::Partial);
@@ -3086,7 +2908,6 @@ mod tests {
             "job_stalled"
         );
         assert!(meta.active.is_empty());
-        // A callback whose message was lost is redriven once it is overdue.
         assert_eq!(
             meta.reconcile(&mut album, STALE_JOB_MS + 1),
             Reconcile::default()

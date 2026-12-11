@@ -1,6 +1,3 @@
-//! Pure catalog primitives: upstream response shapes, normalisation and credential parsing.
-//! No I/O here, so everything is unit-testable on the host.
-
 pub mod catalog;
 pub mod credentials;
 pub mod jobs;
@@ -10,7 +7,6 @@ pub mod tagger;
 pub mod tls_trace;
 pub mod track_file;
 
-/// Display name for the product, read from configuration (`APP_NAME`).
 pub fn app_name(configured: Option<&str>) -> &str {
     match configured {
         Some(name) if !name.trim().is_empty() => name.trim(),

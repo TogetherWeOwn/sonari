@@ -1,6 +1,3 @@
-//! The owner's own account data: profile, favorites, playlists and purchases.
-//! Only allow-listed fields leave here; contact details and sign-in data never do.
-
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
@@ -40,7 +37,6 @@ struct Credential {
     parameters: Option<Parameters>,
 }
 
-/// Each field keeps its expected type; a value of any other type becomes null.
 #[derive(Deserialize, Serialize)]
 struct Subscription {
     #[serde(default, deserialize_with = "lenient")]
@@ -71,7 +67,6 @@ struct Parameters {
     included_format_group_ids: Option<Vec<u64>>,
 }
 
-/// Reads `T`, or null when upstream sends another type.
 fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
@@ -88,7 +83,6 @@ fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     })
 }
 
-/// Format group ids are small integers; anything else is dropped.
 fn format_groups<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<u64>>, D::Error> {
     Ok(match Value::deserialize(deserializer)? {
         Value::Array(ids) => Some(ids.iter().filter_map(Value::as_u64).collect()),
@@ -108,7 +102,6 @@ struct Playlists {
     playlists: Page<Playlist>,
 }
 
-/// Store flags the API reports; other upstream keys are dropped.
 const STORE_FEATURES: [&str; 8] = [
     "download",
     "streaming",
@@ -192,8 +185,7 @@ impl Me {
                     .collect();
                 json!(ids)
             }),
-            // The owner's own playlists, including private ones. Upstream may name the
-            // owner by sign-in login, so the owner block is dropped.
+            // Upstream may name the owner by sign-in login, so the owner block is dropped.
             Self::Playlists => from(body, |value: Playlists| {
                 page(&value.playlists, |entry| {
                     let mut item = playlist(entry);

@@ -20,7 +20,6 @@ fn name<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
     NameValue::deserialize(input).map(Into::into)
 }
 
-/// Extra search sections must never break the core collections: drop them if malformed.
 fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
     input: D,
 ) -> Result<Option<T>, D::Error> {
@@ -56,8 +55,7 @@ pub struct Page<T> {
     pub limit: Option<u64>,
 }
 
-// One search response carries every section. Each view reads one section and
-// lets serde skip the others without building them.
+// One search response carries every section.
 
 #[derive(Deserialize)]
 pub struct AlbumSearch {
@@ -181,7 +179,6 @@ pub struct Dates {
     pub dates: Option<ShortDates>,
 }
 
-/// Nested release dates used by the artist page and discover containers.
 #[derive(Deserialize)]
 pub struct ShortDates {
     pub original: Option<String>,
@@ -333,7 +330,6 @@ pub struct Genre {
     pub color: Option<String>,
 }
 
-/// `{has_more, items}` lists used by the artist page and discover containers.
 #[derive(Deserialize)]
 pub struct Listing<T> {
     pub has_more: Option<bool>,

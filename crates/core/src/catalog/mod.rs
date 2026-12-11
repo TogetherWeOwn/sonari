@@ -31,7 +31,6 @@ fn is_time(token: &str) -> bool {
                 .chain(seconds.bytes())
                 .all(|byte| byte.is_ascii_digit());
     }
-    // Keep Unicode decimal digits without compiling a regex on ordinary catalog requests.
     TIME.is_match(token)
 }
 
@@ -362,14 +361,12 @@ pub fn album(album: &Album) -> Value {
     })
 }
 
-/// Award dates arrive as `YYYY-MM-DD` or as a Unix timestamp; always answer `YYYY-MM-DD`.
 fn award_date(value: Option<&Value>) -> Option<String> {
     match value? {
         Value::String(date) => Some(date.clone()),
         Value::Number(seconds) => {
             // Upstream stamps awards at midnight store time (Paris, UTC+1/+2), i.e. 22:00 or
             // 23:00 UTC the day before; shift two hours so the date matches the string form.
-            // Civil-from-days (Howard Hinnant), valid for the proleptic Gregorian calendar.
             let days = (seconds.as_i64()? + 7_200).div_euclid(86_400) + 719_468;
             let era = days.div_euclid(146_097);
             let day_of_era = days.rem_euclid(146_097);
@@ -429,7 +426,6 @@ fn track_with_album(track: &Track, parent: Option<&Album>) -> Value {
     })
 }
 
-/// `(track gain, track peak)`, preferring `audio_info` over the quality block.
 fn replaygain_values(track: &Track) -> (Option<f64>, Option<f64>) {
     let sources = [track.audio_info.as_ref(), Some(&track.quality)];
     (
@@ -493,7 +489,6 @@ pub fn playlist(playlist: &Playlist) -> Value {
     })
 }
 
-/// Visibility from both upstream flags: any `false` wins, so conflicting flags read as private.
 fn public(playlist: &Playlist) -> Option<bool> {
     let rights = playlist.rights.as_ref().and_then(|rights| rights.public);
     match (playlist.is_public, rights) {
@@ -559,8 +554,6 @@ impl Resource {
                     let mut page = filter_page(results, |entry| {
                         (public(entry) == Some(true)).then(|| playlist(entry))
                     });
-                    // Upstream counts before private entries are dropped, so its
-                    // total could reveal that a hidden match exists.
                     page["total"] = Value::Null;
                     page
                 })
@@ -663,7 +656,6 @@ mod tests {
             award_date(Some(&json!(1730156400))).as_deref(),
             Some("2024-10-29")
         );
-        // 2024-07-01 00:00 CEST.
         assert_eq!(
             award_date(Some(&json!(1719784800))).as_deref(),
             Some("2024-07-01")
