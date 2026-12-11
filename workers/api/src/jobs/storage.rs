@@ -280,8 +280,8 @@ mod tests {
         }
     }
 
-    /// Retained audio under `audio/` is kept indefinitely. Each R2 delete is listed here once it is
-    /// shown not to reach that prefix: temporary sources live under `tmp/`, job files under `jobs/`.
+    /// Retained audio under `audio/` is kept indefinitely, so each R2 delete is listed here once it
+    /// is shown not to reach it. Temporary sources live under `tmp/` and job files under `jobs/`.
     #[test]
     fn no_r2_delete_reaches_retained_audio() {
         let mut found = Vec::new();

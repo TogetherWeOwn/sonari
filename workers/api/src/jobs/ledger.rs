@@ -302,7 +302,7 @@ pub(crate) async fn call<T: DeserializeOwned>(
     call_at(env, OBJECT, "/command", command).await
 }
 
-/// A read, or a command that stores the same value when repeated, so `call_idempotent` may resend it.
+/// A read or a same-value store: the only commands `call_idempotent` may resend.
 pub(crate) struct Idempotent(Command);
 
 impl Idempotent {
@@ -1305,7 +1305,7 @@ mod tests {
                 "upload.abort()",
             ),
             (
-                "a part's ETag is kept before its checkpoint is sent, so a lost reply keeps the parts",
+                "a lost checkpoint reply never aborts parts: each ETag is kept before it is sent",
                 include_str!("transfer.rs"),
                 "async fn write_part(",
                 "checkpoint.parts.push(",
