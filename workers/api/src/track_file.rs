@@ -82,6 +82,7 @@ pub(crate) async fn route(
     id: &str,
     url: &Url,
     request_id: &str,
+    _slot: &crate::jobs::TransferSlot,
 ) -> Result<Response, ApiError> {
     let track_id = id
         .bytes()

@@ -275,7 +275,7 @@ async fn handle(
     if let Route::TrackFile(id) = route {
         let slot = jobs::TransferSlot::acquire(env).await?;
         let started = now_ms();
-        let result = track_file::route(env, id, &url, &log.request_id).await;
+        let result = track_file::route(env, id, &url, &log.request_id, &slot).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         slot.release().await;
         return result;
