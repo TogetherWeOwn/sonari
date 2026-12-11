@@ -2157,6 +2157,7 @@ mod tests {
                 .complete(&mut album, 1, token, stored("01-02.flac"), 20_000)
                 .notify
         );
+        assert!(!meta.complete_assets(&mut album, vec![Err("cover_unavailable".into())], 20_000));
         assert!(meta.active.is_empty());
     }
 
@@ -2552,6 +2553,12 @@ mod tests {
             CallbackNext::Stop
         );
         assert_eq!(album.detail()["callback"]["status"], "dead_lettered");
+        assert!(meta.redeliver_callback(&mut album, 12_000));
+        let again = claim(&mut meta, &mut album, 12_000);
+        assert_eq!(
+            meta.record_callback(&mut album, again, Some(503), 12_000),
+            CallbackNext::Stop
+        );
     }
 
     #[test]
