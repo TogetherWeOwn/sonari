@@ -108,7 +108,35 @@ mod tests {
         assert_eq!(Phase::FileUrl.name(), "file_url");
         assert_eq!(Phase::SourceConnect.name(), "source_connect");
         assert!(ALL.iter().all(|phase| phase.name() != "source_open"));
-        assert_eq!(ALL[ALL.len() - 1], Phase::SourceConnect);
+    }
+
+    #[test]
+    fn stored_phase_order_only_grows_at_the_end() {
+        let v2 = [
+            "acquire",
+            "tags",
+            "file_url",
+            "mp_create",
+            "source_read",
+            "part_lease",
+            "part_write",
+            "part_checkpoint",
+            "mp_complete",
+            "tag_start",
+            "tag_read",
+            "tag_write",
+            "job_check",
+            "checkpoint",
+            "copy",
+            "tmp_delete",
+            "complete",
+            "source_connect",
+        ];
+        let names: Vec<_> = ALL.iter().map(|phase| phase.name()).collect();
+        assert!(
+            names.starts_with(&v2),
+            "Phase order is the stored job_phases double order of layout v2. Append a new phase at the end, or bump the layout tag in cost::write_track_phases and re-pin this list. Now: {names:?}"
+        );
     }
 
     #[test]
