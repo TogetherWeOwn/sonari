@@ -302,11 +302,55 @@ pub(crate) async fn call<T: DeserializeOwned>(
     call_at(env, OBJECT, "/command", command).await
 }
 
+/// A read, or a command that stores the same value when repeated, so `call_idempotent` may resend it.
+pub(crate) struct Idempotent(Command);
+
+impl Idempotent {
+    pub(crate) fn can_write(job: &Job) -> Self {
+        Self(Command::CanWrite {
+            id: job.id.clone(),
+            retry_started_at: job.retry_started_at,
+        })
+    }
+
+    pub(crate) fn can_write_transfer(id: String, track: usize, token: u64) -> Self {
+        Self(Command::CanWriteTransfer { id, track, token })
+    }
+
+    pub(crate) fn checkpoint(
+        id: String,
+        track: usize,
+        token: u64,
+        upload: UploadCheckpoint,
+    ) -> Self {
+        Self(Command::Checkpoint {
+            id,
+            track,
+            token,
+            upload,
+        })
+    }
+
+    pub(crate) fn checkpoint_transfer(
+        id: String,
+        track: usize,
+        token: u64,
+        transfer: Option<TransferCheckpoint>,
+    ) -> Self {
+        Self(Command::CheckpointTransfer {
+            id,
+            track,
+            token,
+            transfer,
+        })
+    }
+}
+
 const RESEND_DELAYS_MS: [u64; 2] = [250, 1_000];
 
 pub(crate) async fn call_idempotent<T: DeserializeOwned>(
     env: &Env,
-    command: &Command,
+    Idempotent(command): &Idempotent,
 ) -> std::result::Result<T, ApiError> {
     let mut delays = RESEND_DELAYS_MS.iter();
     loop {

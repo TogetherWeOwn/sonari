@@ -10,7 +10,7 @@ use futures_util::{stream, StreamExt};
 use serde_json::json;
 use worker::{console_log, Bucket, Env, FixedLengthStream, MultipartUpload, Object, UploadedPart};
 
-use super::ledger::{self, Checkpointed, Command};
+use super::ledger::{self, Checkpointed, Idempotent};
 use super::source::{Chunks, SourceError};
 use super::storage::MAX_OBJECT_BYTES;
 use super::{live, parts};
@@ -243,11 +243,7 @@ impl Transfer<'_> {
             phase,
             ledger::call_idempotent(
                 self.env,
-                &Command::CanWriteTransfer {
-                    id: self.job.id.clone(),
-                    track: self.track,
-                    token: self.token,
-                },
+                &Idempotent::can_write_transfer(self.job.id.clone(), self.track, self.token),
             ),
         )
         .await
@@ -267,12 +263,12 @@ impl Transfer<'_> {
             Phase::PartCheckpoint,
             ledger::call_idempotent(
                 self.env,
-                &Command::CheckpointTransfer {
-                    id: self.job.id.clone(),
-                    track: self.track,
-                    token: self.token,
+                &Idempotent::checkpoint_transfer(
+                    self.job.id.clone(),
+                    self.track,
+                    self.token,
                     transfer,
-                },
+                ),
             ),
         )
         .await

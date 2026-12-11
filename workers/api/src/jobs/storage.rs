@@ -6,7 +6,7 @@ use catalog_core::jobs::{
 use futures_util::{stream, stream::LocalBoxStream, StreamExt};
 use worker::{Bucket, Env, Error, HttpMetadata};
 
-use super::ledger::{self, Command};
+use super::ledger::{self, Idempotent};
 use super::source::{Chunks, SourceError};
 use crate::cost::{self, Phase};
 
@@ -16,13 +16,7 @@ const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), SourceError> {
     let active = cost::timed(
         Phase::JobCheck,
-        ledger::call_idempotent::<bool>(
-            env,
-            &Command::CanWrite {
-                id: job.id.clone(),
-                retry_started_at: job.retry_started_at,
-            },
-        ),
+        ledger::call_idempotent::<bool>(env, &Idempotent::can_write(job)),
     )
     .await
     .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;

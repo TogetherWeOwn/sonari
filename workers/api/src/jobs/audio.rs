@@ -14,7 +14,7 @@ use futures_util::future::{select, Either};
 use futures_util::StreamExt;
 use worker::{Bucket, Delay, Env, FixedLengthStream, HttpMetadata, Object, ResponseBody};
 
-use super::ledger::{self, Checkpointed, Command};
+use super::ledger::{self, Checkpointed, Command, Idempotent};
 use super::source::{job_query, SourceError, TaggedTrack};
 use super::transfer::Transfer;
 use super::Task;
@@ -340,16 +340,16 @@ pub(super) async fn store_track(
             Phase::Checkpoint,
             ledger::call_idempotent(
                 env,
-                &Command::Checkpoint {
-                    id: job.id.clone(),
-                    track: index,
+                &Idempotent::checkpoint(
+                    job.id.clone(),
+                    index,
                     token,
-                    upload: UploadCheckpoint {
+                    UploadCheckpoint {
                         file: file.clone(),
                         etag: source_etag.clone(),
                         handoff: hand_off,
                     },
-                },
+                ),
             ),
         )
         .await
