@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import unittest
 from unittest.mock import call, patch
@@ -90,6 +91,20 @@ class TestSiteDeploy(unittest.TestCase):
         }})
         with self.assertRaisesRegex(SystemExit, "error=canary_response_mismatch, request_id=canary-ray"):
             deploy.smoke_canary("https://example.test", "owner", "a" * 40)
+
+    @patch.object(deploy.subprocess, "run")
+    def test_pqc_report_warns_but_never_fails_a_live_deploy(self, run):
+        classic = "PQC live: CLASSIC-ONLY Worker fetch kex=X25519 tls=TLSv1.3"
+        unfinished = "::warning::PQC check did not finish"
+        for outcome, line in (
+            (subprocess.CompletedProcess([], 1, stdout=f"{classic}\n"), f"::warning::{classic}"),
+            (subprocess.CompletedProcess([], 1, stdout="owner-key-sentinel\n"), unfinished),
+            (subprocess.TimeoutExpired("pqc_check.py", 90), unfinished),
+        ):
+            run.side_effect = [outcome]
+            with self.subTest(outcome=outcome), redirect_stdout(io.StringIO()) as log:
+                deploy.report_pqc("https://example.test", "owner-key-sentinel")
+                self.assertEqual(log.getvalue(), line + "\n")
 
     def test_lifecycle_readback_checks_every_rule_regardless_of_order(self):
         actual = deepcopy(deploy.LIFECYCLE)
