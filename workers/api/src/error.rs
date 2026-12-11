@@ -23,8 +23,6 @@ struct UnsatisfiedRange {
     last_modified: String,
 }
 
-// New HTTP errors must be declared here. The contract test compares this
-// inventory with the error codes and statuses in the published document.
 macro_rules! errors {
     ($($name:ident => ($status:literal, $code:expr, $retryable:literal, $message:literal)),+ $(,)?) => {
         impl ApiError {
@@ -169,8 +167,6 @@ impl ApiError {
         self.restriction.as_deref()
     }
 
-    /// A rejected track keeps its stable code and names the recognized store reason.
-    /// Callers must pass only a validated symbolic store code.
     pub(crate) fn track_restricted(restriction: Option<&str>) -> Self {
         Self {
             restriction: restriction.map(Box::from),

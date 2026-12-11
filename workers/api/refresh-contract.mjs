@@ -1,5 +1,3 @@
-// Run against the normal Worker package. Each named edge has its own isolate
-// cache and they all call the same ledger and KV bindings.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -27,8 +25,6 @@ function burst() {
   };
 }
 
-// Let only the coordinator see transient writes fail. The test can still
-// inspect the real KV namespace through Miniflare.
 const ledgerEntry = `
 import { JobLedger as ProductionLedger } from "./index.js";
 export { default } from "./index.js";
@@ -209,7 +205,6 @@ test("concurrent upstream 401s share each refresh across isolates", { timeout: 4
 
     await get("cold-edge", "/refresh", 404);
 
-    // Simulate a KV replica lagging behind the coordinator's last publication.
     await kv.put("upstream-credentials-v1", JSON.stringify({
       ...bundle,
       app_id: oldApp,

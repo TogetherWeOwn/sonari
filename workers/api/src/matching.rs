@@ -1,8 +1,3 @@
-//! `GET /v1/match`: find catalog tracks by ISRC, by album UPC or by artist + title.
-//! Optional `duration` (positive integer seconds) and `explicit` (`true`/`false`) rank
-//! the returned candidates. `confidence` is a heuristic from 0 to 100. For UPC lookups
-//! it describes the release match, with any supplied track preferences applied.
-
 use std::collections::{BTreeMap, HashSet};
 
 use catalog_core::catalog::matching::{rank, same_upc, upc, Credit, Identity, Match, Preferences};
@@ -119,7 +114,6 @@ impl Lookup {
         if let Some(explicit) = self.preferences.explicit {
             args.insert("explicit", explicit.to_string());
         }
-        // Version the cache path with the match response fields and ranking.
         cache_key(url, caller_hash, "match/v2", &args)
     }
 
@@ -196,8 +190,6 @@ pub(crate) struct CachedMatch {
     pub fresh_until: u64,
 }
 
-/// Reuse the caller-isolated canonical edge key for both match entry points.
-/// The prefix keeps match results separate from the credential entries in KV.
 pub(crate) async fn load(
     lookup: &Lookup,
     key: &str,
@@ -246,8 +238,7 @@ async fn credit_tracks(
     {
         return Ok(candidates);
     }
-    // A broad search can omit the requested recording from its first page. Try one
-    // alternate term and retain the original pool if the second search fails.
+    // A broad search can omit the requested recording from its first page.
     match tracks(client, &credit.fallback_term(), 50).await {
         Ok(fallback) => {
             let mut ids: HashSet<_> = candidates
@@ -304,7 +295,6 @@ async fn album_tracks(client: &Client<'_>, code: &str) -> Result<Vec<Value>, Api
     album.id("album_id", &album_id)?;
     match client.get(&album).await {
         Ok(value) => Ok(items(value)),
-        // A search hit for a release that is gone means no match, not a missing route.
         Err(error) if error.status() == 404 => Ok(Vec::new()),
         Err(error) => Err(error),
     }

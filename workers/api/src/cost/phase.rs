@@ -1,10 +1,5 @@
-//! Wall-clock phases of one queue track delivery. Each phase is a leaf wait, so the
-//! phase times add up to (almost) the delivery wall time. The Workers clock only moves
-//! at I/O, so pure CPU work shows up in whichever phase's await ends next. The tag lookup
-//! runs alongside the source transfer, so `tags` overlaps the source phases. The next source
-//! part is also read while the previous one is stored, so `source_read` overlaps
-//! `part_lease`, `part_write` and `part_checkpoint`. The sum can exceed the wall time by
-//! the length of those overlaps.
+//! The Workers clock only moves at I/O, so pure CPU work shows up in whichever phase's await ends
+//! next.
 
 use serde_json::{json, Map, Value};
 
@@ -13,7 +8,6 @@ macro_rules! phases {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub(crate) enum Phase { $($variant),+ }
 
-        /// Order is the Analytics Engine double order. Append only, or bump the blob 3 layout tag.
         pub(crate) const ALL: [Phase; [$(Phase::$variant),+].len()] = [$(Phase::$variant),+];
 
         impl Phase {
@@ -25,43 +19,23 @@ macro_rules! phases {
 }
 
 phases! {
-    // Ledger lease at the start of the delivery.
     Acquire => "acquire",
-    // Upstream track metadata, cover and tag assembly.
     Tags => "tags",
-    // Upstream signed file URL call, including its upstream pacing wait and any session or
-    // credential retry. Together with `source_connect` it replaces the old `source_open`.
     FileUrl => "file_url",
-    // Temporary multipart upload creation in R2.
     MultipartCreate => "mp_create",
-    // Waiting for the next upstream body chunk.
     SourceRead => "source_read",
-    // Per-part ledger lease check.
     PartLease => "part_lease",
-    // Per-part R2 upload.
     PartWrite => "part_write",
-    // Per-part ledger checkpoint.
     PartCheckpoint => "part_checkpoint",
-    // Completing the temporary upload and opening it for reading.
     MultipartComplete => "mp_complete",
-    // Starting the tagger on the original bytes.
     TagStart => "tag_start",
-    // Waiting for the next tagged chunk: the R2 read and the tagging.
     TagRead => "tag_read",
-    // Writing the tagged audio to R2.
     TagWrite => "tag_write",
-    // Ledger cancellation checks.
     JobCheck => "job_check",
-    // Ledger checkpoint before the job copy.
     Checkpoint => "checkpoint",
-    // Copying the retained audio into the job.
     Copy => "copy",
-    // Deleting the temporary original.
     TmpDelete => "tmp_delete",
-    // Ledger completion at the end of the delivery, or the handoff that ends a fill's transfer
-    // lease and queues its job copy.
     Complete => "complete",
-    // The file request on the signed URL, from its pacing wait up to the response headers.
     SourceConnect => "source_connect",
 }
 
@@ -98,12 +72,10 @@ impl Phases {
         self.ms.iter().sum()
     }
 
-    /// Phase times in `ALL` order, for fixed-position metric columns.
     pub(crate) fn all_ms(&self) -> [u64; ALL.len()] {
         self.ms
     }
 
-    /// Only phases that ran appear. `n` is how many waits the time covers.
     pub(crate) fn fields(&self) -> Value {
         let mut fields = Map::new();
         for phase in ALL {
@@ -141,7 +113,6 @@ mod tests {
 
     #[test]
     fn analytics_columns_fit_one_data_point() {
-        // Two leading columns (wall time, bytes) plus one per phase.
         assert!(ALL.len() + 2 <= 20);
     }
 

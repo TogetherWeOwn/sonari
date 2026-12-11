@@ -46,7 +46,6 @@ impl Check {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Record {
-    // Keep existing KV records readable by both the new and previous Worker.
     #[serde(flatten)]
     credentials: Credentials,
     #[serde(default)]
@@ -230,8 +229,6 @@ pub(crate) async fn coordinate(
     }
 }
 
-/// Hourly checks reuse a bundle whose URL version is unchanged. A rejected
-/// generation can refresh even when the version embedded in the URL is the same.
 async fn fetch_bundle(reuse_version: Option<&str>) -> Result<Option<Credentials>, ()> {
     let login = text(LOGIN).await?;
     let version = bundle_version(&login).ok_or(())?;

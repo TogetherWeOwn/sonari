@@ -1,5 +1,3 @@
-//! Best-effort artwork reuse in the private downloads bucket.
-
 use catalog_core::jobs::{hex, R2Usage};
 use catalog_core::tagger::{picture_size, Picture, MAX_PICTURE_BYTES};
 use futures_util::lock::Mutex;
@@ -71,8 +69,6 @@ fn cache_key(url: &Url) -> String {
     format!("cache/covers/v1/{}", hex(&Sha256::digest(url.as_str())))
 }
 
-// Only validated JPEGs and PNGs enter the cache. Other pictures still take the original
-// download path. Check HTTP metadata and the payload on cache reads as well.
 fn cacheable(picture: &Picture) -> bool {
     let data = &picture.data;
     let mime = picture.mime.split(';').next().unwrap_or("").trim();
@@ -155,8 +151,6 @@ async fn fill(
     key: &str,
     direct: impl AsyncFnOnce() -> Option<Picture>,
 ) -> Lookup {
-    // Every cold caller for this URL goes to the same object. Read again inside its
-    // lock so a concurrent fill cannot duplicate the CDN request.
     let _guard = lock.lock().await;
     let mut usage = R2Usage {
         class_b: 1,
@@ -225,14 +219,10 @@ async fn request_fill(env: &Env, key: &str, url: &Url) -> Result<Lookup> {
         }
         _ => return Err(invalid_entry()),
     };
-    // The coordinator fetches in a separate invocation, so attribute its one
-    // CDN call to the waiting queue delivery. Direct fallback is counted at send.
     crate::cost::upstream_calls(access.cdn_fetches);
     Ok((picture, access))
 }
 
-/// Internal cold path on a per-cover instance of the existing Durable Object class.
-/// The job ledger itself stays on its own instance and never waits on these fetches.
 pub(super) async fn serve_fill(
     env: &Env,
     lock: &Mutex<()>,

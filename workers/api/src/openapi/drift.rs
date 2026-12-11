@@ -1,11 +1,3 @@
-//! Feeds synthetic upstream bodies and job states through the real response builders and
-//! checks each body against the strict spec, so a renamed, added, dropped or retyped field
-//! fails here before a caller sees it.
-//!
-//! Scope: health, catalog entities and pages, search, match, batch match, jobs and file
-//! links (job lists are checked in `jobs::list`). Meta, library, profile, key and ops
-//! responses are not exercised here yet.
-
 use catalog_core::catalog::matching::{rank, Identity, Match, Preferences};
 use catalog_core::catalog::Resource;
 use catalog_core::jobs::{
@@ -19,7 +11,6 @@ use worker::Url;
 use super::contract::assert_response;
 use crate::ApiError;
 
-/// The fewest fields every upstream entity needs; everything optional stays absent.
 const SPARSE: &str = r#"{"id": 1, "title": "Sparse", "name": "Sparse"}"#;
 
 const ALBUM: &str = r#"{
@@ -244,7 +235,6 @@ fn stored(name: &str, content_type: &str, format_id: Option<u8>) -> StoredFile {
     }
 }
 
-/// Every job status, track and asset outcome, and callback state.
 fn job_states() -> Vec<Job> {
     let queued = job(false);
     let mut running = job(true);
@@ -316,7 +306,6 @@ fn job_states() -> Vec<Job> {
     cancelled.tracks[0].state = TaskState::Done;
     cancelled.tracks[0].file = Some(stored("01 - Track.flac", "audio/flac", Some(27)));
     assert!(Meta::default().cancel(&mut cancelled, 1_700_000_100_000));
-    // Every stage a running track reports, and a track still waiting for its first part.
     let mut stages = job(false);
     for (track, stage) in stages.tracks.iter_mut().zip(0..) {
         track.state = TaskState::Running;

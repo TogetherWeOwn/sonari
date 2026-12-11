@@ -49,7 +49,6 @@ pub enum Route<'a> {
     Unknown,
 }
 
-// The same patterns drive both the Worker and the contract coverage test.
 macro_rules! routes {
     ($([$($segment:tt),+] => $route:expr),+ $(,)?) => {
         impl<'a> Route<'a> {
@@ -328,8 +327,7 @@ impl<'a> Route<'a> {
     }
 }
 
-/// Featured album categories the upstream accepts. Anything else is rejected here so an
-/// unknown value never costs an upstream call.
+/// Featured album categories the upstream accepts.
 const FEATURED_ALBUM_TYPES: [&str; 6] = [
     "most-streamed",
     "best-sellers",
@@ -492,8 +490,6 @@ pub(crate) fn cache_key(
     let _ = key.set_password(None);
     key.query_pairs_mut().extend_pairs(args);
 
-    // Keep the Cache API key on this host. Hash the fixed-width authenticated
-    // identity and canonical URL so cache URLs contain neither query text nor key IDs.
     let mut digest = Sha256::new();
     digest.update(caller_hash);
     digest.update(key.as_str().as_bytes());

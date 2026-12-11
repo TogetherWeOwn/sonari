@@ -1,7 +1,3 @@
-//! Keep one reusable track per requested quality. Refresh its tags from the retained audio.
-//! Each signed link authorizes only the separately named, expiring job copy. The copy is
-//! one streamed R2 write, so its bytes never pass through the Worker.
-
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
@@ -29,8 +25,6 @@ use crate::{download, now_ms};
 const TAG_REPAIR_AGE_MS: u64 = 60_000;
 const OPEN_POLL_MS: u64 = 20;
 const TAG_REFRESH_AGE_MS: u64 = 86_400_000;
-/// A fill hands its copy to the copy queue only if the retained object stays servable as it
-/// is for this much longer, so the copy consumer never sends the track back to the transfers.
 const HANDOFF_FRESH_MS: u64 = 300_000;
 
 struct CachedTrack {
@@ -38,9 +32,7 @@ struct CachedTrack {
     format: Format,
     format_id: u8,
     tags_complete: bool,
-    /// Digest of the tags in the stored file. Absent on files stored before it was recorded.
     tags_fingerprint: Option<String>,
-    /// When a refresh last confirmed the stored tags without rewriting the object.
     checked_at: Option<u64>,
 }
 
@@ -54,7 +46,6 @@ impl CachedTrack {
         )
     }
 
-    /// Stream the retained bytes through the Worker for the tagger.
     fn into_tagged(self) -> Result<TaggedTrack, SourceError> {
         let storage_error = || SourceError::retryable("storage_error");
         let size = self.object.size();
@@ -75,8 +66,6 @@ impl CachedTrack {
         })
     }
 
-    /// A complete file already carries exactly these tags, so rewriting it would only
-    /// stream the same bytes back through the Worker.
     fn has_tags(&self, fingerprint: &str) -> bool {
         has_tags(
             self.tags_complete,
@@ -90,7 +79,6 @@ fn has_tags(complete: bool, stored: Option<&str>, fresh: &str) -> bool {
     complete && stored == Some(fresh)
 }
 
-/// A skipped refresh leaves the object untouched, so its check time lives in a marker.
 fn last_touch(uploaded_at: u64, checked_at: Option<u64>) -> u64 {
     uploaded_at.max(checked_at.unwrap_or(0))
 }
@@ -105,8 +93,6 @@ async fn read_checked(bucket: &Bucket, key: &str, usage: &mut R2Usage) -> Option
     Some(marker.uploaded().as_millis())
 }
 
-/// Record that the stored tags were confirmed current. This is a few bytes, against the
-/// full-file rewrite it replaces.
 async fn write_checked(bucket: &Bucket, key: &str, usage: &mut R2Usage) {
     usage.class_a += 1;
     let _ = bucket
@@ -124,12 +110,8 @@ fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
     }
 }
 
-/// Retained audio that can serve a track as it is: its tags are not due a refresh (an object
-/// with incomplete tags passes only while that is recent) and serving it needs no upstream request.
 pub(super) struct Retained(CachedTrack);
 
-/// Look for retained audio that a job track can copy without a transfer. A missing, unreadable
-/// or stale object is not an error here: the track takes the ordinary transfer path.
 pub(super) async fn retained(
     env: &Env,
     job: &Job,
@@ -137,7 +119,6 @@ pub(super) async fn retained(
     usage: &mut R2Usage,
 ) -> Option<Retained> {
     let task = job.tracks.get(index)?;
-    // A recorded upload resumes through the ordinary path, except one a transfer handed on.
     if task.state.terminal() || task.upload.as_ref().is_some_and(|upload| !upload.handoff) {
         return None;
     }
@@ -153,19 +134,11 @@ pub(super) async fn retained(
     Some(Retained(cached))
 }
 
-/// How a delivery left the track.
 pub(super) enum Stored {
-    /// The job copy exists. `true` when an earlier delivery had already written it.
     File(StoredFile, bool),
-    /// The retained object is stored and its job copy of this many bytes was passed to the copy
-    /// queue. The transfer lease is released and the track is still running.
     HandedOff(u64),
 }
 
-/// With `retained`, only the job copy is written: no fill and no tag refresh, so no upstream
-/// request. Without it, the track is filled and refreshed as needed. A fill passes the job copy
-/// on to the copy queue once the retained object is stored, unless that fails. `handed_off`
-/// marks the copy delivery that finishes such a copy.
 #[allow(
     clippy::too_many_arguments,
     reason = "the delivery state is passed as it is, not bundled for one caller"
@@ -184,7 +157,6 @@ pub(super) async fn store_track(
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| SourceError::retryable("storage_unavailable"))?;
-    // A handed-off copy is the first write of its object, so there is nothing to recover.
     if let Some(upload) = task.upload.as_ref().filter(|_| !handed_off) {
         usage.class_b += 1;
         let object = bucket
@@ -210,7 +182,6 @@ pub(super) async fn store_track(
     let copy_only = retained.is_some();
     let mut cached = match retained {
         Some(Retained(cached)) => {
-            // A handed-off copy serves a fill that already counted as a miss.
             if !handed_off {
                 crate::cost::cache(true);
             }
@@ -222,14 +193,8 @@ pub(super) async fn store_track(
                 async |usage| read_track(&bucket, &key, job.quality, usage).await,
                 async |usage| {
                     storage::ensure_job_can_write(env, job).await?;
-                    // The tag lookup (track and album metadata, cover) and the source transfer
-                    // do not depend on each other, so they run together. Their times overlap
-                    // in `phase_ms`.
                     let query = job_query()?;
                     let mut tag_usage = R2Usage::default();
-                    // Every upstream call waits its turn on one pacing clock, and a live
-                    // player waits for the source. The tags are needed only once the
-                    // transfer ends, so a live track's first transfer takes its turns first.
                     let opened = Cell::new(!job.is_live() || task.transfer.is_some());
                     let result = overlap(
                         async {
@@ -269,8 +234,6 @@ pub(super) async fn store_track(
                     let ((_, tags, complete), original) = match result {
                         Ok(both) => both,
                         Err((error, original)) => {
-                            // A retryable failure leaves the finished original for the next
-                            // delivery.
                             if let Some(key) = original
                                 .and_then(|original| original.temporary_key)
                                 .filter(|_| !error.retryable)
@@ -304,7 +267,6 @@ pub(super) async fn store_track(
                         .temporary_key
                         .filter(|_| result.as_ref().err().is_none_or(|error| !error.retryable))
                     {
-                        // Lifecycle also clears it if a delivery stops before this delete.
                         let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;
                     }
                     result
@@ -346,8 +308,6 @@ pub(super) async fn store_track(
             if skipped {
                 write_checked(&bucket, &key, usage).await;
             } else {
-                // The tagger reads from R2. The old object survives a failed rewrite, and either
-                // version can serve the job. A vanished object is an error, never a new fill here.
                 if let Ok(track) = retag(cached.into_tagged()?, tags).await {
                     let _ = store_audio(env, job, &bucket, &key, track, usage).await;
                 }
@@ -359,8 +319,6 @@ pub(super) async fn store_track(
     }
     let source_etag = cached.object.etag();
     let size = cached.object.size();
-    // The delivery that finishes a handed-off copy writes the file its transfer recorded,
-    // provided the retained object is still the one that was recorded.
     let recorded = task
         .upload
         .as_ref()
@@ -369,7 +327,6 @@ pub(super) async fn store_track(
     let file = match &recorded {
         Some(file) => file.clone(),
         None => {
-            // A previous lease's upload can still commit. Its object key must stay distinct.
             let stem = match task.upload {
                 Some(_) => format!("{}-{token}", task.stem),
                 None => task.stem.clone(),
@@ -425,10 +382,6 @@ pub(super) async fn store_track(
     Ok(Stored::File(file, false))
 }
 
-/// Queue the job copy on the copy queue, then end this delivery's transfer lease so the next
-/// transfer can start. The queue goes first so the copy is never lost. `false` leaves the lease
-/// held and the copy to this delivery: the queue refused the message or the ledger is
-/// unreachable. A copy message that arrives before the lease ends waits and retries.
 async fn hand_off_copy(
     env: &Env,
     job: &Job,
@@ -461,10 +414,6 @@ async fn hand_off_copy(
     .await
 }
 
-/// Run the tag lookup and the source transfer together. Whichever fails first ends the fill
-/// and drops the other, so a failed lookup does not pay for a whole transfer: a transfer cut
-/// off here resumes from its checkpoint on the next delivery. Only a tag failure that arrives
-/// after the transfer finished hands the finished original back for cleanup.
 async fn overlap<T, O>(
     tags: impl Future<Output = Result<T, SourceError>>,
     original: impl Future<Output = Result<O, SourceError>>,
@@ -482,8 +431,7 @@ async fn overlap<T, O>(
     }
 }
 
-/// Write the job copy in one R2 request. The retained object's body is a known-length
-/// stream that the runtime pipes into the new object.
+/// The retained object's body is a known-length stream that the runtime pipes into the new object.
 async fn copy_track(
     bucket: &Bucket,
     key: &str,
@@ -561,8 +509,6 @@ async fn retag(track: TaggedTrack, tags: Tags) -> Result<TaggedTrack, SourceErro
     Ok(updated)
 }
 
-/// The ledger holds the track/quality lease through this fill. A storage error is retryable,
-/// but only a confirmed miss may open another upstream transfer.
 async fn get_or_fill<T>(
     usage: &mut R2Usage,
     mut read: impl AsyncFnMut(&mut R2Usage) -> Result<Option<T>, SourceError>,
@@ -627,7 +573,6 @@ mod tests {
 
     use super::*;
 
-    /// Pending on the first poll only.
     async fn pause() {
         let mut paused = false;
         std::future::poll_fn(|_| {
@@ -640,7 +585,6 @@ mod tests {
         .await;
     }
 
-    /// Records when it is dropped, so a test can see a future was cancelled.
     struct Dropped<'a>(&'a Cell<bool>);
 
     impl Drop for Dropped<'_> {
@@ -777,8 +721,6 @@ mod tests {
 
     #[test]
     fn only_audio_that_stays_servable_is_handed_to_the_copy_queue() {
-        // A fresh object with complete tags serves a copy for a day; one with incomplete
-        // tags needs a repair within a minute, which the copy queue would send back.
         const { assert!(HANDOFF_FRESH_MS >= TAG_REPAIR_AGE_MS) };
         assert!(!refresh_due(true, 10, 10 + HANDOFF_FRESH_MS));
         assert!(refresh_due(false, 10, 10 + HANDOFF_FRESH_MS));
@@ -799,7 +741,6 @@ mod tests {
             last_touch(uploaded, Some(checked)),
             checked + TAG_REFRESH_AGE_MS
         ));
-        // A rewrite newer than the marker takes over.
         assert_eq!(last_touch(500, Some(100)), 500);
         assert_eq!(checked_key("audio/v1/42/6"), "audio/v1/42/6.checked");
     }
@@ -818,7 +759,6 @@ mod tests {
         .fingerprint();
         assert!(has_tags(true, Some(&fresh), &fresh));
         assert!(!has_tags(true, Some(&changed), &fresh));
-        // Files stored before the fingerprint existed, and incomplete files, are rewritten.
         assert!(!has_tags(true, None, &fresh));
         assert!(!has_tags(false, Some(&fresh), &fresh));
     }

@@ -1,6 +1,3 @@
-//! Streams bytes of unknown length into the private bucket: one `put` for small files,
-//! equal-size multipart parts otherwise. Counts every billable R2 operation it makes.
-
 use std::collections::HashMap;
 
 use catalog_core::jobs::{multipart_etag, object_checksum, Job, PartBuffer, R2Usage, PART_BYTES};
@@ -11,10 +8,7 @@ use super::ledger::{self, Command};
 use super::source::{Chunks, SourceError};
 use crate::cost::{self, Phase};
 
-/// Largest object a job may store (a 24/192 album track is a few hundred MB).
 pub(super) const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Completed objects use larger parts to reduce Class A requests. Keep this
-/// independent of the source transfer part size and cancellation interval.
 const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
@@ -38,8 +32,6 @@ pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), Sou
     }
 }
 
-/// Check cancellation during uploads so a stopped job drops its upstream stream and aborts
-/// multipart uploads through the normal upload error path.
 pub(super) fn job_body<'a>(
     env: &'a Env,
     job: &'a Job,
@@ -254,7 +246,6 @@ pub(super) async fn upload_with_checkpoint(
             match cost::timed(Phase::TagWrite, multipart.complete(parts)).await {
                 Ok(object) => (object, etag),
                 Err(_) => {
-                    // `complete` consumes the handle; reopen it to release the stored parts.
                     if let Ok(open) = bucket.resume_multipart_upload(key, upload_id) {
                         let _ = open.abort().await;
                     }

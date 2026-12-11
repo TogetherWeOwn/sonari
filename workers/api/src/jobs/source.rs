@@ -1,5 +1,3 @@
-//! Job audio streams and errors safe to store in the ledger.
-
 use catalog_core::tagger::{Format, Tags};
 use futures_util::stream::LocalBoxStream;
 use futures_util::StreamExt;
@@ -15,7 +13,6 @@ pub(crate) struct SourceError {
     pub code: &'static str,
     pub retryable: bool,
     pub retry_after: u32,
-    /// The recognized store reason for a `track_restricted` failure.
     pub restriction: Option<String>,
 }
 
@@ -39,8 +36,6 @@ impl SourceError {
     }
 
     pub fn from_upstream(error: ApiError) -> Self {
-        // The API's static code is the only value that crosses into the job ledger.
-        // Job retries have their own policy. Keep only the explicit upstream hint.
         Self {
             code: error.code(),
             retryable: matches!(error.status(), 408 | 429 | 500..=599)
@@ -55,13 +50,11 @@ impl SourceError {
     }
 }
 
-/// A fully tagged audio file as a byte stream of unknown length.
 pub(crate) struct TaggedTrack {
     pub body: Chunks,
     pub format: Format,
     pub format_id: u8,
     pub tags_complete: bool,
-    /// Digest of the tags written into `body`. Stored with the retained file.
     pub tags_fingerprint: String,
 }
 

@@ -1,7 +1,3 @@
-//! Regroups a source stream into equal parts and keeps reading the next part while the
-//! previous one is being stored, so a track's wall time is the longer of the two waits
-//! instead of their sum.
-
 use std::collections::VecDeque;
 
 use catalog_core::jobs::PartBuffer;
@@ -9,7 +5,6 @@ use futures_util::{future::join, Stream, StreamExt};
 
 use super::source::SourceError;
 
-/// Yields each full part as soon as its last byte arrives, then the short tail.
 struct PartReader<S> {
     body: S,
     buffer: Option<PartBuffer>,
@@ -25,7 +20,6 @@ impl<S: Stream<Item = Result<Vec<u8>, SourceError>> + Unpin> PartReader<S> {
         }
     }
 
-    /// The next part, or `None` after a clean end of the stream.
     async fn next(&mut self) -> Result<Option<Vec<u8>>, SourceError> {
         loop {
             if let Some(part) = self.ready.pop_front() {
@@ -45,11 +39,6 @@ impl<S: Stream<Item = Result<Vec<u8>, SourceError>> + Unpin> PartReader<S> {
     }
 }
 
-/// Hand `total` bytes of `body` to `write` in `part_bytes` parts, one write at a time and in
-/// order. While a part is written the stream is read ahead by one part, so at most two parts
-/// are in memory. The final part is held back until the stream has ended cleanly, so a source
-/// that fails or runs long after the expected size never has its last part stored. A write
-/// that is already running finishes before an error is returned, so its progress is kept.
 pub(super) async fn store_parts<S>(
     body: S,
     part_bytes: usize,
@@ -65,7 +54,6 @@ where
     let mut current = reader.next().await?;
     while let Some(part) = current {
         queued += part.len() as u64;
-        // Only the final part may be short, and nothing may run past the expected size.
         if queued > total || (queued < total && part.len() < part_bytes) {
             return Err(fetch_failed());
         }
@@ -79,7 +67,6 @@ where
         written?;
         current = following?;
     }
-    // The stream ended before the expected size.
     Err(fetch_failed())
 }
 
@@ -93,7 +80,6 @@ mod tests {
 
     use super::*;
 
-    /// Pending on the first poll only.
     async fn pause() {
         let mut paused = false;
         std::future::poll_fn(|_| {
@@ -220,13 +206,11 @@ mod tests {
                 .position(|event| event == name)
                 .unwrap_or_else(|| panic!("{name} missing from {events:?}"))
         };
-        // The second read starts before the first write ends.
         let first_write = at("write 4 start", 0);
         assert!(
             at("read 1 start", 0) < at("write end", first_write),
             "{events:?}"
         );
-        // Parts are never stored concurrently.
         let mut open = 0;
         for event in &events {
             if event.starts_with("write") && event.ends_with("start") {

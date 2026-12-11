@@ -1,7 +1,3 @@
-//! Test-only strict view of the published spec. Every documented object is closed so a
-//! response that adds, drops or retypes a field fails, while the published document stays
-//! open for additive changes on the caller side.
-
 use std::sync::LazyLock;
 
 use serde_json::{Map, Value};
@@ -76,7 +72,6 @@ fn close_objects(node: &mut Value) {
     }
 }
 
-/// Fails unless `body` is exactly what the spec documents for this operation's JSON response.
 pub(crate) fn assert_response(method: &str, path: &str, status: u16, body: &Value) {
     let spec = &*COMPONENTS;
     let operation = &spec["paths"][path][method];

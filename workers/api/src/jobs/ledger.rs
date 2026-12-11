@@ -1,8 +1,3 @@
-//! One Durable Object instance holds every job, the per-key in-flight index, the account-wide
-//! transfer leases, pending callbacks and daily counters. Ledger updates atomically write
-//! the job and shared index. A creation lock covers lookups that await R2 or KV. An alarm
-//! reconciles jobs whose queue messages were lost.
-
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
     Promotion, R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
@@ -25,12 +20,9 @@ const META: &str = "meta";
 pub(super) const JOB_PREFIX: &str = "job:";
 const UPSTREAM_NEXT: &str = "upstream-next";
 const OBJECT: &str = "ledger";
-/// Job records stay readable as long as their R2 objects live.
 pub(crate) const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
-/// Reconciliation cadence while any job or callback is open.
 const ALARM_MS: u64 = 10 * 60 * 1_000;
 
-/// Usage is keyed by the full credential hash. The job cap is keyed by label.
 #[derive(Deserialize, Serialize)]
 pub(crate) struct UsageKey {
     pub label: String,
@@ -102,14 +94,11 @@ pub(crate) enum Command {
     },
     Get {
         id: String,
-        /// SHA-256 (hex) of the reading credential; `None` for internal reads.
         key_sha256: Option<String>,
     },
-    /// The live queue lane of an open job.
     Lane {
         id: String,
     },
-    /// A job plus the tracks queued ahead of it on the account-wide transfer queue.
     Status {
         id: String,
         key_sha256: String,
@@ -152,7 +141,6 @@ pub(crate) enum Command {
         id: String,
         track: usize,
         max_concurrency: u32,
-        /// The track is served from retained audio and opens no upstream transfer.
         #[serde(default)]
         copy: bool,
     },
@@ -162,8 +150,6 @@ pub(crate) enum Command {
         token: u64,
         upload: UploadCheckpoint,
     },
-    /// End the transfer lease without completing the track: its copy into the job moves to
-    /// the copy queue.
     Handoff {
         id: String,
         track: usize,
@@ -219,9 +205,7 @@ pub(crate) enum Command {
     },
     KeyRequest {
         hash: String,
-        /// When the Worker accepted the request, before any background dispatch.
         at_ms: u64,
-        /// When nonempty, read these credentials in the same command that counts the request.
         read: Vec<UsageKey>,
         #[serde(default)]
         traffic: Traffic,
@@ -230,19 +214,15 @@ pub(crate) enum Command {
         keys: Vec<UsageKey>,
         days: Vec<String>,
     },
-    /// Take an account-wide transfer slot for a direct download.
     Slot {
         max_concurrency: u32,
     },
-    /// Free a direct download slot.
     Release {
         token: u64,
     },
     Report {
         day: String,
     },
-    /// Record the retained-audio bytes the inventory found on `day`, and return the bytes
-    /// recorded for `previous_day`. A repeat for the same day replaces the record.
     RetainedSnapshot {
         day: String,
         previous_day: String,
@@ -256,7 +236,6 @@ pub(crate) enum Command {
 pub(super) enum Created {
     New,
     Existing(Box<Job>),
-    /// An open job of the caller became live; its pending tracks need a live message.
     Promoted(Box<Job>),
     Busy,
     Conflict,
@@ -283,13 +262,10 @@ pub(crate) struct Retried {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Acquired {
-    /// Present when this delivery holds the slot.
     pub token: Option<u64>,
     pub skip: bool,
     #[serde(default)]
     pub recover_only: bool,
-    /// This copy lease is the first after a transfer handed the track on. The track's upload
-    /// checkpoint names the file to write.
     #[serde(default)]
     pub handed_off: bool,
     pub job: Option<Job>,
@@ -309,10 +285,8 @@ pub(crate) struct Checkpointed {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Claimed {
-    /// Send now with this job snapshot and claim token.
     pub job: Option<Job>,
     pub token: Option<u64>,
-    /// Otherwise look again after this many seconds; `None` means nothing is left to send.
     pub retry_after: Option<u32>,
 }
 
@@ -321,7 +295,6 @@ pub(crate) struct CallbackReply {
     pub retry_after: Option<u32>,
 }
 
-/// Send one command to the ledger object.
 pub(crate) async fn call<T: DeserializeOwned>(
     env: &Env,
     command: &Command,
@@ -329,11 +302,8 @@ pub(crate) async fn call<T: DeserializeOwned>(
     call_at(env, OBJECT, "/command", command).await
 }
 
-/// Pauses before resending a command the ledger could not answer.
 const RESEND_DELAYS_MS: [u64; 2] = [250, 1_000];
 
-/// Send a read or a command that stores the same value when repeated. A restarting
-/// ledger gets a moment to come back before the track gives up its attempt.
 pub(crate) async fn call_idempotent<T: DeserializeOwned>(
     env: &Env,
     command: &Command,
@@ -364,8 +334,8 @@ pub(crate) async fn call_at<T: DeserializeOwned>(
     call_stub(stub, path, command).await
 }
 
-/// [`call_at`] on a new, unnamed ledger object. A new name costs a global uniqueness check of up
-/// to a few hundred milliseconds; a unique id needs none.
+/// A new name costs a global uniqueness check of up to a few hundred milliseconds; a unique id
+/// needs none.
 pub(crate) async fn call_new<T: DeserializeOwned>(
     env: &Env,
     path: &str,
@@ -627,7 +597,6 @@ impl DurableObject for JobLedger {
                         None
                     }
                     Acquire::Later(_) if job.is_live() => {
-                        // A waiting live track holds back the background tracks.
                         storage.put(META, &meta).await?;
                         None
                     }
@@ -660,7 +629,6 @@ impl DurableObject for JobLedger {
                             .get(track)
                             .is_some_and(|task| task.ledger_retries == 0)
                 }) {
-                    // Stand in for a ledger restart on each track's first delivery.
                     return Response::error("Fixture ledger fault", 503);
                 }
                 let saved = update(&storage, &id, false, |meta, job| {
@@ -719,7 +687,6 @@ impl DurableObject for JobLedger {
             } => {
                 add_usage(&storage, usage, key_traffic, now).await?;
                 let notify = update(&storage, &id, false, |meta, job| {
-                    // A late completion may refer to a cancelled job's old output prefix.
                     job.retry_started_at == retry_started_at
                         && meta.complete_assets(job, results, now)
                 })
@@ -887,7 +854,6 @@ impl DurableObject for JobLedger {
         }
     }
 
-    /// Resend work lost to dropped or never-sent queue messages, and fail jobs that stalled.
     async fn alarm(&self) -> Result<Response> {
         let storage = self.state.storage();
         if !start::run(&self.env, &storage).await? {
@@ -949,7 +915,6 @@ impl JobLedger {
             storage.put(META, &meta).await?;
             return Ok(Created::Busy);
         }
-        // Arm recovery before committing either the job or its replay record.
         arm(storage, now).await?;
         let usage_key = key_usage_key(&utc_day(now), &job.key_sha256);
         let mut counts = key_counts(storage, &usage_key).await?;
@@ -1029,7 +994,6 @@ impl JobLedger {
     }
 }
 
-/// Load a job and the shared index, apply one state change and store both atomically.
 async fn update<T>(
     storage: &Storage,
     id: &str,
@@ -1053,8 +1017,6 @@ async fn meta(storage: &Storage) -> Result<Meta> {
     Ok(storage.get(META).await?.unwrap_or_default())
 }
 
-/// Open tracks of earlier-admitted jobs, which the queue serves first. Only a job that is
-/// still waiting for its next transfer reads the other jobs.
 async fn tracks_ahead(storage: &Storage, job: &Job, now: u64) -> Result<usize> {
     if job.open_tracks() == 0 || job.count(TaskState::Running) > 0 {
         return Ok(0);
@@ -1072,7 +1034,6 @@ pub(super) async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
     storage.get(&job_key(id)).await
 }
 
-/// Count the first terminal transition on its UTC day, atomically with the job.
 async fn save_transition(
     storage: &Storage,
     job: &Job,
@@ -1097,7 +1058,6 @@ async fn save_transition(
     save(storage, job, meta, count).await
 }
 
-/// Write a job, the shared index and any daily count in one batch.
 async fn save(
     storage: &Storage,
     job: &Job,
@@ -1127,8 +1087,6 @@ fn batch_entry(batch: &js_sys::Object, key: &str, value: &impl Serialize) -> Res
     Ok(())
 }
 
-/// Make sure a reconciliation alarm is due within one cadence. A missing alarm, or one set
-/// later than that, is (re)scheduled.
 async fn arm(storage: &Storage, now: u64) -> Result<()> {
     let due = storage.get_alarm().await?;
     if needs_alarm(due, now) {
@@ -1171,7 +1129,6 @@ async fn add_usage(
     Ok(())
 }
 
-/// Drop job records and day counters past retention.
 async fn prune(storage: &Storage, now: u64) -> Result<()> {
     let cutoff = now.saturating_sub(RETENTION_MS);
     for key in keys(storage, JOB_PREFIX).await? {
@@ -1255,7 +1212,6 @@ mod tests {
         assert!(needs_alarm(None, now));
         assert!(!needs_alarm(Some(1_000_000 + 60_000), now));
         assert!(!needs_alarm(Some(1_000_000 + ALARM_MS as i64), now));
-        // An absolute deadline mistakenly used as an offset lands decades out.
         assert!(needs_alarm(Some(2 * 1_000_000 + ALARM_MS as i64), now));
         assert_eq!(ALARM_DELAY.as_millis(), u128::from(ALARM_MS));
     }

@@ -1,6 +1,3 @@
-//! Authentication and mutations share one strongly consistent KV store. This is a separate
-//! instance of the ledger class, so credential traffic does not contend with job mutations.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use catalog_core::jobs::{callback_signature, hex, reader_label, unhex32, OWNER};
@@ -26,7 +23,6 @@ pub(crate) enum Role {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Registry {
-    /// An absent primary means the deployment secret is still the bootstrap credential.
     primary: Option<String>,
     previous: Option<String>,
     retired: BTreeMap<String, Retired>,
@@ -192,7 +188,6 @@ pub(crate) fn is_minted_owner(key: &str) -> bool {
 }
 
 pub(crate) fn key_id(hash: &[u8; 32]) -> String {
-    // IDs are safe to return in inventory and differ from the credential hash stored on jobs.
     hex(&Sha256::digest(hash))
 }
 
@@ -317,8 +312,6 @@ fn expiry(now: u64, overlap_seconds: u32) -> u64 {
 }
 
 fn minted_owner(seed: &str, token: &str) -> (String, String) {
-    // The per-rotation seed lets retries reconstruct the key with the caller's token.
-    // The raw replacement key and retry token are never written to storage.
     let signature = callback_signature(seed, token.as_bytes());
     let api_key = format!("{PREFIX}{}", signature.trim_start_matches("sha256="));
     let id = key_id(&Sha256::digest(api_key.as_bytes()).into());

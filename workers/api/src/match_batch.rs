@@ -9,7 +9,6 @@ use crate::matching::Lookup;
 use crate::{catalog_cache, now_ms, upstream, ApiError, RequestLog};
 
 const MAX_ITEMS: usize = 50;
-// Allow 50 pairs of 128-byte terms even if ASCII characters are JSON-escaped.
 const MAX_BODY_BYTES: usize = 96 * 1024;
 
 struct Batch {
@@ -52,8 +51,6 @@ impl Batch {
     where
         F: Future<Output = Result<Value, ApiError>>,
     {
-        // Each lookup may itself need multiple sequential upstream calls. Keep
-        // only this many lookups active and collapse duplicates within the batch.
         let results: HashMap<_, _> = stream::iter(self.lookups)
             .map(|(key, item)| {
                 let result = lookup(key.clone(), item);

@@ -1,6 +1,3 @@
-//! Checkpoint original CDN bytes before tagging. Rewriting metadata changes the
-//! offsets and MP3 tagging carries state through to the last frame.
-
 use catalog_core::jobs::{
     manifest_key, multipart_etag, Job, Manifest, R2Usage, TransferCheckpoint, PART_BYTES,
 };
@@ -23,7 +20,6 @@ pub(super) struct Transfer<'a> {
     pub job: &'a Job,
     pub track: usize,
     pub token: u64,
-    /// Set once the source bytes are open.
     pub opened: &'a Cell<bool>,
 }
 
@@ -58,8 +54,6 @@ impl Transfer<'_> {
                     | "storage_checksum_mismatch"
             );
             if restart || !error.retryable {
-                // Clear under the current lease before touching the retired upload.
-                // A new delivery will use its own generation when it reads this track.
                 self.save_checkpoint(None).await?;
                 let key = self.key(checkpoint.generation);
                 if let Ok(upload) = self.resume(&key, checkpoint) {
@@ -108,7 +102,6 @@ impl Transfer<'_> {
             .write_parts(&upload, &mut checkpoint, body, usage)
             .await
         {
-            // A ledger write could have succeeded even if its response was lost.
             if checkpoint.parts.is_empty() {
                 let _ = upload.abort().await;
             }
@@ -151,7 +144,6 @@ impl Transfer<'_> {
         self.finish(key, checkpoint, Some(upload), usage).await
     }
 
-    /// A live job's body also becomes pieces for a player reading along.
     async fn live_body(
         &self,
         body: Chunks,
@@ -174,8 +166,6 @@ impl Transfer<'_> {
         .await
     }
 
-    /// A resumed live transfer continues the pieces its first delivery wrote. A checkpoint that
-    /// was taken before the job went live has none, so that transfer starts over.
     async fn live_pieces_cover(
         &self,
         checkpoint: &TransferCheckpoint,
@@ -302,7 +292,6 @@ impl Transfer<'_> {
         let matches = |object: &Object| object.size() == bytes && object.etag() == etag;
         let mut object = None;
         if upload.is_none() {
-            // Read back a possible commit from the preceding delivery.
             usage.class_b += 1;
             object = self
                 .bucket

@@ -1,6 +1,3 @@
-//! The existing ledger binding serializes upstream refreshes in dedicated objects.
-//! KV holds credential records. Object storage holds only publication and retry metadata.
-
 use std::time::Duration;
 
 use futures_util::lock::Mutex;
@@ -107,8 +104,7 @@ impl<T: Record> Shared<T> {
                 .await
                 .map_err(|_| ())?
                 .filter(|saved| saved.generation() >= checkpoint.published_at);
-            // After a restart a KV replica can still return the previous record
-            // (or a cached miss). Give it time to catch up before rebuilding.
+            // After a restart a KV replica can still return the previous record (or a cached miss).
             if self.saved.is_none() && checkpoint.publication_pending(now_ms()) {
                 return Err(());
             }
@@ -127,15 +123,12 @@ impl<T: Record> Shared<T> {
         record: T,
         checkpoint: &mut Checkpoint<E>,
     ) -> Result<T, ()> {
-        // Record the generation first so a restart can detect stale KV even
-        // if publication fails or the object resets during the write.
         checkpoint.published_at = record.generation();
         checkpoint.save(storage).await?;
         self.saved = Some(record.clone());
         self.write_saved(kv, key).await;
         if self.publication_retry_at.is_some() {
-            // KV permits one write per second to a key. Retry publication of
-            // this result without repeating the upstream request.
+            // KV permits one write per second to a key.
             Delay::from(Duration::from_secs(1)).await;
             self.write_saved(kv, key).await;
             if self.publication_retry_at.is_some() {
@@ -197,8 +190,6 @@ impl<E> Checkpoint<E> {
 
 impl<E: Serialize> Checkpoint<E> {
     pub(crate) async fn begin(&mut self, storage: &Storage) -> Result<(), ()> {
-        // If the object is reset mid-flight, briefly defer retries whose
-        // upstream outcome is unknown. A live object holds its mutex throughout.
         self.retry_at = now_ms() + RECOVERY_MS;
         self.failure = None;
         self.save(storage).await

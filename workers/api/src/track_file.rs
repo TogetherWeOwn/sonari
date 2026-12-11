@@ -36,9 +36,7 @@ pub(crate) struct TrackFile {
 
 enum Reply {
     File(TrackFile),
-    /// The store refused this format; carries its symbolic reason.
     FormatRestricted(String),
-    /// The store refused the track; carries its symbolic reason when it gave one.
     Restricted(Option<String>),
     RejectedApp,
 }
@@ -345,8 +343,7 @@ fn restriction_codes(body: &Value, sensitive: &[&str]) -> Vec<String> {
             }
             _ => raw,
         };
-        // Only a symbolic store reason can cross the response boundary. Upstream
-        // descriptions and arbitrary strings may echo sensitive request data.
+        // Upstream descriptions and arbitrary strings may echo sensitive request data.
         let is_store_code = code
             .strip_prefix("TrackRestrictedBy")
             .is_some_and(|suffix| {

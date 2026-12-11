@@ -1,8 +1,3 @@
-//! Live tracks. While a live job's track transfers, `tee` copies the raw upstream bytes into
-//! 1 MiB pieces in R2. `serve` (`GET /v1/jobs/:id/live`) streams those pieces to a player that
-//! started before the transfer ended. The total size comes from the manifest and never changes,
-//! so the tagged file that the job ends with is not used here.
-
 use std::time::Duration;
 
 use catalog_core::jobs::{
@@ -23,9 +18,6 @@ use crate::{now_ms, ApiError, Caller};
 const POLL_MS: u64 = 200;
 const JOB_CHECK_MS: u64 = 1_000;
 
-/// Copy `body` into live pieces as it is read and pass it on unchanged. `offset` is where
-/// `body` starts in the file. Writing pieces is best effort: if R2 refuses one, the transfer
-/// carries on and the player's read stalls instead.
 pub(super) async fn tee(
     env: &Env,
     bucket: &Bucket,
@@ -62,7 +54,6 @@ pub(super) async fn tee(
                 Some((Ok(chunk), Some(tee)))
             }
             Some(Err(error)) => {
-                // A checkpoint may already cover a piece still in flight; a retry won't rewrite it.
                 tee.drain().await;
                 Some((Err(error), None))
             }
@@ -75,12 +66,8 @@ pub(super) async fn tee(
     .boxed_local()
 }
 
-/// R2 writes a tee keeps in flight while it reads on, so their latency does not slow the
-/// source. A player reading along waits for a piece that has not landed yet; its first read
-/// is four pieces, and the manifest is a write too.
 const MAX_WRITES: usize = 4;
 
-/// A finished write: its piece (`None` for the manifest) and whether R2 took it.
 type Write = LocalBoxFuture<'static, (Option<u64>, bool)>;
 
 struct Tee {
@@ -98,7 +85,6 @@ struct Tee {
 }
 
 impl Tee {
-    /// The next body chunk, settling writes as they finish meanwhile.
     async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, SourceError>> {
         loop {
             if self.writes.is_empty() {
@@ -125,7 +111,6 @@ impl Tee {
         }
     }
 
-    /// The body ended cleanly, so what is buffered is the short last piece.
     async fn finish(&mut self) {
         if let Some(tail) = self.buffer.take().map(PartBuffer::finish) {
             if self.writing && !tail.is_empty() {
@@ -208,7 +193,6 @@ impl Tee {
     }
 }
 
-/// What a reader can do with the job right now.
 enum Progress {
     Open,
     Done,
@@ -266,8 +250,6 @@ impl Reader {
         Ok(Manifest::parse(&bytes))
     }
 
-    /// Wait for the manifest. `None` means the track finished without live pieces, for
-    /// example because retained audio served it.
     async fn wait_for_manifest(&mut self) -> Result<Option<Manifest>, ApiError> {
         let started = now_ms();
         loop {
@@ -289,7 +271,6 @@ impl Reader {
         }
     }
 
-    /// One piece, or the part of it a range covers. Waits while the transfer is still writing.
     async fn piece(&mut self, span: &PieceSpan, since: &mut u64) -> Result<Vec<u8>, ApiError> {
         let key = piece_key(&self.job.id, 0, span.index);
         loop {
@@ -314,7 +295,6 @@ impl Reader {
                 return Ok(bytes);
             }
             match progress(&self.job) {
-                // Every piece was written before the track finished, so a gap now is final.
                 Progress::Failed | Progress::Done => return Err(ApiError::LIVE_FAILED),
                 Progress::Open => {}
             }
@@ -398,8 +378,6 @@ pub(crate) async fn serve(
         .collect::<Vec<_>>()
         .into_iter();
     let mut since = now_ms();
-    // The first piece is read before any header is sent, so a track that never starts
-    // can still answer 503.
     let first = match spans.next() {
         Some(span) => reader.piece(&span, &mut since).await,
         None => Ok(Vec::new()),
@@ -456,7 +434,6 @@ pub(crate) async fn serve(
     Ok(response)
 }
 
-/// Count what this request read, in the day's totals and in this invocation's activity.
 fn record(env: &Env, ctx: &Context, usage: &mut R2Usage) {
     let usage = std::mem::take(usage);
     crate::cost::r2(usage);

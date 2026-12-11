@@ -1,13 +1,3 @@
-//! Queue consumer: one message per track, one for the cover/booklets, one per callback delivery.
-//! A small new job's first run of these comes from an alarm instead (`start`).
-//!
-//! The main queue runs one message at a time, so a transfer holds everything behind it. Tracks
-//! first go to a second queue (`Copy`) that runs several messages at once: a track whose audio
-//! is already retained is copied there and never touches the transfer slot, and any other track
-//! is handed on to the main queue. A transfer that stored a track's audio hands the job copy
-//! back to the second queue and frees its slot. Cover and booklet downloads use the second
-//! queue too.
-
 use catalog_core::jobs::{
     callback_signature, hex, object_key, track_retry_delay, AssetKind, Job, Outcome, Policies,
     R2Usage, StoredFile,
@@ -30,45 +20,23 @@ use crate::cost::{self, Phase};
 use crate::{now_ms, upstream};
 
 const ASSET_ATTEMPTS: u32 = 3;
-/// How many copy or asset messages of one batch run together. Workers lets an invocation wait on
-/// six connections at once. A copy's retained read stops counting when its headers arrive, so
-/// each copy holds one, its write.
+/// Workers lets an invocation wait on six connections at once. A copy's retained read stops
+/// counting when its headers arrive, so each copy holds one, its write.
 const COPY_BATCH_CONCURRENCY: usize = 6;
 const PDF: &str = "application/pdf";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub(crate) enum Task {
-    Track {
-        job: String,
-        track: usize,
-    },
-    /// A track to serve from retained audio when it can be, otherwise to pass to the transfer
-    /// queue. A transfer also sends one after it stored the audio, to write the job copy
-    /// without holding the transfer slot.
-    Copy {
-        job: String,
-        track: usize,
-    },
-    /// A live job's track: retained audio is checked first, and otherwise the transfer starts
-    /// here, in the slot reserved for live tracks.
-    Live {
-        job: String,
-        track: usize,
-    },
-    Assets {
-        job: String,
-    },
-    Callback {
-        job: String,
-    },
-    Cleanup {
-        job: String,
-    },
+    Track { job: String, track: usize },
+    Copy { job: String, track: usize },
+    Live { job: String, track: usize },
+    Assets { job: String },
+    Callback { job: String },
+    Cleanup { job: String },
 }
 
 impl Task {
-    /// The message that starts a track. Live jobs have their own queue.
     pub(super) fn track(live: bool, job: &str, track: usize) -> Self {
         let job = job.to_owned();
         if live {
@@ -78,7 +46,6 @@ impl Task {
         }
     }
 
-    /// How the copy queue takes a new job's task: a track is tried against retained audio first.
     pub(super) fn for_copy_queue(self) -> Self {
         match self {
             Self::Track { job, track } => Self::Copy { job, track },
@@ -97,7 +64,6 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
         Ok(messages) => messages,
         Err(_) => {
             console_log!("{}", json!({"event": "job_message_invalid"}));
-            // Let the queue's delivery limit route unreadable messages to the DLQ.
             batch.retry_all_with_options(
                 &QueueRetryOptionsBuilder::new()
                     .with_delay_seconds(30)
@@ -107,7 +73,6 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
         }
     };
     let concurrency = batch_concurrency(messages.iter().map(|message| message.body()));
-    // The copy queue's batches are not transfer batches; the load test counts only the latter.
     #[cfg(feature = "load-fixtures")]
     if concurrency == 1 {
         console_log!(
@@ -129,11 +94,9 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
         .await;
 }
 
-/// How many messages of one batch run at once. A batch made only of copy and asset messages
-/// moves bytes inside R2 or hands a track on, so its messages overlap instead of waiting for
-/// each other: the platform starts extra consumers slowly, which left a job of retained tracks
-/// copying one track at a time. Any other batch, including every transfer batch, runs its
-/// messages one by one.
+/// A batch made only of copy and asset messages moves bytes inside R2 or hands a track on, so its
+/// messages overlap instead of waiting for each other: the platform starts extra consumers slowly,
+/// which left a job of retained tracks copying one track at a time.
 fn batch_concurrency<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> usize {
     let mut tasks = tasks.into_iter().peekable();
     let light = tasks.peek().is_some()
@@ -158,8 +121,6 @@ async fn handle(env: &Env, task: &Task, attempts: u32) -> Next {
     }
 }
 
-/// Serve a track from retained audio without waiting for a transfer, or pass it on. A live
-/// track is transferred right here instead.
 async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) -> Next {
     let job: Option<Job> = match ledger::call(
         env,
@@ -176,7 +137,6 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
     let Some(job) = job else {
         return Next::Ack;
     };
-    // A finished or missing track needs no queue hop; the transfer queue never has to see it.
     match job.tracks.get(index) {
         Some(task) if !task.state.terminal() => {}
         _ => return Next::Ack,
@@ -184,14 +144,12 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
     let mut usage = R2Usage::default();
     let retained = audio::retained(env, &job, index, &mut usage).await;
     if retained.is_some() {
-        // The read that found the audio counts toward the job's daily operations.
         return run_track(env, id, index, attempts, retained, usage, live).await;
     }
     if live {
         return run_track(env, id, index, attempts, None, usage, true).await;
     }
     crate::cost::r2(usage);
-    // The transfer queue also decides what to do with a finished or cancelled job's track.
     let task = Task::Track {
         job: id.to_owned(),
         track: index,
@@ -202,8 +160,6 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
     }
 }
 
-/// Run tasks outside a queue, each as its first delivery, as many at once as a queue batch of
-/// them would. Returns those a queue should retry and after how many seconds.
 pub(super) async fn run_now(env: &Env, tasks: Vec<Task>) -> Vec<(Task, u32)> {
     let concurrency = batch_concurrency(&tasks);
     stream::iter(tasks)
@@ -219,11 +175,7 @@ pub(super) async fn run_now(env: &Env, tasks: Vec<Task>) -> Vec<(Task, u32)> {
         .await
 }
 
-/// A live track polls for its lease every second this many times, then backs off like any other.
 const LIVE_FAST_RETRIES: u32 = 30;
-/// A live track told to wait this many seconds or fewer for the start interval polls the ledger
-/// in place, every `LIVE_START_POLL_MS`, for up to `LIVE_START_WAIT_MS` before it goes back
-/// through the queue.
 const LIVE_START_WAIT_MAX_S: u32 = 2;
 const LIVE_START_POLL_MS: u64 = 250;
 const LIVE_START_WAIT_MS: u64 = 2_500;
@@ -255,8 +207,6 @@ async fn run_track(
     let Ok(mut acquired) = acquire().await else {
         return Next::Retry(30);
     };
-    // Going back through the queue turns a short wait for the start interval into a few
-    // seconds, so a live track waits for it here instead.
     if live && !copy {
         let deadline = delivery_started + LIVE_START_WAIT_MS;
         while !acquired.skip
@@ -287,7 +237,6 @@ async fn run_track(
         return Next::Retry(delay);
     }
     let (Some(token), Some(job)) = (acquired.token, acquired.job) else {
-        // Queue redelivery exhaustion is handled by the transport DLQ and the job sweep.
         let backoff = if live && attempts <= LIVE_FAST_RETRIES {
             1
         } else {
@@ -318,13 +267,11 @@ async fn run_track(
             let bytes = file.bytes;
             (Some(Outcome::Stored(file)), bytes, None, resumed)
         }
-        // The copy queue completes the track; this delivery only records what it used.
         Ok(Stored::HandedOff(bytes)) => (None, bytes, None, false),
         Err(error) => (
             Some(Outcome::Failed {
                 error: error.code.to_owned(),
                 retryable: error.retryable,
-                // Back off further through a longer ledger outage.
                 retry_delay: track_retry_delay(
                     task.attempts + task.ledger_retries,
                     worker::js_sys::Math::random(),
@@ -365,7 +312,6 @@ async fn run_track(
             "resumed": resumed,
             "cache_copy": copy,
             "queue": if copy { "copy" } else { "transfer" },
-            // A fill passed its job copy to the copy queue, or this is that copy.
             "handed_off": handed_on || acquired.handed_off,
         })
     );
@@ -378,8 +324,6 @@ async fn run_track(
     next
 }
 
-/// Record a delivery's R2 operations and key traffic when another delivery completes its
-/// track. Losing them only understates a counter, so a failure never repeats the delivery.
 async fn record_usage(env: &Env, usage: R2Usage, key_traffic: Option<KeyTraffic>) -> Next {
     let recorded: Result<serde_json::Value, _> =
         ledger::call(env, &Command::Usage { usage, key_traffic }).await;
@@ -418,7 +362,6 @@ async fn finish_track(
     let complete_ms = now_ms().saturating_sub(started);
     let completion = match completion {
         Ok(completion) => completion,
-        // The lease expires and the redelivered message runs the track again.
         Err(_) => return (Next::Retry(60), complete_ms),
     };
     if completion.notify {
@@ -577,7 +520,6 @@ async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
     if let Some(retry_after) =
         retry.filter(|_| job.max_retries.is_none() && attempts < ASSET_ATTEMPTS)
     {
-        // Stored objects are overwritten on the next attempt; nothing is recorded yet.
         let _ =
             ledger::call::<serde_json::Value>(env, &Command::Usage { usage, key_traffic }).await;
         return Next::Retry(track_retry_delay(
@@ -633,7 +575,6 @@ async fn store_booklet(
         usage,
     )
     .await?;
-    // Keep the downloadable job output at its original key. A cache copy is best effort.
     if let Some(body) = read_booklet(bucket, job_key, usage).await {
         let _ = storage::upload_asset(env, job, bucket, &cache_key, PDF, body, usage).await;
     }
@@ -673,7 +614,6 @@ async fn fetch_job_cover(
     fetch_public(env, raw).await
 }
 
-/// Stream a public cover or booklet from the store's image CDN.
 async fn fetch_public(env: &Env, url: &str) -> Result<super::source::Chunks, SourceError> {
     if !url.starts_with("https://") {
         return Err(SourceError::fatal("asset_url_invalid"));
@@ -698,7 +638,6 @@ async fn fetch_public(env: &Env, url: &str) -> Result<super::source::Chunks, Sou
         404 | 410 => return Err(SourceError::fatal("asset_not_found")),
         _ => return Err(SourceError::retryable("asset_fetch_failed")),
     }
-    // An aborted read must fail the upload, never commit a truncated object.
     let stream = crate::download::whole_body(&response)
         .ok_or_else(|| SourceError::retryable("asset_fetch_failed"))?;
     Ok(stream
@@ -707,7 +646,6 @@ async fn fetch_public(env: &Env, url: &str) -> Result<super::source::Chunks, Sou
 }
 
 async fn deliver_callback(env: &Env, id: &str) -> Next {
-    // Claim the attempt first so duplicate deliveries never both send.
     let claimed: Claimed =
         match ledger::call(env, &Command::ClaimCallback { id: id.to_owned() }).await {
             Ok(claimed) => claimed,
@@ -725,8 +663,6 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
         .map(|value| value.to_string());
     let policy = Policies::parse(policies.as_deref()).map(|policies| policies.policy(&job.key));
     let url = job.callback_url.clone().unwrap_or_default();
-    // Allowlist, signing key and the creating credential are re-checked at send time, so
-    // removing a URL, or revoking or replacing the key, stops its callbacks.
     let active = match crate::credential_active(env, &job.key, &job.key_sha256).await {
         Ok(active) => active,
         Err(_) => return Next::Retry(60),

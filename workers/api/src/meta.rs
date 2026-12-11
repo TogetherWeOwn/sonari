@@ -1,12 +1,8 @@
-//! Routes for the extra catalog views (artist page, label list, editorial discovery).
-
 use catalog_core::catalog::{me::Me, meta::Meta, Resource};
 
 use crate::routes::{Call, Query, SEARCH_TTL};
 use crate::ApiError;
 
-/// Views that embed editorial playlists re-check visibility every 10 minutes,
-/// so a playlist turned private drops out of the catalog cache quickly.
 const PLAYLIST_VIEW_TTL: u32 = 600;
 
 #[derive(Clone, Copy)]
@@ -47,7 +43,6 @@ impl<'a> Endpoint<'a> {
         }
     }
 
-    /// The owner's account data: answered only for the owner key and never cached.
     pub fn owner_only(self) -> bool {
         matches!(
             self,

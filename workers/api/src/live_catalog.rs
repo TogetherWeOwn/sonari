@@ -10,8 +10,6 @@ use crate::{cost, now_ms, session, upstream, ApiError, CatalogResponse};
 
 const ATTEMPTS: u32 = 3;
 const ATTEMPT_TIMEOUT_MS: u32 = 2_000;
-// Match the shared pacer's default outage cooldown. Longer upstream hints
-// require a later client request.
 const MAX_INLINE_COOLDOWN_MS: u64 = 5_000;
 const FAILURES_TO_OPEN: u8 = 3;
 const OPEN_MS: u64 = 15_000;

@@ -1,5 +1,3 @@
-//! Private credential administration and usage readouts.
-
 pub(crate) mod registry;
 
 use std::collections::BTreeSet;
@@ -131,7 +129,6 @@ impl KeyUsage {
     fn new(policies: &Policies, label: String, revoked: bool, usage: UsageSnapshot) -> Self {
         let policy = policies.policy(&label);
         let scopes = if label == OWNER {
-            // The owner always has both permissions, even if configured scopes differ.
             vec![Scope::Catalog, Scope::Download]
         } else {
             policy.scopes().to_vec()
@@ -261,7 +258,6 @@ fn configured_keys(
     policies: &Policies,
 ) -> Result<Vec<(String, [u8; 32], bool)>, ApiError> {
     let mut seen = BTreeSet::new();
-    // Follow authentication precedence when the same credential appears in multiple secrets.
     Ok(std::iter::once((OWNER.to_owned(), owner.hash, false))
         .chain(
             policies
@@ -334,8 +330,6 @@ pub(crate) async fn history(
 
 fn usage_days(from: Option<&str>, to: Option<&str>, now: u64) -> Result<Vec<String>, ApiError> {
     const DAY_MS: u64 = 86_400_000;
-    // The ledger retains the current UTC day and the preceding 30. Matching
-    // canonical dates here also rejects impossible dates and bounds the reads.
     let days: Vec<_> = (0..=RETENTION_MS / DAY_MS)
         .rev()
         .filter_map(|offset| now.checked_sub(offset * DAY_MS).map(utc_day))
@@ -358,7 +352,7 @@ mod tests {
 
     #[test]
     fn usage_dates_are_inclusive_canonical_and_bounded_by_retention() {
-        let now = 1_796_256_000_000; // 2026-12-03 at 00:00 UTC
+        let now = 1_796_256_000_000;
         assert_eq!(
             usage_days(None, None, now).unwrap_or_else(|error| panic!("{}", error.code())),
             ["2026-12-03"]

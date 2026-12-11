@@ -75,8 +75,6 @@ impl Record {
         self.expires_at > now
     }
 
-    /// The ledger record is committed first. Eventual KV visibility cannot permit a second
-    /// job, and a retry can repair an interrupted KV write without admitting new work.
     pub(super) async fn mirror(
         &mut self,
         storage: &Storage,
@@ -88,13 +86,11 @@ impl Record {
             return Ok(());
         }
         let expiration = self.expires_at.div_ceil(1_000);
-        // KV rejects TTLs below 60 seconds. The authoritative record still expires on time.
+        // KV rejects TTLs below 60 seconds.
         if expiration.saturating_sub(now_ms().div_ceil(1_000)) < 60 {
             return Ok(());
         }
         let kv = env.kv("CREDENTIALS")?;
-        // A reset can interrupt the ledger acknowledgement after KV accepted the write.
-        // Confirm that exact record before trying to write the same KV key again.
         let already_written = repair
             && kv
                 .get(&key.storage_key)
@@ -159,7 +155,6 @@ pub(super) async fn equivalent(
     .await?;
     candidates.sort_unstable_by_key(|job| (job.is_terminal(), std::cmp::Reverse(job.created_at)));
     for candidate in candidates {
-        // Refresh the scan result because a consumer or cancellation may have updated it.
         let Some(job) = ledger::load(storage, &candidate.id).await?.filter(reusable) else {
             continue;
         };
