@@ -292,7 +292,7 @@ async fn album_tracks(client: &Client<'_>, code: &str) -> Result<Vec<Value>, Api
         return Ok(Vec::new());
     };
     let mut album = Call::new("album/get", Resource::Match(Match::Album), 0);
-    album.id("album_id", &album_id)?;
+    album.id(Kind::Album, &album_id)?;
     match client.get(&album).await {
         Ok(value) => Ok(items(value)),
         Err(error) if error.status() == 404 => Ok(Vec::new()),

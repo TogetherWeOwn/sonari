@@ -8,6 +8,7 @@ use worker::Url;
 
 use crate::matching;
 use crate::meta::{isrc, search_term, Endpoint};
+use crate::release_types;
 pub use catalog_core::jobs::Access;
 
 use crate::ApiError;
@@ -270,17 +271,17 @@ impl<'a> Route<'a> {
             Self::Entity(kind, id) => Call::entity(kind, id, &query)?,
             Self::ArtistReleases(id) => {
                 let mut call = Call::new("artist/getReleasesList", Resource::ArtistReleases, 86400);
-                call.id("artist_id", id)?;
+                call.id(Kind::Artist, id)?;
                 call.page(&query)?;
                 if let Some(release_type) = query.get("release_type") {
-                    call.id("release_type", release_type)?;
+                    call.arg("release_type", release_types::parse(release_type)?);
                 }
                 call
             }
             Self::Genres => {
                 let mut call = Call::new("genre/list", Resource::Genres, 21600);
                 if let Some(id) = query.get("parent_id") {
-                    call.id("parent_id", id)?;
+                    call.id(ParentGenre, id)?;
                 }
                 call
             }
@@ -393,6 +394,35 @@ impl Query {
     }
 }
 
+#[diagnostic::on_unimplemented(
+    message = "`Call::id` takes the entity an identifier names, not `{Self}`",
+    note = "a category is not an identifier: parse it against its allow-list, then send it with `Call::arg`"
+)]
+pub trait IdKey {
+    fn key(self) -> &'static str;
+}
+
+impl IdKey for Kind {
+    fn key(self) -> &'static str {
+        match self {
+            Kind::Album => "album_id",
+            Kind::Track => "track_id",
+            Kind::Artist => "artist_id",
+            Kind::Playlist => "playlist_id",
+            Kind::Label => "label_id",
+            Kind::Genre => "genre_id",
+        }
+    }
+}
+
+pub struct ParentGenre;
+
+impl IdKey for ParentGenre {
+    fn key(self) -> &'static str {
+        "parent_id"
+    }
+}
+
 pub struct Call {
     pub path: &'static str,
     pub resource: Resource,
@@ -411,16 +441,16 @@ impl Call {
     }
 
     pub(crate) fn entity(kind: Kind, id: &str, query: &Query) -> Result<Self, ApiError> {
-        let (endpoint, key, extra, ttl) = match kind {
-            Kind::Album => ("album/get", "album_id", None, 86400),
-            Kind::Track => ("track/get", "track_id", None, 86400),
-            Kind::Artist => ("artist/get", "artist_id", Some("albums"), 86400),
-            Kind::Playlist => ("playlist/get", "playlist_id", Some("tracks"), 600),
-            Kind::Label => ("label/get", "label_id", Some("albums"), 86400),
-            Kind::Genre => ("genre/get", "genre_id", None, 21600),
+        let (endpoint, extra, ttl) = match kind {
+            Kind::Album => ("album/get", None, 86400),
+            Kind::Track => ("track/get", None, 86400),
+            Kind::Artist => ("artist/get", Some("albums"), 86400),
+            Kind::Playlist => ("playlist/get", Some("tracks"), 600),
+            Kind::Label => ("label/get", Some("albums"), 86400),
+            Kind::Genre => ("genre/get", None, 21600),
         };
         let mut call = Self::new(endpoint, Resource::Entity(kind), ttl);
-        call.id(key, id)?;
+        call.id(kind, id)?;
         // An embedded list arrives as one upstream page; let callers walk the rest.
         if let Some(extra) = extra {
             call.arg("extra", extra);
@@ -429,11 +459,11 @@ impl Call {
         Ok(call)
     }
 
-    pub fn id(&mut self, key: &'static str, value: &str) -> Result<(), ApiError> {
+    pub fn id(&mut self, key: impl IdKey, value: &str) -> Result<(), ApiError> {
         if !valid_id(value) {
             return Err(ApiError::INVALID_IDENTIFIER);
         }
-        self.arg(key, value);
+        self.arg(key.key(), value);
         Ok(())
     }
 

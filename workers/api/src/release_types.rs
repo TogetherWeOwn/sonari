@@ -38,6 +38,13 @@ fn accepted_with(page: &Value) -> Vec<String> {
     accepted
 }
 
+pub(crate) fn parse(value: &str) -> Result<String, ApiError> {
+    if !valid_id(value) {
+        return Err(ApiError::INVALID_IDENTIFIER);
+    }
+    Ok(canonical(value, &KNOWN).unwrap_or_else(|| value.to_owned()))
+}
+
 pub(crate) async fn resolve(
     env: &Env,
     ctx: &Context,

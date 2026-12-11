@@ -1,4 +1,5 @@
 use catalog_core::catalog::{me::Me, meta::Meta, Resource};
+use catalog_core::resolve::Kind;
 
 use crate::routes::{Access, Call, Query, SEARCH_TTL};
 use crate::ApiError;
@@ -72,12 +73,12 @@ impl<'a> Endpoint<'a> {
             }
             Self::ArtistPage(id) => {
                 let mut page = call("artist/page", Meta::ArtistPage, 86400);
-                page.id("artist_id", id)?;
+                page.id(Kind::Artist, id)?;
                 page
             }
             Self::SimilarArtists(id) => {
                 let mut similar = call("artist/getSimilarArtists", Meta::SimilarArtists, 86400);
-                similar.id("artist_id", id)?;
+                similar.id(Kind::Artist, id)?;
                 similar.page(query)?;
                 similar
             }
