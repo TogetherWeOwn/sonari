@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use worker::{
-    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch,
+    console_log, BatchMessageBuilder, Bucket, Conditional, Context, Delay, Env, MessageBatch,
     MessageBuilder, Object, Range, Request, Response, ResponseBody, Url,
 };
 
@@ -530,27 +530,8 @@ pub(crate) async fn files(
         let bucket = env
             .bucket("DOWNLOADS")
             .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-        let prefix = format!("jobs/{output_id}/");
         let mut usage = R2Usage::default();
-        let result = find_missing_job_files(&mut keys, async |cursor| {
-            let mut list = bucket.list().prefix(&prefix).limit(1_000);
-            if let Some(cursor) = cursor {
-                list = list.cursor(cursor);
-            }
-            usage.class_a += 1;
-            let page = list
-                .execute()
-                .await
-                .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-            Ok((
-                page.objects()
-                    .into_iter()
-                    .map(|object| object.key())
-                    .collect(),
-                next_cursor(page.truncated(), page.cursor(), cursor)?,
-            ))
-        })
-        .await;
+        let result = list_missing_job_files(&bucket, output_id, &mut keys, &mut usage).await;
         crate::cost::r2(usage);
         record_usage(env, ctx, usage);
         result?;
@@ -601,6 +582,34 @@ pub(crate) fn file_links(
         "expires_at": expires,
         "files": files,
     })
+}
+
+pub(super) async fn list_missing_job_files(
+    bucket: &Bucket,
+    output_id: &str,
+    keys: &mut HashSet<String>,
+    usage: &mut R2Usage,
+) -> Result<(), ApiError> {
+    let prefix = format!("jobs/{output_id}/");
+    find_missing_job_files(keys, async |cursor| {
+        let mut list = bucket.list().prefix(&prefix).limit(1_000);
+        if let Some(cursor) = cursor {
+            list = list.cursor(cursor);
+        }
+        usage.class_a += 1;
+        let page = list
+            .execute()
+            .await
+            .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
+        Ok((
+            page.objects()
+                .into_iter()
+                .map(|object| object.key())
+                .collect(),
+            next_cursor(page.truncated(), page.cursor(), cursor)?,
+        ))
+    })
+    .await
 }
 
 async fn find_missing_job_files(

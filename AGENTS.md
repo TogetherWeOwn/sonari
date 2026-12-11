@@ -121,7 +121,7 @@ When a mistake repeats, fix it with a type, a test or a lint, then update this t
 | Every route names its access | the compiler: `Route::access` has no wildcard arm |
 | `openapi.json` and `*-contract.ts` match the Worker | tests in `workers/api/src/openapi.rs` and `src/openapi/drift.rs` |
 | New bindings, queues, buckets and secrets reach every deploy file | nothing (judgment) |
-| New upstream calls and R2 operations reach the cost report | nothing (judgment) |
+| New upstream calls and R2 operations reach the cost report | judgment; an R2 list must count its Class A operation (`every_r2_list_counts_a_class_a_operation` in `cost.rs`) |
 | Docs stay accurate | `.github/scripts/tests/test_markdown_links.py` for links and anchors, judgment for the rest |
 | Production facts match their cited lines | `t3-prodfacts`, run outside CI |
 | Migrations are rollback-safe | the `Migrations` CI job (`migration_check.py`) |

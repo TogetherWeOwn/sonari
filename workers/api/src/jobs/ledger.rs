@@ -924,8 +924,11 @@ impl JobLedger {
                 return Ok(existing);
             }
         }
-        let existing = dedupe::equivalent(storage, &self.env, &job).await?;
+        let mut usage = R2Usage::default();
+        let existing = dedupe::equivalent(storage, &self.env, &job, &mut usage).await;
         let now = now_ms();
+        add_usage(storage, usage, None, now).await?;
+        let existing = existing?;
         if let Some(mut existing) = existing {
             let promote = job.is_live() && !existing.is_live() && !existing.is_terminal();
             let mut promoted_meta = None;
@@ -1291,6 +1294,13 @@ mod tests {
                 "async fn create_job(",
                 "arm(storage, now)",
                 "job_batch(&job)",
+            ),
+            (
+                "the check for an existing job's files reaches the daily R2 totals",
+                include_str!("ledger.rs"),
+                "async fn create_job(",
+                "dedupe::equivalent(",
+                "add_usage(storage, usage",
             ),
             (
                 "a retired upload's checkpoint is cleared under the current lease before the abort",

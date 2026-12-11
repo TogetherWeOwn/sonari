@@ -1,6 +1,6 @@
 use catalog_core::{
     catalog::matching::same_upc,
-    jobs::{hex, object_key, Job, JobKind, JobStatus},
+    jobs::{hex, object_key, Job, JobKind, JobStatus, R2Usage},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -102,6 +102,7 @@ pub(super) async fn equivalent(
     storage: &Storage,
     env: &Env,
     requested: &Job,
+    usage: &mut R2Usage,
 ) -> Result<Option<Job>> {
     if requested.kind() == JobKind::Playlist {
         return Ok(None);
@@ -122,7 +123,7 @@ pub(super) async fn equivalent(
         if !job.is_terminal() {
             return Ok(Some(job));
         }
-        if files_present(env, &job).await? {
+        if files_present(env, &job, usage).await? {
             if let Some(current) = ledger::load(storage, &job.id).await?.filter(reusable) {
                 return Ok(Some(current));
             }
@@ -172,7 +173,7 @@ fn isrc(job: &Job) -> Option<String> {
     crate::meta::isrc(job.tracks.first()?.isrc.as_deref()?)
 }
 
-async fn files_present(env: &Env, job: &Job) -> Result<bool> {
+async fn files_present(env: &Env, job: &Job, usage: &mut R2Usage) -> Result<bool> {
     if job.tracks.iter().any(|track| track.file.is_none()) {
         return Ok(false);
     }
@@ -185,26 +186,10 @@ async fn files_present(env: &Env, job: &Job) -> Result<bool> {
         return Ok(false);
     }
     let bucket = env.bucket("DOWNLOADS")?;
-    let prefix = format!("jobs/{output_id}/");
-    let mut cursor = None;
-    loop {
-        let mut list = bucket.list().prefix(&prefix).limit(1_000);
-        if let Some(value) = cursor.as_deref() {
-            list = list.cursor(value);
-        }
-        let page = list.execute().await?;
-        for object in page.objects() {
-            keys.remove(&object.key());
-        }
-        if keys.is_empty() {
-            return Ok(true);
-        }
-        cursor = super::next_cursor(page.truncated(), page.cursor(), cursor.as_deref())
-            .map_err(|_| Error::RustError("invalid job storage cursor".into()))?;
-        if cursor.is_none() {
-            return Ok(false);
-        }
-    }
+    super::list_missing_job_files(&bucket, output_id, &mut keys, usage)
+        .await
+        .map_err(|_| Error::RustError("job storage list failed".into()))?;
+    Ok(keys.is_empty())
 }
 
 #[cfg(test)]
