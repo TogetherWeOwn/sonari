@@ -6,7 +6,7 @@ Ask the owner. Each key has its own scopes, limits and daily usage, shown at `GE
 
 ## Why do I get 401 on a path that should exist?
 
-An unknown path answers 401 without a key and 404 with one. Check the key is sent as `Authorization: Bearer <key>`.
+An unknown path answers 404 to a key with the `catalog` scope and 401 to any other request. Check the key is sent as `Authorization: Bearer <key>`.
 
 ## What do I do with a 429 or 503?
 
