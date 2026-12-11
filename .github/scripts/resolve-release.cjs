@@ -5,6 +5,10 @@ const fs = require("node:fs");
 const TAG_PREFIX = "";
 const PRODUCT_NAME = "Sonari";
 const VERSION_SCHEME = "semver";
+// How the version is written into package files. `semver` keeps the tag's version, except that a
+// calver month below 10 drops its leading zero there (2026.0105.0 becomes 2026.105.0), because
+// semver forbids leading zeros. `pep440` writes the nightly as X.Y.Z.devNNNN, because PyPI rejects
+// `-nightly.` and the number must be an integer.
 const VERSION_STYLE = "semver";
 
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -47,6 +51,7 @@ function resolveBaseVersion(tags, date) {
   return `${major}.${minor}.${patch + 1}`;
 }
 
+// semver forbids leading zeros, so package files get 2026.105.0 for the tag v2026.0105.0.
 const packageCore = (version) =>
   version.replace(/^(\d+)\.(\d+)\.(\d+)/, (_, a, b, c) => `${Number(a)}.${Number(b)}.${Number(c)}`);
 

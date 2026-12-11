@@ -243,6 +243,8 @@ def cloudflare_write(method, path, body):
 
 
 def create_with_retry(path, body, exists):
+    """POST a create, retrying Cloudflare 5xx with backoff. A 5xx can still have
+    created the resource, so check `exists()` before each retry."""
     for delay in (*PROPAGATION_DELAYS, None):
         try:
             return cloudflare_write("POST", path, body)
@@ -305,6 +307,7 @@ def provision(config, lifecycle=LIFECYCLE):
     account = "/accounts/" + required("CLOUDFLARE_ACCOUNT_ID")
     for bucket in config.get("r2_buckets", []):
         name = bucket["bucket_name"]
+        # Look the bucket up by name: account bucket listings are paginated.
         def bucket_exists(name=name):
             return cloudflare(f"{account}/r2/buckets/{name}", missing_ok=True) is not None
 
@@ -474,6 +477,8 @@ def check_test_site_routing(name, deployed=False):
 
 
 def health_check(base_url, sha):
+    # A new custom domain can take a while to issue its certificate, and the
+    # previous version can answer until the new one propagates.
     for attempt in range(12):
         if attempt:
             time.sleep(10)
@@ -523,6 +528,7 @@ def matches(item, expected):
 MATCH_PATHS = (
     ("/v1/match?isrc=USQX91300101", {"isrc": "USQX91300101", "upc": "0886443927087"}),
     ("/v1/match?upc=3618116394219", {"upc": "3618116394219", "track_id": "451640945", "disc_number": 1}),
+    # limit=1: the single candidate must be the original (Daft Punk's registrant code), not a cover.
     ("/v1/match?artist=Daft+Punk&title=Get+Lucky&limit=1", {"title": "Get Lucky", "isrc_prefix": "USQX9"}),
 )
 ISRC_PATH, ISRC = "/v1/search?q=USSM19900543&type=isrc", "USSM19900543"
@@ -533,6 +539,8 @@ def smoke_search(base_url, owner, sha):
     if status != 200 or health.get("ok") is not True or health.get("commit") != sha:
         raise SystemExit(f"Health smoke failed for {base_url} (HTTP {status})")
     path = "/v1/search?" + urllib.parse.urlencode({"q": "miles davis", "type": "album"})
+    # A different edge can briefly return a platform error after /health has seen the Worker.
+    # Repeat only this rejected-key probe, which neither authenticates nor calls Qobuz.
     status, denied = request(base_url, path, "deploy-smoke-unknown-key")
     for delay in PROPAGATION_DELAYS:
         if status not in (404, 522) or request_id(denied):
@@ -1001,6 +1009,8 @@ def main():
         smoke_canary(base_url, secrets["OWNER_API_KEY"], sha)
     except SmokeUnreachable:
         raise SystemExit(f"Smoke request to {base_url} failed") from None
+    # Post-quantum readiness is reported, not gated: Cloudflare owns both TLS stacks and
+    # classic X25519 stays as the fallback, so a classic result is a follow-up, not a rollback.
     report_pqc(base_url, secrets["OWNER_API_KEY"])
 
 

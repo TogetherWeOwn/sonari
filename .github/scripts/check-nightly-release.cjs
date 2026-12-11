@@ -46,6 +46,8 @@ async function assertReleaseSource({ github, context, releaseChannel }) {
 
 const isNightlyTag = (tag) => NIGHTLY_TAG.test(tag);
 
+// Only the three fields the gate reads. The REST list also returns every asset,
+// which made a full scan tens of megabytes.
 const RELEASES_QUERY = `
   query ($owner: String!, $repo: String!, $cursor: String) {
     repository(owner: $owner, name: $repo) {

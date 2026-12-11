@@ -293,6 +293,7 @@ def publish(path, status):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
         temp = Path(handle.name)
         try:
+            # The progress mount is shared with the automation consumer.
             os.fchmod(handle.fileno(), 0o644)
             handle.write(line + "\n")
             handle.flush()

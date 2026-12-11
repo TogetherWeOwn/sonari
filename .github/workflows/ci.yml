@@ -23,6 +23,8 @@ jobs:
       build: ${{ steps.detect.outputs.build }}
       test: ${{ steps.detect.outputs.test }}
     steps:
+      # Only the script and its action; it reads the diff, not the sources.
+      # Depth 2 brings the base commit the change is diffed against.
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -142,6 +144,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          # Depth 2 brings the PR base, so the audio conformance step can see what changed.
           fetch-depth: 2
 
       - name: Setup Rust
@@ -179,6 +182,9 @@ jobs:
       - name: Check migrations are rollback-safe
         run: python3 .github/scripts/migration_check.py
 
+  # Branch protection requires this job by its name, `Check`. It fails when any
+  # other job fails, is cancelled, or is skipped without a reason, so splitting
+  # or resharding jobs needs no ruleset change. Add every new job to `needs`.
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
   check:

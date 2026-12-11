@@ -313,6 +313,8 @@ def run(client, sha, report):
     require(session.body.get("active") is True, "Fixture session status not healthy")
     report["session_warmup"] = summarize([session])
     report["catalog"] = catalog_burst(client)
+    # The job admission burst must measure the job cap independently of the
+    # request-rate bucket. Let the catalog window expire and KV propagate.
     time.sleep(FRESH_RATE_WINDOW_SECONDS)
     report["waves"] = []
     terminal, polls = [], []

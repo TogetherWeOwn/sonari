@@ -4,6 +4,8 @@ const HOUR_MS = 60 * 60 * 1000;
 const OPEN_LIMIT = 3;
 const CONFLICT_IDLE_MS = 7 * 24 * HOUR_MS;
 const NOTICE_MS = 72 * HOUR_MS;
+// A first run meets the whole backlog. These keep one run from flooding watchers or GitHub's
+// limit on how fast a token may comment.
 const MAX_REQUESTS_PER_RUN = 100;
 const MAX_CLOSES_PER_RUN = 50;
 const MAX_RECHECKS_PER_RUN = 150;
@@ -66,6 +68,8 @@ const AUTHOR_OPEN_PRS_QUERY = `
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// GitHub answers a heavy list request with a 502 now and then, and one of those must not end the
+// run. Only reads go through here: repeating a read is safe, repeating a comment is not.
 async function read(github, query, variables) {
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -93,6 +97,9 @@ function parseExemptions(text) {
   return logins;
 }
 
+// VOUCHED.td: one `github:login` per line, `#` comments, and `-github:login reason` to denounce.
+// A login listed both ways is an error: pr-vouch.yml's action reads its first line and
+// issue-vouch.yml its last, so no answer here would agree with both labels.
 function parseVouchList(text) {
   const vouched = new Set();
   const denounced = new Set();
@@ -114,6 +121,8 @@ function labeledAt(pr, name) {
   return last ? Date.parse(last.createdAt) : undefined;
 }
 
+// The whole policy for the two windows. Activity is anything that moves the PR's updatedAt: a
+// push, a comment, a review, a label. Nobody can set that time, so nothing here trusts the author.
 function decide(pr, exemptions, now) {
   const labels = new Set(pr.labels.nodes.map((label) => label.name));
   if (labels.has(KEEP_OPEN_LABEL)) return "skip";
@@ -202,6 +211,8 @@ async function sweep({ github, context, core, dryRun }) {
       rechecks += 1;
       const fresh = (await read(github, RECHECK_QUERY, { ...repo, number })).repository.pullRequest;
       if (fresh.state !== "OPEN") continue;
+      // A merge to the base can resolve a conflict without touching the PR, so this is re-read
+      // too. An answer that is not ready yet reads as "not conflicting" and waits for tomorrow.
       action = decide({ ...pr, ...fresh }, exemptions, now);
       if (!action.startsWith("close")) continue;
     }
@@ -262,6 +273,8 @@ async function sweep({ github, context, core, dryRun }) {
 async function enforceOpenLimit({ github, context, core, dryRun }) {
   const pr = context.payload.pull_request;
   const author = pr.user.login;
+  // Who is trusted is decided here rather than by the vouch action, which reports its own failed
+  // lookups as "not vouched". Every read below throws on failure, and a throw closes nothing.
   if (pr.user.type === "Bot") return;
   if (parseExemptions(fs.readFileSync(EXEMPTIONS_PATH, "utf8")).has(author.toLowerCase())) return;
   const { vouched, denounced } = parseVouchList(fs.readFileSync(VOUCHED_PATH, "utf8"));
