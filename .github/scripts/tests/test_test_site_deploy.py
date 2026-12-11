@@ -1,14 +1,21 @@
+from contextlib import redirect_stdout
 import importlib
 from copy import deepcopy
+import io
 import json
+import math
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 import unittest
 from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 deploy = importlib.import_module("deploy-worker")
+from committed import ROOT, committed_files
+from test_test_site_sweep import FakeCF
 
 
 class TestSiteDeploy(unittest.TestCase):
@@ -32,6 +39,19 @@ class TestSiteDeploy(unittest.TestCase):
             deploy.rehearsal_policy(raw, "rehearsal-client", callback, "different-signing-key")
         with self.assertRaises(ValueError):
             deploy.rehearsal_policy(raw, "missing-client", callback, signing_key)
+
+    @patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account"})
+    @patch.object(deploy, "Cloudflare")
+    def test_rehearsal_cleanup_deletes_only_the_rehearsal_site(self, cloudflare):
+        cloudflare.return_value = cf = FakeCF(scripts=[
+            {"id": "ts-sonari-rehearsalprod-rehearsal", "created_on": "2026-12-01T00:00:00Z"},
+            {"id": "ts-sonari-pr1-api", "created_on": "2026-12-01T00:00:00Z"},
+        ])
+        argv = ["deploy-worker.py", "rehearsal-cleanup", "production"]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as done:
+            deploy.main()
+        self.assertEqual(done.exception.code, 0)
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-sonari-rehearsalprod-rehearsal?force=true"])
 
     @patch.dict(os.environ, {"OWNER_API_KEY": "configured-owner", "QOBUZ_APP_SECRET": "configured-app"})
     def test_load_credentials_are_generated_or_synthetic(self):
@@ -72,6 +92,20 @@ class TestSiteDeploy(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "error=canary_response_mismatch, request_id=canary-ray"):
             deploy.smoke_canary("https://example.test", "owner", "a" * 40)
 
+    @patch.object(deploy.subprocess, "run")
+    def test_pqc_report_warns_but_never_fails_a_live_deploy(self, run):
+        classic = "PQC live: CLASSIC-ONLY Worker fetch kex=X25519 tls=TLSv1.3"
+        unfinished = "::warning::PQC check did not finish"
+        for outcome, line in (
+            (subprocess.CompletedProcess([], 1, stdout=f"{classic}\n"), f"::warning::{classic}"),
+            (subprocess.CompletedProcess([], 1, stdout="owner-key-sentinel\n"), unfinished),
+            (subprocess.TimeoutExpired("pqc_check.py", 90), unfinished),
+        ):
+            run.side_effect = [outcome]
+            with self.subTest(outcome=outcome), redirect_stdout(io.StringIO()) as log:
+                deploy.report_pqc("https://example.test", "owner-key-sentinel")
+                self.assertEqual(log.getvalue(), line + "\n")
+
     def test_lifecycle_readback_checks_every_rule_regardless_of_order(self):
         actual = deepcopy(deploy.LIFECYCLE)
         actual["rules"].reverse()
@@ -80,6 +114,38 @@ class TestSiteDeploy(unittest.TestCase):
         actual["rules"][-1]["deleteObjectsTransition"]["condition"]["maxAge"] = 1
         with self.assertRaisesRegex(SystemExit, "lifecycle readback differs"):
             deploy.verify_lifecycle("downloads", deploy.LIFECYCLE, actual)
+
+    def test_download_lifecycle_expires_every_key_the_worker_writes_except_retained_audio(self):
+        keys = {
+            key
+            for path in committed_files()
+            if path.startswith(("crates/core/src/", "workers/api/src/"))
+            and path.endswith(".rs") and not path.endswith("/tests.rs")
+            for key in re.findall(r'format!\(\s*"([a-z][a-z0-9_-]*/[^"{]*)', (ROOT / path).read_text())
+        }
+        self.assertIn("audio/v1/", keys)
+
+        def ages(transition, key):
+            return [
+                rule[transition]["condition"]["maxAge"] for rule in deploy.LIFECYCLE["rules"]
+                if transition in rule and key.startswith(rule["conditions"]["prefix"])
+            ]
+
+        for key in sorted(keys):
+            with self.subTest(key=key):
+                self.assertTrue(ages("abortMultipartUploadsTransition", key), "abandoned uploads are never aborted")
+                expiry = ages("deleteObjectsTransition", key)
+                if key.startswith("audio/"):
+                    self.assertEqual(expiry, [], "retained audio must never expire")
+                else:
+                    self.assertTrue(expiry, "no lifecycle rule expires these objects")
+
+        ledger = (ROOT / "workers/api/src/jobs/ledger.rs").read_text()
+        retention = re.search(r"const RETENTION_MS: u64 = ([\d_ *]+);", ledger)
+        self.assertIsNotNone(retention, "RETENTION_MS is no longer a product of integer literals")
+        retention_ms = math.prod(int(factor.replace("_", "")) for factor in retention[1].split("*"))
+        self.assertEqual([age * 1000 for age in ages("deleteObjectsTransition", "jobs/")], [retention_ms],
+                         "job records must live exactly as long as their files")
 
     @patch.dict(os.environ, {
         "GITHUB_SHA": "c" * 40, "TEST_SITE_SHA": "a" * 40, "CREDENTIALS_KV_ID": "b" * 32,
@@ -102,19 +168,16 @@ class TestSiteDeploy(unittest.TestCase):
             self.assertEqual(config["queues"]["consumers"][0]["queue"], f"{prefix}-jobs")
             self.assertEqual(config["queues"]["consumers"][0]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertEqual(config["queues"]["consumers"][0]["max_concurrency"], 1)
-            # The copy queue is the site's own, and only the transfer queue is single-file.
             self.assertEqual(config["queues"]["producers"][1]["binding"], "JOBS_COPY")
             self.assertEqual(config["queues"]["producers"][1]["queue"], f"{prefix}-jobs-copy")
             self.assertEqual(config["queues"]["consumers"][1]["queue"], f"{prefix}-jobs-copy")
             self.assertEqual(config["queues"]["consumers"][1]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertGreater(config["queues"]["consumers"][1]["max_concurrency"], 1)
-            # Live tracks have their own single-file queue on the site.
             self.assertEqual(config["queues"]["producers"][2]["binding"], "JOBS_LIVE")
             self.assertEqual(config["queues"]["producers"][2]["queue"], f"{prefix}-jobs-live")
             self.assertEqual(config["queues"]["consumers"][2]["queue"], f"{prefix}-jobs-live")
             self.assertEqual(config["queues"]["consumers"][2]["dead_letter_queue"], f"{prefix}-jobs-dead")
             self.assertEqual(config["queues"]["consumers"][2]["max_concurrency"], 1)
-            # The second live lane is a queue of its own on the site too.
             self.assertEqual(config["queues"]["producers"][3]["binding"], "JOBS_LIVE_2")
             self.assertEqual(config["queues"]["producers"][3]["queue"], f"{prefix}-jobs-live-2")
             self.assertEqual(config["queues"]["consumers"][3]["queue"], f"{prefix}-jobs-live-2")
@@ -196,6 +259,27 @@ class TestSiteDeploy(unittest.TestCase):
         config = deploy.worker_config(False)
         self.assertIn("global_fetch_strictly_public", config["compatibility_flags"])
 
+    @patch.dict(os.environ, {
+        "GITHUB_SHA": "c" * 40, "CREDENTIALS_KV_ID": "b" * 32,
+        "PRODUCTION_HOSTNAME": "catalog-api.pyr8zdl.com", "WORKERS_DEV_SUBDOMAIN": "account",
+        "OWNER_API_KEY": "o" * 32, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
+        "COST_ANALYTICS_TOKEN": "fake",
+    })
+    @patch.object(deploy, "deploy")
+    @patch.object(deploy, "provision")
+    @patch.object(deploy, "cloudflare")
+    def test_a_stale_production_route_stops_the_deploy_before_the_upload(self, cloudflare, provision, upload):
+        cloudflare.side_effect = lambda path, **_: (
+            [{"id": "f" * 32}] if path.startswith("/zones?")
+            else [{"pattern": "catalog-api.pyr8zdl.com/*"}] if path.startswith("/zones/")
+            else []
+        )
+        argv = ["deploy-worker.py", "production"]
+        with patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as stopped:
+            deploy.main()
+        upload.assert_not_called()
+        self.assertIn("ordinary route intercepts", str(stopped.exception))
+
     @patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account"})
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "read_transfer_concurrency")
@@ -234,6 +318,15 @@ class TestSiteDeploy(unittest.TestCase):
         ])
         self.assertEqual(sleep.call_args_list, [call(10), call(2), call(4)])
 
+        request.side_effect = [
+            (200, {"ok": True, "commit": sha}),
+            (401, {"error": {"code": "unauthorized", "request_id": "test2"}}),
+            (522, {}),
+            (200, {"items": [{"id": "test", "title": "Test", "quality": {}}]}),
+        ]
+        with self.assertRaisesRegex(SystemExit, r"catalog smoke failed \(HTTP 522\)"):
+            deploy.smoke_search(url, "owner", sha)
+
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "request")
     def test_smoke_fails_on_persistent_platform_error_without_owner_search(self, request, sleep):
@@ -245,6 +338,24 @@ class TestSiteDeploy(unittest.TestCase):
         self.assertEqual(len(request.call_args_list), 8)
         self.assertTrue(all(probe.args[-1] == "deploy-smoke-unknown-key" for probe in request.call_args_list[1:]))
         self.assertEqual(sleep.call_args_list, [call(delay) for delay in (2, 4, 8, 16, 30, 30)])
+
+    @patch.object(deploy, "smoke_search")
+    @patch.object(deploy, "request")
+    def test_a_failed_catalog_view_never_prints_the_owner_profile(self, request, search):
+        profile = {"id": "owner-account-4471", "display_name": "Owner Name", "plan": "owner-plan"}
+
+        def reply(base_url, path, key=None):
+            if path == "/v1/me":
+                return 200, profile
+            field, kind = next((field, kind) for view, field, kind in deploy.CATALOG_PATHS if view == path)
+            return 200, {field: [{"isrc": deploy.ISRC}] if path == deploy.ISRC_PATH else kind()}
+
+        request.side_effect = reply
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(SystemExit) as failed:
+            deploy.smoke("https://example.test", "owner", "a" * 40)
+        self.assertIn("/v1/me", str(failed.exception))
+        for value in profile.values():
+            self.assertNotIn(value, str(failed.exception) + log.getvalue())
 
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "request")
@@ -298,6 +409,23 @@ class TestSiteDeploy(unittest.TestCase):
         write.assert_called_once_with("POST", "/accounts/account/queues", {"queue_name": dead_letter})
 
     @patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "account"})
+    @patch.object(deploy, "cloudflare_write")
+    @patch.object(deploy, "cloudflare")
+    def test_provision_refuses_a_download_bucket_anyone_can_reach(self, cloudflare, write):
+        private = {"managed": {"enabled": False}, "custom": {"domains": []}}
+        for reachable, error in (({}, None),
+                                 ({"managed": {"enabled": True}}, "public r2.dev access"),
+                                 ({"custom": {"domains": [{"domain": "files.example"}]}}, "custom domain")):
+            with self.subTest(error=error):
+                answers = {"lifecycle": deploy.LIFECYCLE, **private, **reachable}
+                cloudflare.side_effect = lambda path, **_: answers.get(path.rsplit("/", 1)[1], {})
+                if error is None:
+                    deploy.provision({"r2_buckets": [{"bucket_name": "downloads"}]})
+                    continue
+                with self.assertRaisesRegex(SystemExit, error):
+                    deploy.provision({"r2_buckets": [{"bucket_name": "downloads"}]})
+
+    @patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "account"})
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "cloudflare_write")
     @patch.object(deploy, "cloudflare")
@@ -310,7 +438,6 @@ class TestSiteDeploy(unittest.TestCase):
         self.assertEqual(write.call_count, 2)
         sleep.assert_called_once_with(deploy.PROPAGATION_DELAYS[0])
 
-        # A 5xx that still created the queue is not created twice.
         write.reset_mock(side_effect=True)
         sleep.reset_mock()
         write.side_effect = [error]
@@ -318,7 +445,6 @@ class TestSiteDeploy(unittest.TestCase):
         deploy.provision(config)
         write.assert_called_once()
 
-        # Client errors fail at once and persistent 5xx fails after the backoff.
         for side_effect, calls in ((SystemExit("HTTP 400"), 1),
                                    (error, len(deploy.PROPAGATION_DELAYS) + 1)):
             with self.subTest(calls=calls):

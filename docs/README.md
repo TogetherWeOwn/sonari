@@ -24,7 +24,6 @@ anything.
 - [00 · Glossary](./internals/00_glossary.md)
 - [01 · Architecture](./internals/01_architecture.md)
 - [15 · Testing](./internals/15_testing.md)
-- [17 · Scripts](./internals/17_scripts.md)
 
 ### Runbooks
 
@@ -33,7 +32,6 @@ anything.
 - [04 · Launch alerts](./operations/04_launch-alerts.md)
 - [05 · Smoke canary](./operations/05_smoke-canary.md)
 - [06 · Cost metrics](./operations/06_cost-metrics.md)
-- [07 · Production cost baseline (2026-12-05)](./operations/07_production-cost-baseline-2026-12-05.md)
 - [08 · Key rotation](./operations/08_key-rotation.md)
 - [09 · Fixture load test](./operations/09_load-test.md)
 - [10 · Rehearsal callback](./operations/10_rehearsal-callback.md)

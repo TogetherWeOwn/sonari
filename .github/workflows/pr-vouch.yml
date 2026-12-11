@@ -29,7 +29,6 @@ concurrency:
 jobs:
   collect-targets:
     name: Collect PR targets
-    # Most comments are not recheck commands; skip them before a runner starts.
     if: >-
       github.event_name != 'issue_comment' ||
       (github.event.issue.pull_request && contains(github.event.comment.body, '/recheck-vouch'))

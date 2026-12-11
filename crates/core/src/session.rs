@@ -2,7 +2,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Expose a credential only at the upstream or private storage boundary.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Secret(String);
@@ -134,15 +133,11 @@ pub async fn login(
     let (email, password) = fallback.ok_or(SessionError::Unconfigured)?;
     let result = attempt(Login::Password { email, password }).await;
     if token.is_some() {
-        // A failed password fallback leaves the saved token rejected.
         return result.map_err(|_| SessionError::Expired);
     }
     result
 }
 
-/// An owner call may distinguish a rejected user token from other upstream errors.
-/// The callback receives the session rejected by the upstream, so another request's
-/// successful refresh can be reused.
 pub async fn retry_unauthorized<T, S>(
     session: S,
     attempt: impl AsyncFn(&S) -> Result<T, SessionError>,
@@ -154,5 +149,17 @@ pub async fn retry_unauthorized<T, S>(
             attempt(&session).await
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_secret_prints_redacted() {
+        let secret = Secret::new("fake-user-token".into()).unwrap();
+        let printed = format!("{secret} {secret:?}");
+        assert!(!printed.contains("fake-user-token"), "{printed}");
     }
 }

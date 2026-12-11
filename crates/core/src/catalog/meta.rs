@@ -1,6 +1,3 @@
-//! Extra catalog views: stories, popular results, counts, the artist page,
-//! label lists and editorial discovery.
-
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
@@ -16,7 +13,6 @@ use super::{album, artist, filter_page, label, page, playlist, public, track};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Meta {
     Stories,
-    /// Upstream always sends its top 30; keep the first `limit`.
     /// Upstream sends its ranked list (up to 30) only at offset 0, so page it here.
     MostPopular {
         offset: usize,
@@ -75,12 +71,11 @@ struct Tags {
     tags: Vec<Tag>,
 }
 
-/// Public catalog collections whose totals `/v1/search/count` may report. Playlist totals
-/// are left out: under the owner sign-in they could count the owner's private playlists.
+/// Playlist totals are left out: under the owner sign-in they could count the owner's private
+/// playlists.
 const COUNTED: [&str; 3] = ["albums", "tracks", "artists"];
 
 impl Meta {
-    /// Distinguishes views that share one upstream call in the cache key.
     pub fn name(self) -> &'static str {
         match self {
             Self::Stories => "stories",
@@ -154,7 +149,6 @@ impl Meta {
     }
 }
 
-/// Editorial views are cached for every key, so a playlist must be explicitly public.
 fn listed(entry: &Playlist) -> Option<Value> {
     (public(entry) == Some(true)).then(|| playlist(entry))
 }
@@ -328,7 +322,7 @@ mod tests {
     #[test]
     fn count_returns_totals_per_collection() {
         let result = Meta::Count
-            .normalize(r#"{"albums":{"total":1000},"artists":{"total":189},"saved":{"total":3}}"#)
+            .normalize(r#"{"albums":{"total":1000},"artists":{"total":189},"playlists":{"total":7},"saved":{"total":3}}"#)
             .unwrap()
             .unwrap();
         assert_eq!(result, json!({"albums": 1000, "artists": 189}));

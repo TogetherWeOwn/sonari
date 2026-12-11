@@ -1,25 +1,3 @@
-//! Streaming tag writer for FLAC and MP3.
-//!
-//! Feed the upstream audio bytes in any chunk sizes and forward whatever comes back:
-//!
-//! ```
-//! use catalog_core::tagger::{Tagger, Tags};
-//!
-//! # fn run(chunks: Vec<Vec<u8>>) -> Result<Vec<u8>, catalog_core::tagger::TagError> {
-//! let mut tagger = Tagger::new(Tags { title: Some("Song".into()), ..Tags::default() });
-//! let mut out = Vec::new();
-//! for chunk in chunks {
-//!     out.extend(tagger.push(&chunk)?);
-//! }
-//! out.extend(tagger.finish()?);
-//! # Ok(out) }
-//! ```
-//!
-//! The format is detected from the first bytes. Old metadata is dropped and the new tags are
-//! written before the first audio byte; the audio frames themselves are passed through
-//! untouched. Only the metadata header is held in memory (plus 128 bytes at the end of an MP3,
-//! to drop a trailing ID3v1 tag), so memory stays flat however large the file is.
-
 mod flac;
 mod id3;
 
@@ -27,11 +5,9 @@ use std::fmt;
 
 use sha2::{Digest, Sha256};
 
-/// Metadata written into the file. Empty or missing fields are skipped.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tags {
     pub title: Option<String>,
-    /// Track artists, main first. Written as one joined display artist plus each name.
     pub artists: Vec<String>,
     pub album: Option<String>,
     pub album_artists: Vec<String>,
@@ -45,18 +21,13 @@ pub struct Tags {
     pub track_total: Option<u32>,
     pub disc_number: Option<u32>,
     pub disc_total: Option<u32>,
-    /// Release date as `YYYY-MM-DD` (or any prefix of it).
     pub date: Option<String>,
-    /// Classical work the track belongs to.
     pub work: Option<String>,
-    /// ReplayGain track gain in dB. Written as `-5.93 dB`; non-finite values are skipped.
     pub replaygain_track_gain: Option<f64>,
-    /// ReplayGain track peak as a linear sample value. Written with six decimals.
     pub replaygain_track_peak: Option<f64>,
     pub cover: Option<Picture>,
 }
 
-/// Front cover image bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Picture {
     pub mime: String,
@@ -64,7 +35,6 @@ pub struct Picture {
 }
 
 impl Picture {
-    /// The writers skip a cover that is empty or too large for a FLAC picture block.
     fn is_writable(&self) -> bool {
         !self.data.is_empty() && self.data.len() <= MAX_PICTURE_BYTES
     }
@@ -81,8 +51,6 @@ impl fmt::Debug for Picture {
     }
 }
 
-/// Version of the bytes the writers produce for a given tag set. Bump it with any change to
-/// the golden tagged files so retained audio is rewritten once with the new output.
 pub const TAGGER_REVISION: u32 = 1;
 
 /// Largest cover that fits a FLAC PICTURE block (24-bit length) with room for its header.
@@ -112,13 +80,9 @@ impl Format {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagError {
-    /// The stream is neither FLAC nor MP3.
     UnknownFormat,
-    /// The FLAC metadata header is malformed.
     InvalidFlac,
-    /// The stream ended before the audio started.
     Truncated,
-    /// The new tags do not fit a FLAC metadata block.
     TagsTooLarge,
 }
 
@@ -135,7 +99,6 @@ impl fmt::Display for TagError {
 
 impl std::error::Error for TagError {}
 
-/// Push-based tag injector. See the module docs.
 pub struct Tagger {
     tags: Tags,
     state: State,
@@ -163,9 +126,6 @@ impl Tagger {
         }
     }
 
-    /// The format, once the stream is confirmed as audio: a valid FLAC STREAMINFO block, or
-    /// a valid MP3 frame header after any leading ID3v2 tags. Callers that must answer before
-    /// streaming (e.g. an HTTP status) should push until this is `Some`.
     pub fn format(&self) -> Option<Format> {
         match &self.state {
             State::Flac(rewriter) if rewriter.confirmed() => Some(Format::Flac),
@@ -174,7 +134,6 @@ impl Tagger {
         }
     }
 
-    /// Consumes the next chunk and returns the bytes to emit (possibly empty).
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<u8>, TagError> {
         match &mut self.state {
             State::Detect(head) => {
@@ -195,8 +154,6 @@ impl Tagger {
         }
     }
 
-    /// [`push`](Self::push) for a chunk the caller owns. Once a FLAC stream reaches its audio
-    /// frames, which are most of the file, the chunk is returned as is instead of being copied.
     pub fn push_owned(&mut self, chunk: Vec<u8>) -> Result<Vec<u8>, TagError> {
         match &mut self.state {
             State::Flac(rewriter) => rewriter.push_owned(chunk),
@@ -204,7 +161,6 @@ impl Tagger {
         }
     }
 
-    /// Ends the stream and returns the last bytes to emit.
     pub fn finish(mut self) -> Result<Vec<u8>, TagError> {
         match std::mem::replace(&mut self.state, State::Done) {
             State::Detect(head) if head.is_empty() => Err(TagError::Truncated),
@@ -216,7 +172,6 @@ impl Tagger {
     }
 }
 
-/// Tags a whole in-memory file. Convenience for tests and small files.
 pub fn tag_bytes(tags: Tags, audio: &[u8]) -> Result<Vec<u8>, TagError> {
     let mut tagger = Tagger::new(tags);
     let mut out = tagger.push(audio)?;
@@ -258,7 +213,6 @@ impl Tags {
         (!names.is_empty()).then(|| names.join(", "))
     }
 
-    /// `(key, value)` pairs in a fixed order, shared by both writers.
     fn fields(&self) -> Vec<(Field, String)> {
         let mut fields = Vec::new();
         let mut text = |field, value: Option<&String>| {
@@ -306,9 +260,6 @@ impl Tags {
         fields
     }
 
-    /// Stable digest of everything the writers emit for these tags: the normalised text
-    /// fields, each artist name, the cover and [`TAGGER_REVISION`]. Two tag sets with the same
-    /// fingerprint produce identical bytes, so a stored file can be kept instead of rewritten.
     pub fn fingerprint(&self) -> String {
         let mut hash = Sha256::new();
         let mut part = |bytes: &[u8]| {
@@ -368,7 +319,6 @@ enum Field {
     ReplayGainTrackPeak,
 }
 
-/// Width and height of a JPEG or PNG, when the header says.
 pub fn picture_size(data: &[u8]) -> (u32, u32) {
     if data.len() >= 24 && data.starts_with(b"\x89PNG\r\n\x1a\n") && &data[12..16] == b"IHDR" {
         let read =

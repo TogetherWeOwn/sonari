@@ -1,5 +1,3 @@
-"""Verify the reviewed production key policy before and after deployment."""
-
 from contextlib import closing
 import hashlib
 import hmac
@@ -81,7 +79,6 @@ def expected_keys(policies, owner, raw_readers):
         not policy.get("revoked", False) and "download" in (policy.get("scopes") or ())
         for _, policy in services
     )
-    # Match the Worker's precedence and effective scopes, including revoked entries.
     owner_cap = policies.get("owner", {}).get("max_jobs_in_flight")
     expected = {"owner": (SCOPES, min(16, 1 if owner_cap is None else owner_cap), False)}
     seen = {key_hash(owner)}

@@ -1,8 +1,6 @@
-//! `GET /v1/tracks/:id/download`: the signed file streamed through the tagger.
-
 use catalog_core::catalog::tags::{cover_urls, track_tags};
 use catalog_core::catalog::upstream::{Album, Track};
-use catalog_core::jobs::SourceVersion;
+use catalog_core::jobs::{SourceVersion, LEASE_MS};
 use catalog_core::resolve::Kind;
 use catalog_core::tagger::{Format, Picture, Tagger, Tags, MAX_PICTURE_BYTES};
 use futures_util::{future, stream, Stream, StreamExt};
@@ -19,9 +17,12 @@ use crate::routes::{Call, Query};
 use crate::session_rejection::SessionRejection;
 use crate::{now_ms, track_file, upstream, upstream_body, ApiError, RequestLog};
 
-/// Bound the file fetch well within the account transfer lease, including its body.
 const FILE_HEADERS_TIMEOUT_MS: u64 = 30_000;
 const FILE_TIMEOUT_MS: u32 = 600_000;
+const _: () = assert!(
+    (FILE_TIMEOUT_MS as u64) < LEASE_MS,
+    "a file fetch must end before the account transfer lease it holds expires"
+);
 
 pub(crate) async fn route(
     env: &Env,
@@ -50,7 +51,6 @@ pub(crate) async fn route(
     let (track, format, body) = (tagged.track, tagged.format, tagged.body);
     log.upstream_ms = now_ms().saturating_sub(started);
 
-    // The slot is held until the body ends, then released; an abandoned stream drops it.
     let body = holding(body, slot);
     let mut response = Response::from_stream(body).map_err(|_| ApiError::INTERNAL)?;
     let headers = response.headers_mut();
@@ -67,7 +67,6 @@ pub(crate) async fn route(
     Ok(response)
 }
 
-/// A track resolved through the owner session and streamed through the tagger.
 pub(crate) struct TaggedFile<S> {
     pub track: Track,
     pub format: Format,
@@ -75,7 +74,6 @@ pub(crate) struct TaggedFile<S> {
     pub body: S,
 }
 
-/// Resolve the signed file and the track's tags, then start the direct download stream.
 async fn tagged(
     env: &Env,
     track_id: u64,
@@ -107,7 +105,6 @@ async fn tagged(
     })
 }
 
-/// Prepare tags independently of the audio so a job can repair them from its R2 copy.
 pub(crate) async fn prepare_tags(
     env: &Env,
     id: &str,
@@ -151,7 +148,6 @@ pub(crate) async fn prepare_tags(
     Ok((track, tags, complete))
 }
 
-/// Fetch one cover candidate, keeping only a complete body small enough for a tag.
 pub(crate) async fn fetch_cover(env: &Env, url: &Url) -> Option<Picture> {
     let response = upstream::get(env, url, Headers::new()).await.ok()?;
     if response.status_code() != 200
@@ -220,7 +216,6 @@ fn guarded_body(
 ) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
     let body = body_stream(response)?;
     Ok(Box::pin(checked(body, expected).map(move |chunk| {
-        // Keep the abort guard alive until the stream ends or the client drops it.
         let _guard = &guard;
         chunk
     })))
@@ -255,12 +250,9 @@ pub(crate) struct JobFile {
     pub body: Chunks,
     pub format_id: u8,
     pub version: Option<SourceVersion>,
-    /// Size of the whole file, when the host declared it.
     pub size: Option<u64>,
 }
 
-/// Open the exact remaining source bytes. Signed URLs stay inside this function
-/// and are resolved again on CDN authorization failure.
 pub(crate) async fn open_job_file(
     env: &Env,
     track_id: u64,
@@ -342,7 +334,7 @@ fn header(response: &Response, name: &str) -> Option<String> {
 }
 
 fn strong_etag(response: &Response) -> Option<String> {
-    // The CDN also sends bare opaque tags. Compare these verbatim across responses.
+    // The CDN also sends bare opaque tags.
     header(response, "ETag")
         .filter(|etag| !etag.is_empty() && etag.len() <= 128 && !etag.starts_with("W/"))
 }
@@ -357,7 +349,6 @@ impl Drop for AbortFile {
     }
 }
 
-/// Passes `source` through, releasing `slot` once it ends or fails.
 fn holding<S>(
     source: S,
     slot: crate::jobs::TransferSlot,
@@ -381,8 +372,6 @@ where
     })
 }
 
-/// The body of `response` as chunks that end in an error, never a clean end, when the
-/// upstream read is aborted or falls short of the declared length.
 pub(crate) fn whole_body(
     response: &Response,
 ) -> Option<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin> {
@@ -391,8 +380,8 @@ pub(crate) fn whole_body(
     Some(Box::pin(checked(body, expected)))
 }
 
-/// The response body as chunks. Unlike `Response::stream`, an aborted read stays an error
-/// instead of looking like the end of the body.
+/// Unlike `Response::stream`, an aborted read stays an error instead of looking like the end of the
+/// body.
 fn body_stream(
     response: &Response,
 ) -> Result<impl Stream<Item = worker::Result<Vec<u8>>> + Unpin, ApiError> {
@@ -409,7 +398,6 @@ fn body_stream(
     Ok(Box::pin(chunks))
 }
 
-/// Body length the host promised, when the body is not content-encoded.
 fn declared_length(response: &Response) -> Option<u64> {
     if !identity_encoding(response) {
         return None;
@@ -422,7 +410,6 @@ fn identity_encoding(response: &Response) -> bool {
         .is_none_or(|encoding| encoding.eq_ignore_ascii_case("identity"))
 }
 
-/// Reads a whole body, giving up (and dropping the stream) once it passes `cap` bytes.
 async fn read_capped<S>(mut body: S, cap: usize) -> Option<Vec<u8>>
 where
     S: Stream<Item = worker::Result<Vec<u8>>> + Unpin,
@@ -438,8 +425,8 @@ where
     (!data.is_empty()).then_some(data)
 }
 
-/// Turns an early end of `source` into an error. The runtime reports an aborted upstream
-/// read as a clean end of stream, so a short body would otherwise pass as a whole file.
+/// The runtime reports an aborted upstream read as a clean end of stream, so a short body would
+/// otherwise pass as a whole file.
 fn checked<S>(source: S, expected: Option<u64>) -> impl Stream<Item = worker::Result<Vec<u8>>>
 where
     S: Stream<Item = worker::Result<Vec<u8>>> + Unpin,
@@ -473,8 +460,6 @@ fn file_unavailable() -> ApiError {
     ApiError::FILE_UNAVAILABLE
 }
 
-/// Reads until the format is known, so a bad file fails with a status instead of a cut stream.
-/// Returns the format and the tagged body (header bytes first, then the rest of `source`).
 pub(crate) async fn start<S>(
     mut source: S,
     tags: Tags,
@@ -530,7 +515,6 @@ fn stream_error(error: catalog_core::tagger::TagError) -> worker::Error {
     worker::Error::RustError(error.to_string())
 }
 
-/// `attachment` with an ASCII fallback name and the full UTF-8 name.
 fn disposition(track: &Track, track_id: u64, format: Format) -> String {
     let artist = track
         .album
@@ -646,7 +630,6 @@ mod tests {
             assert!(!output.contains(FILE_URL) && !output.contains("FakeFileSignature"));
         }
 
-        // A failure after the headers went out ends the stream without the URL either.
         let mut chunks: Vec<_> = vec![Ok(FLAC[..FLAC.len() - 50].to_vec())];
         chunks.push(Err(leak()));
         let Ok((_, body)) = ready(start(source(chunks), tags())) else {

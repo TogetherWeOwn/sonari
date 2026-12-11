@@ -1,12 +1,5 @@
 name: Deploy preview
 
-# Labeling a same-repository PR `preview` deploys a disposable test site keyed `pr<n>` on
-# workers.dev, and each push to the PR updates it. Teardown is in preview-cleanup.yml and
-# never runs PR code. The PR's code is built in a job with no secrets; the job that holds
-# the Cloudflare credentials runs the deploy scripts from main and only uploads that build.
-# Only same-repository PRs deploy, so the people who can label are the ones trusted with the
-# test-site secrets. A PR that adds a binding is deployed with main's wrangler.toml, so it
-# cannot be previewed until the binding is on main.
 on:
   pull_request:
     types: [labeled, synchronize, reopened]
@@ -79,7 +72,6 @@ jobs:
       cancel-in-progress: false
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 20
-    # Holds the test-site secret values. Its branch policy admits main and pull request merge refs.
     environment:
       name: test-sites
       deployment: false
@@ -87,7 +79,6 @@ jobs:
       TEST_SITE_KEY: pr${{ github.event.pull_request.number }}
       TEST_SITE_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      # The deploy scripts and wrangler.toml come from main, not from the PR.
       - name: Checkout default branch
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

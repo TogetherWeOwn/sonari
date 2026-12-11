@@ -55,7 +55,6 @@ impl Options {
 
 fn parse_since(value: &str) -> Result<u64, ApiError> {
     let time = DateTime::parse_from_rfc3339(value).map_err(|_| ApiError::INVALID_SINCE)?;
-    // Round up to the first whole millisecond on or after the filter timestamp.
     let round_up = value.split_once('.').is_some_and(|(_, fraction)| {
         fraction
             .bytes()
@@ -143,7 +142,6 @@ impl PageBuilder<'_> {
         let status = job.status();
         let matches_status = match self.options.status {
             None => true,
-            // Preserve the history returned by the existing failed filter.
             Some(JobStatus::Failed) => matches!(status, JobStatus::Failed | JobStatus::Partial),
             Some(filter) => filter == status,
         };
@@ -163,7 +161,6 @@ impl PageBuilder<'_> {
             return Ok(());
         }
 
-        // Keep only the newest matches and one lookahead for next_cursor.
         if self.items.len() > self.options.limit {
             if self
                 .items
@@ -235,8 +232,6 @@ pub(super) async fn visit_jobs(
     storage: &Storage,
     mut visit: impl FnMut(Job) -> worker::Result<()>,
 ) -> worker::Result<()> {
-    // Job keys are UUIDs. Scan the retained records in bounded batches so existing jobs
-    // appear on their first request and writes stay on the original job records.
     let mut start = ledger::JOB_PREFIX.to_owned();
     loop {
         let records = storage
@@ -252,7 +247,7 @@ pub(super) async fn visit_jobs(
             let job = serde_wasm_bindgen::from_value(records.get(&key))
                 .map_err(|_| Error::RustError("invalid job ledger record".to_owned()))?;
             visit(job)?;
-            // start is inclusive. Appending a byte advances past this fixed-length key.
+            // start is inclusive, so a trailing byte moves past this key.
             start = format!(
                 "{}!",
                 key.as_string()

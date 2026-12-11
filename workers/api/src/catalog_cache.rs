@@ -92,7 +92,6 @@ pub(crate) async fn load_batch_item(
     lookup: &Lookup,
 ) -> Result<Value, ApiError> {
     let cache = Cache::default();
-    // Batch lookups need fresh data, even when GET can serve a stale entry.
     if let Some((mut entry, _)) = read_entry(&cache, &key, 0).await {
         if let Ok(value) = entry.json::<Value>().await {
             if value["items"].is_array() {
@@ -102,7 +101,6 @@ pub(crate) async fn load_batch_item(
         }
     }
 
-    // Keep each item's cacheability independent of other lookups in the batch.
     let client = Client::new(env, request_id);
     let (entry, _) = matching::load(lookup, &key, env, &client).await?;
     if client.cacheable() {
@@ -144,8 +142,6 @@ fn store_entry(
 }
 
 fn stale_window(request: &CatalogRequest) -> u32 {
-    // A public playlist can become private. Keep its existing freshness limit,
-    // including for responses that contain lists of public playlists.
     match request {
         CatalogRequest::Upstream(call, _) => match call.resource {
             Resource::Entity(Kind::Playlist) | Resource::Search(Kind::Playlist) => 0,
@@ -260,7 +256,6 @@ async fn cached_reply(
         && matches!(entry.headers().get("Content-Encoding"), Ok(None))
         && !matches!(entry.body(), ResponseBody::Empty)
     {
-        // The stored body is already normalized. Forward it with current headers.
         let (_, body) = entry.into_parts();
         let mut response = Response::from_body(body).map_err(|_| ApiError::INTERNAL)?;
         response

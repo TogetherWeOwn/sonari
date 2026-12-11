@@ -4,16 +4,13 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-/// Label of the key held in `OWNER_API_KEY`.
 pub const OWNER: &str = "owner";
 const MAX_JOBS_CAP: u32 = 16;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPolicy {
-    /// SHA-256 (hex) of a service key. Only the hash lives in configuration.
     key_sha256: Option<String>,
-    /// A revoked service key is refused everywhere; other keys are unaffected.
     #[serde(default)]
     revoked: bool,
     scopes: Option<Vec<Scope>>,
@@ -30,36 +27,24 @@ pub enum Scope {
     Download,
 }
 
-/// Who may call a route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
-    /// Any active credential, regardless of its scopes; failures answer 401.
+    Public,
     AnyKey,
-    /// Keys with the `catalog` scope; failures answer 401.
     Catalog,
-    /// Only `OWNER_API_KEY`; failures answer 403.
     Owner,
-    /// Keys with the `download` scope; failures answer 403.
     Download,
 }
 
-/// Which configured key a presented key matched.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Identity {
     Owner,
-    /// A named service key from `KEY_POLICIES` (`key_sha256`).
     Service(String),
-    /// An `API_KEYS` entry, labelled by [`reader_label`].
     Reader(String),
     Revoked(String),
     Unknown,
 }
 
-/// What one API key may do. Built from the optional `KEY_POLICIES` secret, a JSON object keyed
-/// by key label: `owner`, `key-<16 hex>` for an `API_KEYS` entry (see [`reader_label`]), or a
-/// service key name whose entry carries `key_sha256` (and `revoked: true` to cut it off without
-/// touching any other key). Example:
-/// `{"svc": {"key_sha256": "<64 hex>", "scopes": ["catalog", "download"], "max_jobs_in_flight": 1}}`
 pub struct KeyPolicy {
     pub label: String,
     scopes: Vec<Scope>,
@@ -90,7 +75,6 @@ impl KeyPolicy {
         self.scopes.contains(&scope)
     }
 
-    /// The signing key for a callback URL, when the URL is on this key's allowlist.
     pub fn callback_key(&self, raw: &str) -> Option<&str> {
         let url = callback_url(raw)?;
         let key = self.configured_callback_secret()?;
@@ -104,7 +88,6 @@ impl KeyPolicy {
     }
 }
 
-/// Parsed `KEY_POLICIES`; a missing or empty secret means defaults for every key.
 pub struct Policies {
     entries: BTreeMap<String, RawPolicy>,
     download_service_limit: usize,
@@ -124,7 +107,6 @@ impl Policies {
                     let Some(hash) = &policy.key_sha256 else {
                         continue;
                     };
-                    // Service labels must not shadow the owner or reader labels.
                     if label == OWNER
                         || label.starts_with("key-")
                         || label.is_empty()
@@ -142,7 +124,6 @@ impl Policies {
         }
     }
 
-    /// Fixture Worker only. Exercise independent quotas for two synthetic service keys.
     #[cfg(feature = "load-fixtures")]
     pub fn parse_load_fixtures(raw: Option<&str>) -> Result<Self, &'static str> {
         let mut policies = Self::parse(raw)?;
@@ -150,7 +131,6 @@ impl Policies {
         Ok(policies)
     }
 
-    /// Active (not revoked) service keys that ask for `download`.
     fn download_services(&self) -> usize {
         self.entries
             .values()
@@ -165,8 +145,6 @@ impl Policies {
             .count()
     }
 
-    /// Match a presented key (by its SHA-256) against the owner key, service keys and
-    /// `API_KEYS`. Every candidate is compared in constant time.
     pub fn identify(
         &self,
         key_sha256: &[u8; 32],
@@ -197,11 +175,9 @@ impl Policies {
         found
     }
 
-    /// Decide whether an identified key may use a route; returns its audit label or the
-    /// HTTP status to answer with.
     pub fn authorize(&self, identity: Identity, access: Access) -> Result<String, u16> {
         let denied = match access {
-            Access::AnyKey | Access::Catalog => 401,
+            Access::Public | Access::AnyKey | Access::Catalog => 401,
             Access::Owner | Access::Download => 403,
         };
         let label = match identity {
@@ -210,7 +186,7 @@ impl Policies {
             Identity::Revoked(_) | Identity::Unknown => return Err(denied),
         };
         let allowed = match access {
-            Access::AnyKey => true,
+            Access::Public | Access::AnyKey => true,
             Access::Owner => false,
             Access::Catalog => self.policy(&label).allows(Scope::Catalog),
             Access::Download => self.policy(&label).allows(Scope::Download),
@@ -229,8 +205,6 @@ impl Policies {
         })
     }
 
-    /// Defaults: the owner key holds `catalog` + `download`, other keys only `catalog`;
-    /// one job in flight unless configured (at most 16); no callback URLs.
     pub fn policy(&self, label: &str) -> KeyPolicy {
         let raw = self.entries.get(label);
         let service = raw.is_some_and(|raw| raw.key_sha256.is_some());
@@ -241,8 +215,6 @@ impl Policies {
                 vec![Scope::Catalog]
             }
         });
-        // G2: readers never get download access. If the service limit is exceeded, none of
-        // the services gets it. The owner key is unaffected.
         if label != OWNER && (!service || self.download_services() > self.download_service_limit) {
             scopes.retain(|scope| *scope != Scope::Download);
         }
@@ -275,7 +247,6 @@ fn ct_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
         == 0
 }
 
-/// Parse a 64-character hex SHA-256.
 pub fn unhex32(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -298,7 +269,6 @@ fn callback_url(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
-/// Stable, non-secret label for an `API_KEYS` entry: `key-` + the first 8 bytes of SHA-256(key).
 pub fn reader_label(key_sha256: &[u8]) -> String {
     let mut label = String::from("key-");
     for byte in key_sha256.iter().take(8) {
@@ -323,6 +293,10 @@ mod tests {
         assert!(reader.allows(Scope::Catalog));
         assert!(!reader.allows(Scope::Download));
         assert_eq!(owner.callback_key("https://hooks.example/done"), None);
+        let hash = super::super::hex(&sha(7));
+        let unscoped =
+            Policies::parse(Some(&format!(r#"{{"svc": {{"key_sha256": "{hash}"}}}}"#))).unwrap();
+        assert!(!unscoped.policy("svc").allows(Scope::Download));
     }
 
     #[test]
@@ -353,7 +327,6 @@ mod tests {
             assert_eq!(owner.callback_key(denied), None, "{denied}");
         }
         assert!(!format!("{owner:?}").contains(SIGNING));
-        // Readers never get `download`, even when configuration asks for it.
         assert!(!policies
             .policy("key-0011223344556677")
             .allows(Scope::Download));
@@ -475,6 +448,30 @@ mod tests {
             assert!(Policies::parse(Some(&raw)).is_err(), "{label}");
         }
         assert!(Policies::parse(Some(r#"{"svc": {"key_sha256": "zz"}}"#)).is_err());
+    }
+
+    #[test]
+    fn every_key_candidate_is_compared_in_constant_time() {
+        let source = include_str!("policy.rs");
+        let item = |start: &str, end: &str| {
+            source
+                .split(start)
+                .nth(1)
+                .and_then(|rest| rest.split(end).next())
+                .unwrap_or_else(|| panic!("{start:?} not found"))
+        };
+        let identify = item("\n    pub fn identify(", "\n    }\n");
+        assert_eq!(identify.matches("if ct_eq(key_sha256, ").count(), 3);
+        let identify = identify.replace("found == Identity::Unknown", "");
+        for variable_time in ["==", "!=", ".eq(", "contains(", ".position(", ".cmp("] {
+            assert!(
+                !identify.contains(variable_time),
+                "identify uses {variable_time}"
+            );
+        }
+        let ct_eq = item("\nfn ct_eq(", "\n}\n");
+        assert!(ct_eq.contains(".fold(") && !ct_eq.contains("return"));
+        assert_eq!(ct_eq.matches("==").count(), 1);
     }
 
     #[test]

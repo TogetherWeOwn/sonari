@@ -1,8 +1,3 @@
-//! FLAC: keep STREAMINFO and structural blocks, replace VORBIS_COMMENT, PICTURE and PADDING.
-//!
-//! Kept blocks are streamed straight through (last-block bit cleared); only STREAMINFO
-//! (34 bytes) and small pieces of the old comment block are held in memory.
-
 use super::{picture_size, Field, TagError, Tags};
 
 const STREAMINFO: u8 = 0;
@@ -13,7 +8,6 @@ const INVALID: u8 = 127;
 const STREAMINFO_LENGTH: usize = 34;
 /// Metadata block lengths are 24-bit.
 const MAX_BLOCK: usize = (1 << 24) - 1;
-/// Old vendor strings longer than this are dropped.
 const MAX_VENDOR: usize = 8 * 1024;
 /// Old comment fields kept across a retag (speaker assignment is part of the audio layout).
 const KEPT_FIELDS: [&str; 1] = ["WAVEFORMATEXTENSIBLE_CHANNEL_MASK="];
@@ -23,7 +17,6 @@ pub(super) struct Rewriter {
     comment: Vec<u8>,
     picture: Option<Vec<u8>>,
     state: State,
-    /// Bytes of the magic, STREAMINFO or a block header read so far.
     pending: Vec<u8>,
     old: OldComment,
     seen_comment: bool,
@@ -74,13 +67,10 @@ impl Rewriter {
         }
     }
 
-    /// True once STREAMINFO and the first frame's sync code have been read.
     pub(super) fn confirmed(&self) -> bool {
         matches!(self.state, State::Audio)
     }
 
-    /// Like [`push`](Self::push) for an owned chunk. Audio frames pass through unchanged, so
-    /// the chunk itself is the output and nothing is copied.
     pub(super) fn push_owned(&mut self, input: Vec<u8>) -> Result<Vec<u8>, TagError> {
         if matches!(self.state, State::Audio) {
             return Ok(input);
@@ -233,7 +223,6 @@ impl Rewriter {
     }
 }
 
-/// STREAMINFO header (type 0, length 34) with a sane block size and sample rate.
 fn valid_streaminfo(block: &[u8]) -> bool {
     let length = u32::from_be_bytes([0, block[1], block[2], block[3]]) as usize;
     let body = &block[4..];
@@ -250,15 +239,12 @@ fn valid_streaminfo(block: &[u8]) -> bool {
         && (4..=32).contains(&bits_per_sample)
 }
 
-/// Reads an old VORBIS_COMMENT block incrementally, keeping only the vendor string and the
-/// fields in [`KEPT_FIELDS`]. Malformed lengths just stop the parse; the block length bounds it.
 #[derive(Default)]
 struct OldComment {
     vendor: Option<Vec<u8>>,
     kept: Vec<Vec<u8>>,
     step: CommentStep,
     number: Vec<u8>,
-    /// Remaining bytes of the current vendor or field.
     remaining: usize,
     value: Vec<u8>,
     fields_left: u32,
@@ -322,7 +308,6 @@ impl OldComment {
         }
     }
 
-    /// Moves on once the current vendor or field is fully read.
     fn finish_value(&mut self) {
         if self.remaining > 0 && matches!(self.step, CommentStep::Vendor | CommentStep::Field) {
             return;
@@ -353,7 +338,6 @@ impl OldComment {
     }
 }
 
-/// Copies up to `want - pending.len()` bytes from `input`; true once `pending` is full.
 fn take(pending: &mut Vec<u8>, input: &mut &[u8], want: usize) -> bool {
     let step = (want - pending.len()).min(input.len());
     pending.extend_from_slice(&input[..step]);
@@ -371,7 +355,6 @@ fn put_le(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
-/// Comment list after the vendor string: count, then `KEY=value` entries.
 fn comment_fields(tags: &Tags) -> Vec<u8> {
     let mut entries: Vec<String> = Vec::new();
     for (field, value) in tags.fields() {

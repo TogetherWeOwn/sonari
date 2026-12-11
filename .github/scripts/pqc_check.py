@@ -27,7 +27,6 @@ from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-# Crates that would bring a TLS stack into the Worker instead of Cloudflare's fetch.
 TLS_CLIENTS = {
     "boring", "boring-sys", "hyper-rustls", "hyper-tls", "native-tls", "openssl",
     "openssl-sys", "reqwest", "rustls", "tokio-native-tls", "tokio-rustls", "ureq",
@@ -71,7 +70,6 @@ def get_json(host, path, token):
     return status, value if isinstance(value, dict) else {}
 
 
-# Only these values are ever printed; anything else from a response becomes a fixed label.
 PQ_KEX = {"X25519MLKEM768", "X25519Kyber768Draft00"}
 CLASSIC_KEX = {"X25519", "P-256", "P-384", "P-521"}
 TLS_LABELS = {"TLSv1.3", "TLSv1.2"}
@@ -82,8 +80,6 @@ def label(value, allowed):
 
 
 def owner_hosts():
-    """This Worker's own hosts: the production domain and, when WORKERS_DEV_SUBDOMAIN is set,
-    the staging Worker's exact workers.dev address."""
     config = tomllib.loads((ROOT / "workers/api/wrangler.toml").read_text())
     hosts = {route["pattern"] for route in config.get("routes", [])}
     subdomain = os.environ.get("WORKERS_DEV_SUBDOMAIN", "")
@@ -93,10 +89,8 @@ def owner_hosts():
 
 
 def live(base_url, owner):
-    """Returns (ok, message) for the Worker's outbound key exchange."""
     parts = urllib.parse.urlsplit(base_url)
     host = parts.hostname or ""
-    # The owner key only goes to this Worker's own hosts: no userinfo, no port, no other Worker.
     if parts.scheme != "https" or parts.netloc != host or host not in owner_hosts():
         return False, "PQC live: base URL is not an owned Worker host"
     status, trace = get_json(host, "/v1/ops/tls", owner)
@@ -108,7 +102,6 @@ def live(base_url, owner):
         return True, f"PQC live: Worker fetch kex={kex} tls={tls}"
     if kex in CLASSIC_KEX:
         return False, f"PQC live: CLASSIC-ONLY Worker fetch kex={kex} tls={tls}"
-    # No recognised group: the check saw no key exchange, so it proves nothing either way.
     return False, f"PQC live: INCONCLUSIVE Worker fetch kex=unexpected tls={tls}"
 
 

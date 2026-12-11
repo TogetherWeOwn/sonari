@@ -43,8 +43,8 @@ thread_local! {
     static ACTIVE: Cell<Option<Activity>> = const { Cell::new(None) };
 }
 
-// Scope the counters to each poll. Other invocations on the same isolate can
-// run while this future is suspended, and background futures have their own scope.
+// Other invocations on the same isolate can run while this future is suspended, and background
+// futures have their own scope.
 pub(crate) async fn measure<F: Future>(future: F) -> (F::Output, Activity) {
     let mut future = pin!(future);
     let mut activity = Activity::default();
@@ -55,8 +55,6 @@ pub(crate) async fn measure<F: Future>(future: F) -> (F::Output, Activity) {
         result
     })
     .await;
-    // Queue deliveries can measure part of their work for attribution while
-    // preserving the totals of the enclosing invocation.
     record(|parent| {
         parent.traffic.add(activity.traffic);
         parent.match_kv_reads += activity.match_kv_reads;
@@ -96,7 +94,6 @@ pub(crate) fn file_bytes(bytes: u64) {
     record(|activity| activity.traffic.r2_bytes_served += bytes);
 }
 
-/// Run a leaf wait and add its wall time to the enclosing delivery's phases.
 pub(crate) async fn timed<F: Future>(phase: Phase, future: F) -> F::Output {
     let started = crate::now_ms();
     let output = future.await;
@@ -105,14 +102,8 @@ pub(crate) async fn timed<F: Future>(phase: Phase, future: F) -> F::Output {
     output
 }
 
-/// Blob 1 of a per-track phase point. The daily readback selects day strings in blob 1
-/// and this sorts after every one of them, so the two kinds of point never mix.
 const TRACK_PHASES_POINT: &str = "job_phases";
 
-/// One Analytics Engine point per finished track delivery: wall and byte totals, then one
-/// column per phase in `Phase` order. Deployments without the dataset skip it. Blob 3 is
-/// the column layout: `v2` turned the combined `source_open` column into `file_url`
-/// and appended `source_connect` (`v1` had neither).
 pub(crate) fn write_track_phases(
     env: &worker::Env,
     outcome: &str,
@@ -170,8 +161,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_r2_list_counts_a_class_a_operation() {
+        let is_fn = |line: &str| {
+            let mut rest = line.trim_start();
+            for prefix in ["pub(crate) ", "pub(super) ", "pub ", "async "] {
+                rest = rest.strip_prefix(prefix).unwrap_or(rest);
+            }
+            rest.starts_with("fn ")
+        };
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        let mut lists = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in source.match_indices(concat!(".list", "()")) {
+                    lists += 1;
+                    let start = source[..at]
+                        .match_indices('\n')
+                        .map(|(line, _)| line + 1)
+                        .rev()
+                        .find(|&line| is_fn(&source[line..]))
+                        .unwrap_or_else(|| {
+                            panic!("{}: an R2 list outside a function", path.display())
+                        });
+                    let header = source[start..].lines().next().unwrap_or_default();
+                    let indent = &header[..header.len() - header.trim_start().len()];
+                    let end = source[start..]
+                        .find(&format!("\n{indent}}}"))
+                        .map_or(source.len(), |end| start + end);
+                    assert!(
+                        source[start..end].contains("class_a"),
+                        "{}: `{}` lists R2 without counting the Class A operation, so the daily cost report misses it",
+                        path.display(),
+                        header.trim()
+                    );
+                }
+            }
+        }
+        assert!(
+            lists >= 3,
+            "found only {lists} R2 lists; the scan is broken"
+        );
+    }
+
+    #[test]
     fn phase_points_never_match_a_daily_readback_day() {
-        // The readback selects blob 1 >= start day and < end day, as strings.
         assert!(TRACK_PHASES_POINT > "9999-12-31");
     }
 
@@ -236,7 +278,7 @@ mod tests {
         }));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(first.as_mut().poll(&mut cx).is_pending());
-        upstream(); // Work outside an invocation scope does not enter either counter.
+        upstream();
         let Poll::Ready(((), second)) = second.as_mut().poll(&mut cx) else {
             panic!("second invocation suspended");
         };

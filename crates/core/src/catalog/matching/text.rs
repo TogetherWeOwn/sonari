@@ -22,7 +22,6 @@ static EDITION: LazyLock<Regex> = LazyLock::new(|| {
     )).expect("constant regex is valid")
 });
 
-/// Canonical text shared by retrieval, ranking and the response cache.
 fn fold(text: &str) -> String {
     let mut result = String::new();
     let mut separator = false;
@@ -307,8 +306,6 @@ impl Credit {
         }) {
             return true;
         }
-        // A trailing "with ..." may be a guest credit or part of the song name.
-        // Compare both forms when the catalog credits corroborate the guest.
         let with_guest = |full: &str, base: &str| {
             full.strip_prefix(base)
                 .and_then(|suffix| suffix.strip_prefix(" with "))
@@ -334,7 +331,6 @@ impl Credit {
         if !version_reason.is_empty() {
             reasons.push(version_reason);
         }
-        // A compatible version is weaker evidence without a matching artist credit.
         let version_points = if artist_points > 0 {
             version_points
         } else {

@@ -36,7 +36,7 @@ A maintainer can ask you to open a PR that is not a bug fix. Link the request.
 <a id="vouched-features"></a>
 
 Vouched contributors in [.github/VOUCHED.td](.github/VOUCHED.td) can also open a small, focused
-feature PR without a request. Everything else on the list above is still closed: caller-specific routes, public or anonymous download access, or features that tie Sonari to another project.
+feature PR without a request. These are still closed: caller-specific routes, public or anonymous download access, and features that tie Sonari to another project.
 
 You can have 3 of these feature PRs open. A fourth is closed. Get one merged or closed, then open it
 again. Bug fix PRs do not count.
@@ -53,9 +53,6 @@ docs. Cleanup, refactors, and a second fix go in their own PRs.
 ### Show that it works
 
 Say how you found the bug (or what your feature changes), how you checked it, and what you saw. "Tests pass" is not evidence.
-
-UI changes need before and after screenshots. Add a short video when the change is about motion or
-timing. Upload them to the PR. Do not commit them.
 
 <a id="open-pr-limit"></a>
 

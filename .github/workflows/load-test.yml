@@ -40,7 +40,6 @@ jobs:
     environment:
       name: test-sites
       deployment: false
-    # Secrets go in step env only (workflow policy); the Cloudflare token reaches just the two steps that call Cloudflare.
     env:
       TEST_SITE_KEY: load${{ github.run_id }}x${{ github.run_attempt }}
       TEST_SITE_SHA: ${{ github.sha }}
@@ -68,7 +67,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -o pipefail
-          python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases --delete-key "$TEST_SITE_KEY" | tee fixture-cleanup.txt
+          python3 .github/scripts/test_site_sweep.py --project sonari --apply --delete-key "$TEST_SITE_KEY" | tee fixture-cleanup.txt
       - name: Upload measurements and cleanup proof
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

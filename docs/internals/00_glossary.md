@@ -1,8 +1,8 @@
 # Glossary
 
-- **Owner key**: the key in `OWNER_API_KEY`. The only key allowed on owner operations (`/v1/me`, `/v1/keys`, `/v1/ops`).
+- **Owner key**: the key in `OWNER_API_KEY`. The only key allowed on owner routes (`x-access: owner` in `openapi.json`).
 - **Service key**: a reviewed key in `KEY_POLICIES` with its own scopes, job caps and principal. Revocable at once through the key registry.
-- **Scope**: what a key may call: `catalog`, `download`, or owner-only.
+- **Scope**: what a service key may call: `catalog` or `download`. Each route's `x-access` names the scope, the owner key, any key or no key.
 - **Key registry**: the SQLite-backed ledger instance that records revocations and last use.
 - **Ledger**: the `JobLedger` Durable Object class. Separate instances hold job state, the key registry, refresh coordination, cover fills and the start of a new job's work.
 - **Job**: a track, album or playlist download request (`POST /v1/jobs`), split into one task per track.

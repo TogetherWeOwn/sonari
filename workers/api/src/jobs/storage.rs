@@ -1,33 +1,22 @@
-//! Streams bytes of unknown length into the private bucket: one `put` for small files,
-//! equal-size multipart parts otherwise. Counts every billable R2 operation it makes.
-
 use std::collections::HashMap;
 
-use catalog_core::jobs::{multipart_etag, object_checksum, Job, PartBuffer, R2Usage, PART_BYTES};
+use catalog_core::jobs::{
+    multipart_etag, object_checksum, Job, PartBuffer, R2Usage, OUTPUT_PART_BYTES, PART_BYTES,
+};
 use futures_util::{stream, stream::LocalBoxStream, StreamExt};
 use worker::{Bucket, Env, Error, HttpMetadata};
 
-use super::ledger::{self, Command};
+use super::ledger::{self, Idempotent};
 use super::source::{Chunks, SourceError};
 use crate::cost::{self, Phase};
 
-/// Largest object a job may store (a 24/192 album track is a few hundred MB).
 pub(super) const MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Completed objects use larger parts to reduce Class A requests. Keep this
-/// independent of the source transfer part size and cancellation interval.
-const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 const CANCELLATION_CHECK_BYTES: usize = 4 * PART_BYTES;
 
 pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), SourceError> {
     let active = cost::timed(
         Phase::JobCheck,
-        ledger::call_idempotent::<bool>(
-            env,
-            &Command::CanWrite {
-                id: job.id.clone(),
-                retry_started_at: job.retry_started_at,
-            },
-        ),
+        ledger::call_idempotent::<bool>(env, &Idempotent::can_write(job)),
     )
     .await
     .map_err(|_| SourceError::retryable("job_ledger_unavailable"))?;
@@ -38,8 +27,6 @@ pub(super) async fn ensure_job_can_write(env: &Env, job: &Job) -> Result<(), Sou
     }
 }
 
-/// Check cancellation during uploads so a stopped job drops its upstream stream and aborts
-/// multipart uploads through the normal upload error path.
 pub(super) fn job_body<'a>(
     env: &'a Env,
     job: &'a Job,
@@ -267,4 +254,48 @@ pub(super) async fn upload_with_checkpoint(
         return Err(SourceError::retryable("storage_checksum_mismatch"));
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn r2_deletes(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                r2_deletes(&path, found);
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            found.extend(
+                code.lines()
+                    .filter(|line| {
+                        line.contains("bucket.delete(") || line.contains(".delete_multiple(")
+                    })
+                    .map(|line| format!("{name}: {}", line.trim())),
+            );
+        }
+    }
+
+    #[test]
+    fn no_r2_delete_reaches_retained_audio() {
+        let mut found = Vec::new();
+        r2_deletes(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+            &mut found,
+        );
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "audio.rs: let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;",
+                "audio.rs: let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;",
+                "storage.rs: bucket.delete_multiple(keys).await?;",
+            ],
+            "retained audio under audio/ is kept indefinitely; list a new R2 delete here only once it cannot reach audio/"
+        );
+    }
 }

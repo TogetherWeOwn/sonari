@@ -1,12 +1,9 @@
-//! Routes for the extra catalog views (artist page, label list, editorial discovery).
-
 use catalog_core::catalog::{me::Me, meta::Meta, Resource};
+use catalog_core::resolve::Kind;
 
-use crate::routes::{Call, Query, SEARCH_TTL};
+use crate::routes::{Access, Call, Query, SEARCH_TTL};
 use crate::ApiError;
 
-/// Views that embed editorial playlists re-check visibility every 10 minutes,
-/// so a playlist turned private drops out of the catalog cache quickly.
 const PLAYLIST_VIEW_TTL: u32 = 600;
 
 #[derive(Clone, Copy)]
@@ -47,16 +44,23 @@ impl<'a> Endpoint<'a> {
         }
     }
 
-    /// The owner's account data: answered only for the owner key and never cached.
-    pub fn owner_only(self) -> bool {
-        matches!(
-            self,
+    pub fn access(self) -> Access {
+        match self {
             Self::Me
-                | Self::MeFavorites
-                | Self::MeFavoriteIds
-                | Self::MePlaylists
-                | Self::MePurchases
-        )
+            | Self::MeFavorites
+            | Self::MeFavoriteIds
+            | Self::MePlaylists
+            | Self::MePurchases => Access::Owner,
+            Self::SearchCount
+            | Self::ArtistPage(_)
+            | Self::SimilarArtists(_)
+            | Self::Labels
+            | Self::Discover
+            | Self::DiscoverFeatured
+            | Self::FeaturedTypes
+            | Self::FeaturedPlaylists
+            | Self::PlaylistTags => Access::Catalog,
+        }
     }
 
     pub fn call(self, query: &Query) -> Result<Call, ApiError> {
@@ -69,12 +73,12 @@ impl<'a> Endpoint<'a> {
             }
             Self::ArtistPage(id) => {
                 let mut page = call("artist/page", Meta::ArtistPage, 86400);
-                page.id("artist_id", id)?;
+                page.id(Kind::Artist, id)?;
                 page
             }
             Self::SimilarArtists(id) => {
                 let mut similar = call("artist/getSimilarArtists", Meta::SimilarArtists, 86400);
-                similar.id("artist_id", id)?;
+                similar.id(Kind::Artist, id)?;
                 similar.page(query)?;
                 similar
             }

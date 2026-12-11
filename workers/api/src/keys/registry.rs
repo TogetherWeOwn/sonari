@@ -1,9 +1,6 @@
-//! Authentication and mutations share one strongly consistent KV store. This is a separate
-//! instance of the ledger class, so credential traffic does not contend with job mutations.
-
 use std::collections::{BTreeMap, BTreeSet};
 
-use catalog_core::jobs::{callback_signature, hex, reader_label, unhex32, OWNER};
+use catalog_core::jobs::{callback_signature, hex, unhex32, OWNER};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::{
@@ -26,7 +23,6 @@ pub(crate) enum Role {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Registry {
-    /// An absent primary means the deployment secret is still the bootstrap credential.
     primary: Option<String>,
     previous: Option<String>,
     retired: BTreeMap<String, Retired>,
@@ -41,18 +37,18 @@ struct Retired {
 
 #[derive(Deserialize, Serialize)]
 struct RotationRetry {
-    token_digest: String,
+    token_digest: SecretDigest,
     seed: String,
     overlap_seconds: u32,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct CallbackKeys {
-    configured_digest: String,
+    configured_digest: SecretDigest,
     service_key_hash: Option<String>,
     current: String,
     previous: Option<PreviousCallbackKey>,
-    retry_digest: String,
+    retry_digest: SecretDigest,
     overlap_seconds: u32,
 }
 
@@ -192,7 +188,6 @@ pub(crate) fn is_minted_owner(key: &str) -> bool {
 }
 
 pub(crate) fn key_id(hash: &[u8; 32]) -> String {
-    // IDs are safe to return in inventory and differ from the credential hash stored on jobs.
     hex(&Sha256::digest(hash))
 }
 
@@ -200,9 +195,21 @@ pub(crate) fn caller_id(caller: &Caller) -> String {
     key_id(&caller.hash)
 }
 
-fn digest(text: &str) -> String {
-    hex(&Sha256::digest(text.as_bytes()))
+mod secret_digest {
+    use catalog_core::jobs::hex;
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+
+    #[derive(PartialEq, Deserialize, Serialize)]
+    #[serde(transparent)]
+    pub(super) struct SecretDigest(String);
+
+    pub(super) fn digest(secret: &str) -> SecretDigest {
+        SecretDigest(hex(&Sha256::digest(secret.as_bytes())))
+    }
 }
+
+use secret_digest::{digest, SecretDigest};
 
 fn secret() -> worker::Result<String> {
     let global: web_sys::WorkerGlobalScope = js_sys::global().unchecked_into();
@@ -231,6 +238,37 @@ impl Registry {
         match configured {
             Some(Role::Owner) if self.primary.is_some() => None,
             role => role,
+        }
+    }
+
+    fn rotate(
+        &mut self,
+        actor: String,
+        seed: String,
+        token: &str,
+        overlap_seconds: u32,
+        now: u64,
+    ) -> RotatedKey {
+        let (id, api_key) = minted_owner(&seed, token);
+        let expires_at_ms = expiry(now, overlap_seconds);
+        self.primary = Some(id.clone());
+        self.previous = Some(actor.clone());
+        self.retired.insert(
+            actor.clone(),
+            Retired {
+                expires_at_ms,
+                retry: Some(RotationRetry {
+                    token_digest: digest(token),
+                    seed,
+                    overlap_seconds,
+                }),
+            },
+        );
+        RotatedKey {
+            id,
+            api_key,
+            previous_id: actor,
+            previous_expires_at_ms: expires_at_ms,
         }
     }
 
@@ -288,20 +326,13 @@ impl Registry {
 
 fn configured_keys(
     env: &Env,
-    bootstrap: &str,
+    owner: [u8; 32],
 ) -> Result<BTreeMap<String, (String, bool)>, ApiError> {
-    let policies = jobs::policies(env)?;
     let readers = reader_hashes(&reader_keys(env))?;
-    let mut keys = BTreeMap::from([(bootstrap.to_owned(), (OWNER.to_owned(), false))]);
-    for (label, hash, revoked) in policies.service_keys() {
-        keys.entry(key_id(&hash))
-            .or_insert_with(|| (label.to_owned(), revoked));
-    }
-    for hash in readers {
-        keys.entry(key_id(&hash))
-            .or_insert_with(|| (reader_label(&hash), false));
-    }
-    Ok(keys)
+    Ok(super::configured(owner, &jobs::policies(env)?, &readers)
+        .into_iter()
+        .map(|(label, hash, revoked)| (key_id(&hash), (label, revoked)))
+        .collect())
 }
 
 fn last_used_key(id: &str) -> String {
@@ -317,8 +348,6 @@ fn expiry(now: u64, overlap_seconds: u32) -> u64 {
 }
 
 fn minted_owner(seed: &str, token: &str) -> (String, String) {
-    // The per-rotation seed lets retries reconstruct the key with the caller's token.
-    // The raw replacement key and retry token are never written to storage.
     let signature = callback_signature(seed, token.as_bytes());
     let api_key = format!("{PREFIX}{}", signature.trim_start_matches("sha256="));
     let id = key_id(&Sha256::digest(api_key.as_bytes()).into());
@@ -334,11 +363,10 @@ async fn rotate_owner(
     overlap_seconds: u32,
     now: u64,
 ) -> worker::Result<Reply> {
-    let token_digest = digest(token);
     if actor != registry.current(bootstrap) {
         let Some((retired, retry)) = registry
             .rotation_retry(&actor, now)
-            .filter(|(_, retry)| retry.token_digest == token_digest)
+            .filter(|(_, retry)| retry.token_digest == digest(token))
         else {
             return Ok(Reply::Rejected(Rejection::Forbidden));
         };
@@ -362,29 +390,9 @@ async fn rotate_owner(
             retired.retry = None;
         }
     }
-    let seed = secret()?;
-    let (id, api_key) = minted_owner(&seed, token);
-    let expires_at_ms = expiry(now, overlap_seconds);
-    registry.primary = Some(id.clone());
-    registry.previous = Some(actor.clone());
-    registry.retired.insert(
-        actor.clone(),
-        Retired {
-            expires_at_ms,
-            retry: Some(RotationRetry {
-                token_digest,
-                seed,
-                overlap_seconds,
-            }),
-        },
-    );
+    let rotated = registry.rotate(actor, secret()?, token, overlap_seconds, now);
     storage.put(STATE, &registry).await?;
-    Ok(Reply::OwnerRotated(RotatedKey {
-        id,
-        api_key,
-        previous_id: actor,
-        previous_expires_at_ms: expires_at_ms,
-    }))
+    Ok(Reply::OwnerRotated(rotated))
 }
 
 async fn rotate_callback(
@@ -495,11 +503,12 @@ async fn execute(storage: &Storage, env: &Env, command: Command) -> worker::Resu
         return Ok(Reply::Role(role));
     }
     let owner = owner_secret(env).map_err(|_| Error::RustError("missing_owner_key".into()))?;
-    let bootstrap = key_id(&Sha256::digest(owner.as_bytes()).into());
+    let owner: [u8; 32] = Sha256::digest(owner.as_bytes()).into();
+    let bootstrap = key_id(&owner);
     let current = registry.current(&bootstrap);
     match command {
         Command::List { actor } if actor == current => {
-            let configured = configured_keys(env, &bootstrap)
+            let configured = configured_keys(env, owner)
                 .map_err(|_| Error::RustError("invalid_key_configuration".into()))?;
             let mut keys = registry.inventory(configured, &bootstrap, now);
             for key in &mut keys {
@@ -527,7 +536,7 @@ async fn execute(storage: &Storage, env: &Env, command: Command) -> worker::Resu
             if id == current {
                 return Ok(Reply::Rejected(Rejection::CannotRevokeCurrentOwner));
             }
-            let configured = configured_keys(env, &bootstrap)
+            let configured = configured_keys(env, owner)
                 .map_err(|_| Error::RustError("invalid_key_configuration".into()))?;
             if !registry.retired.contains_key(&id)
                 && !registry.revoked.contains(&id)
@@ -651,6 +660,7 @@ mod tests {
 
     #[test]
     fn rotation_preserves_owner_access_until_expiry_or_revocation() {
+        assert!(Registry::default().role("bootstrap", Some(Role::Owner), 0) == Some(Role::Owner));
         let mut registry = rotated();
         assert!(registry.role("new", None, 10) == Some(Role::Owner));
         assert!(registry.role("old", None, 9) == Some(Role::Owner));
@@ -666,19 +676,27 @@ mod tests {
 
     #[test]
     fn retry_reproduces_the_replacement_while_the_previous_credential_is_valid() {
-        let mut registry = rotated();
-        let (_, retry) = registry.rotation_retry("old", 9).unwrap();
-        let (id, key) = minted_owner(&retry.seed, "test-token");
+        let mut registry = Registry::default();
+        let RotatedKey { id, api_key, .. } =
+            registry.rotate("old".into(), "test-seed".into(), "test-token", 9, 1_000);
+        let stored = serde_json::to_string(&registry).unwrap();
+        for secret in ["test-token", &api_key, api_key.trim_start_matches(PREFIX)] {
+            assert!(!stored.contains(secret), "stored {secret}");
+        }
+        let (_, retry) = registry.rotation_retry("old", 9_999).unwrap();
+        assert_eq!(
+            minted_owner(&retry.seed, "test-token"),
+            (id.clone(), api_key.clone())
+        );
         assert!(valid_id(&id));
-        assert!(is_minted_owner(&key));
+        assert!(is_minted_owner(&api_key));
         assert!(!is_minted_owner(&id));
         assert!(!is_minted_owner("owner_other"));
-        assert_eq!(minted_owner(&retry.seed, "test-token"), (id, key.clone()));
-        assert_ne!(minted_owner(&retry.seed, "another-token").1, key);
-        assert!(registry.rotation_retry("new", 9).is_none());
-        assert!(registry.rotation_retry("old", 10).is_none());
+        assert_ne!(minted_owner(&retry.seed, "another-token").1, api_key);
+        assert!(registry.rotation_retry(&id, 9_999).is_none());
+        assert!(registry.rotation_retry("old", 10_000).is_none());
         registry.revoked.insert("old".into());
-        assert!(registry.rotation_retry("old", 9).is_none());
+        assert!(registry.rotation_retry("old", 9_999).is_none());
     }
 
     #[test]
@@ -710,7 +728,7 @@ mod tests {
                 key: "previous".into(),
                 expires_at_ms: 10,
             }),
-            retry_digest: "digest".into(),
+            retry_digest: digest("retry-token"),
             overlap_seconds: 60,
         };
         let body = b"example body";

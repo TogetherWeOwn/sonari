@@ -5,7 +5,6 @@ const API: &str = "/api.json/0.2/";
 const FLAC_URL: &str = "https://audio.example.invalid/fixture.flac";
 const FLAC: &[u8] = include_bytes!("../../../../crates/core/src/tagger/testdata/input.flac");
 const FIRST_TRACK: u64 = 700_000;
-/// A full-length album whose ledger fails each track's first upload checkpoint.
 const FAULT_ALBUM: u64 = 990;
 const FAULT_TRACKS: u64 = 16;
 const FAULT_FIRST_TRACK: u64 = 800_000;
@@ -38,7 +37,6 @@ pub(super) fn respond(request: &Request) -> Result<Response> {
 }
 
 fn audio() -> Result<Response> {
-    worker::console_log!(r#"{{"event":"load_fixture_audio_fetch"}}"#);
     let chunks = FLAC
         .chunks(4096)
         .map(|chunk| Ok::<_, worker::Error>(chunk.to_vec()));
@@ -77,8 +75,6 @@ fn coexist_response(url: &Url, id: u64, token: Option<&str>) -> Result<Response>
             Ok(response)
         }
         "track/getFileUrl" => {
-            // Both the player and Worker represent the same simulated account.
-            // The account stays signed in when the Worker renews its stale token.
             let issued = token
                 .and_then(|token| token.strip_prefix(COEXIST_SESSION_PREFIX))
                 .and_then(|stamp| stamp.parse::<u64>().ok())
@@ -108,7 +104,6 @@ fn coexist_response(url: &Url, id: u64, token: Option<&str>) -> Result<Response>
     }
 }
 
-/// Whether the ledger should simulate a restart for this job.
 pub(crate) fn ledger_fault(catalog_id: &str) -> bool {
     catalog_id == format!("load{FAULT_ALBUM:03}")
 }
@@ -173,7 +168,6 @@ fn api_response(url: &Url, token: Option<&str>) -> Option<Value> {
         }
         "track/getFileUrl" => {
             track_id()?;
-            worker::console_log!(r#"{{"event":"load_fixture_sign_fetch"}}"#);
             json!({"url": FLAC_URL, "format_id": 6})
         }
         "user/login" => {

@@ -1,15 +1,7 @@
-//! Heap work per `/v1/search` normalization on a full upstream search body.
-//!
-//! One upstream search response carries every section (albums, tracks,
-//! artists, playlists, stories, most popular). A view must only build the
-//! section it returns. The allocation check runs with every `cargo test`. The
-//! timing table is opt-in:
-//! `cargo test -p catalog-core --release --test search_cost -- --ignored --nocapture`.
-
 #![allow(
-    unsafe_code,
     clippy::print_stdout,
     clippy::unwrap_used,
+    unsafe_code,
     reason = "a counting global allocator needs unsafe, the opt-in timing table prints, and test helpers may panic"
 )]
 
@@ -120,8 +112,6 @@ fn page(items: Vec<Value>) -> Value {
     json!({"items": items, "total": 1_000, "offset": 0, "limit": 25})
 }
 
-/// A search response shaped like upstream's: 25 entries per section and a
-/// top-30 mixed list.
 fn search_body() -> String {
     let n = 0..25;
     let popular: Vec<_> = (0..30)
@@ -170,7 +160,6 @@ fn views() -> [(&'static str, Resource); 6] {
     ]
 }
 
-/// The same response reduced to the one section a view reads.
 fn only(body: &str, view: Resource) -> String {
     let section = match view {
         Resource::Search(Kind::Album) => "albums",
@@ -194,8 +183,7 @@ fn search_views_do_not_build_sections_they_do_not_return() {
         let (_, section_count) = allocations(|| view.normalize(&section).unwrap().unwrap());
         let items = value["items"].as_array().map_or(0, Vec::len);
         assert!(items > 0, "{name}: no items");
-        // Skipping a section costs no heap work. Allow a little slack for
-        // serde's internal buffers.
+        // Allow a little slack for serde's internal buffers.
         assert!(
             count <= section_count + 16,
             "{name}: {count} allocations on the full response, {section_count} on its section"

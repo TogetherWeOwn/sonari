@@ -44,7 +44,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Unavailable(ValueError):
-    """A stable reason code safe to put into the status file."""
+    pass
 
 
 def count(value):
@@ -108,7 +108,6 @@ class Target:
         if not zone or not re.fullmatch(r"[a-f0-9]{32}", zone):
             raise Unavailable("invalid_zone_id")
         route, = config["routes"]
-        # The transfer queue and the copy and live queues in front of it share one dead letter queue.
         producers = {p["binding"]: p["queue"] for p in config["queues"]["producers"]}
         consumer, = (c for c in config["queues"]["consumers"] if c["queue"] == producers["JOBS"])
         if not route["custom_domain"] or config["workers_dev"]:
@@ -147,7 +146,6 @@ class Collector:
         return self.analytics(f"{self.prefix}/queues/{queue_id}/metrics")["result"]
 
     def queue_age(self):
-        """The oldest wait in any queue: tracks enter the copy or live queue before the transfer queue."""
         return max(self.single_queue_age(name) for name in (self.target.queue, *self.target.front_queues))
 
     def single_queue_age(self, name):
@@ -190,7 +188,6 @@ class Collector:
         return rows
 
     def session_rejections(self):
-        """Logs where the store rejected the owner sign-in: the hourly keep-alive, a request or a track."""
         rows = self.log_counts([{"key": "error", "type": "string", "operation": "eq", "value": "session_expired"}])
         return count(rows[0]["value"]) if rows else 0
 
@@ -311,8 +308,6 @@ def update_blockers(path, status, now):
     existing = path.read_text().splitlines() if path.exists() else []
     prefix = f" | {subject} | "
     previous = next((line.split(prefix, 1)[1] for line in reversed(existing) if prefix in line), "")
-    # A lead can acknowledge a row while the same measurement is still breached.
-    # Re-arm only after the collector has measured recovery.
     incident = previous.startswith("BLOCKED:")
     breaches = status["breaches"]
     if breaches and not incident:

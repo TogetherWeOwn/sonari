@@ -10,7 +10,8 @@ use futures_util::{stream, StreamExt};
 use serde_json::json;
 use worker::{console_log, Bucket, Env, FixedLengthStream, MultipartUpload, Object, UploadedPart};
 
-use super::ledger::{self, Checkpointed, Command};
+use super::audio::TransferToken;
+use super::ledger::{self, Checkpointed, Idempotent};
 use super::source::{Chunks, SourceError};
 use super::storage::MAX_OBJECT_BYTES;
 use super::{live, parts};
@@ -22,8 +23,7 @@ pub(super) struct Transfer<'a> {
     pub bucket: &'a Bucket,
     pub job: &'a Job,
     pub track: usize,
-    pub token: u64,
-    /// Set once the source bytes are open.
+    pub token: TransferToken,
     pub opened: &'a Cell<bool>,
 }
 
@@ -58,8 +58,6 @@ impl Transfer<'_> {
                     | "storage_checksum_mismatch"
             );
             if restart || !error.retryable {
-                // Clear under the current lease before touching the retired upload.
-                // A new delivery will use its own generation when it reads this track.
                 self.save_checkpoint(None).await?;
                 let key = self.key(checkpoint.generation);
                 if let Ok(upload) = self.resume(&key, checkpoint) {
@@ -90,7 +88,7 @@ impl Transfer<'_> {
         if source.bytes > MAX_OBJECT_BYTES {
             return Err(SourceError::fatal("file_too_large"));
         }
-        let key = self.key(self.token);
+        let key = self.key(self.token.get());
         usage.class_a += 1;
         let upload = cost::timed(
             Phase::MultipartCreate,
@@ -99,7 +97,7 @@ impl Transfer<'_> {
         .await
         .map_err(|_| storage_error())?;
         let mut checkpoint = TransferCheckpoint {
-            generation: self.token,
+            generation: self.token.get(),
             upload_id: upload.upload_id().await,
             source,
             parts: Vec::new(),
@@ -108,7 +106,6 @@ impl Transfer<'_> {
             .write_parts(&upload, &mut checkpoint, body, usage)
             .await
         {
-            // A ledger write could have succeeded even if its response was lost.
             if checkpoint.parts.is_empty() {
                 let _ = upload.abort().await;
             }
@@ -151,7 +148,6 @@ impl Transfer<'_> {
         self.finish(key, checkpoint, Some(upload), usage).await
     }
 
-    /// A live job's body also becomes pieces for a player reading along.
     async fn live_body(
         &self,
         body: Chunks,
@@ -174,8 +170,6 @@ impl Transfer<'_> {
         .await
     }
 
-    /// A resumed live transfer continues the pieces its first delivery wrote. A checkpoint that
-    /// was taken before the job went live has none, so that transfer starts over.
     async fn live_pieces_cover(
         &self,
         checkpoint: &TransferCheckpoint,
@@ -235,7 +229,7 @@ impl Transfer<'_> {
         usage: &mut R2Usage,
     ) -> Result<(), SourceError> {
         self.ensure_lease(Phase::PartLease).await?;
-        let number = u16::try_from(checkpoint.parts.len() + 1).map_err(|_| storage_error())?;
+        let number = checkpoint.next_part().ok_or_else(storage_error)?;
         usage.class_a += 1;
         usage.bytes_written += bytes.len() as u64;
         let part = cost::timed(Phase::PartWrite, upload.upload_part(number, bytes))
@@ -250,11 +244,7 @@ impl Transfer<'_> {
             phase,
             ledger::call_idempotent(
                 self.env,
-                &Command::CanWriteTransfer {
-                    id: self.job.id.clone(),
-                    track: self.track,
-                    token: self.token,
-                },
+                &Idempotent::can_write_transfer(self.job.id.clone(), self.track, self.token.get()),
             ),
         )
         .await
@@ -274,12 +264,12 @@ impl Transfer<'_> {
             Phase::PartCheckpoint,
             ledger::call_idempotent(
                 self.env,
-                &Command::CheckpointTransfer {
-                    id: self.job.id.clone(),
-                    track: self.track,
-                    token: self.token,
+                &Idempotent::checkpoint_transfer(
+                    self.job.id.clone(),
+                    self.track,
+                    self.token.get(),
                     transfer,
-                },
+                ),
             ),
         )
         .await
@@ -302,7 +292,6 @@ impl Transfer<'_> {
         let matches = |object: &Object| object.size() == bytes && object.etag() == etag;
         let mut object = None;
         if upload.is_none() {
-            // Read back a possible commit from the preceding delivery.
             usage.class_b += 1;
             object = self
                 .bucket
@@ -317,10 +306,8 @@ impl Transfer<'_> {
                 None => self.resume(&key, &checkpoint)?,
             };
             let parts: Vec<_> = checkpoint
-                .parts
-                .into_iter()
-                .enumerate()
-                .map(|(index, etag)| UploadedPart::new((index + 1) as u16, etag))
+                .numbered_parts()
+                .map(|(number, etag)| UploadedPart::new(number, etag.to_owned()))
                 .collect();
             self.ensure_lease(Phase::MultipartComplete).await?;
             usage.class_a += 1;

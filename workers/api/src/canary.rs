@@ -1,6 +1,3 @@
-//! The scheduled probes use local handlers and fixed fixtures. Their only I/O is to
-//! the Worker's own KV, job ledger and private R2 bucket.
-
 use std::future::Future;
 
 use catalog_core::jobs::{
@@ -12,7 +9,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::{console_error, console_log, Env, Method, Request, RequestInit, Response, Url};
 
-use crate::jobs::{self, ledger::Command};
+use crate::jobs::{
+    self,
+    ledger::{Command, ReadAs},
+};
 use crate::routes::{Access, Route};
 use crate::{authenticate, health, normalize_catalog, now_ms, random_id, ApiError, Caller};
 
@@ -50,8 +50,6 @@ pub(super) async fn scheduled(env: &Env, scheduled_at_ms: u64) {
     run(env, Some(scheduled_at_ms), load_key(env)).await;
 }
 
-/// Called through the owner-only POST during deployment. The key is published only
-/// after both fixtures exist. Subsequent deploys probe the persisted fixtures.
 pub(super) async fn prepare(env: &Env) -> Result<Response, ApiError> {
     let key = prepare_key(env).await?;
     let report = run(env, None, async { Ok(key) }).await;
@@ -213,8 +211,6 @@ async fn expect_denied(env: &Env, key: &str, access: Access, status: u16) -> Res
 }
 
 async fn probe_search(caller: &Caller, env: &Env) -> Result<(), ApiError> {
-    // The fixture credential must never be accepted by the public catalog or
-    // download handlers, including if it was added to the regular key policy.
     expect_denied(env, caller.key(), Access::Catalog, 401).await?;
     expect_denied(env, caller.key(), Access::Download, 403).await?;
     expect_denied(env, caller.key(), Access::Owner, 403).await?;
@@ -239,7 +235,7 @@ async fn probe_job(env: &Env) -> Result<(), ApiError> {
         env,
         &Command::Get {
             id: JOB_ID.to_owned(),
-            key_sha256: None,
+            key_sha256: ReadAs::Internal,
         },
     )
     .await?;

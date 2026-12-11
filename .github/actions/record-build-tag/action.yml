@@ -41,7 +41,6 @@ runs:
         for attempt in 1 2 3; do
           if { [ -z "$COMMIT" ] || git fetch --quiet "$remote" "$GITHUB_REF"; } &&
             refs="$(git ls-remote "$remote" "refs/tags/$TAG")"; then
-            # A named commit is tagged only when it is on the ref this workflow runs for.
             if [ -n "$COMMIT" ] && ! git merge-base --is-ancestor "$COMMIT" FETCH_HEAD 2>/dev/null; then
               echo "::error::$COMMIT is not on $GITHUB_REF."
               exit 1

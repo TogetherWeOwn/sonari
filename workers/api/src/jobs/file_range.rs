@@ -79,7 +79,6 @@ pub(super) enum FileRange {
 }
 
 impl FileRange {
-    /// Unsupported units, malformed headers, and multiple ranges fall back to a full GET.
     pub(super) fn parse(header: &str) -> Option<Self> {
         let (unit, spec) = header.trim().split_once('=')?;
         if !unit.eq_ignore_ascii_case("bytes") {
@@ -99,7 +98,6 @@ impl FileRange {
         }
     }
 
-    /// Convert inclusive HTTP bounds to a nonempty half-open range within the object.
     pub(super) fn resolve(self, size: u64) -> Result<Range<u64>, ()> {
         let bytes = match self {
             Self::From { start, end } => {
@@ -118,8 +116,6 @@ fn decimal(value: &str) -> Option<u64> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    // R2 objects are smaller than u64::MAX. Clamp oversized end and suffix values
-    // to the object in resolve(), and reject oversized starts as unsatisfiable.
     Some(value.parse().unwrap_or(u64::MAX))
 }
 

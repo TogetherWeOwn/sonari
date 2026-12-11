@@ -1,12 +1,5 @@
 name: Clean up preview
 
-# Tears down test site `pr<n>` when `preview` is removed or the PR closes. A failed
-# teardown is retried by the daily test-site-sweep, which deletes sites whose keyed PR is
-# gone, so no teardown marker label is needed.
-#
-# This runs under pull_request_target, so the workflow and the scripts come from the
-# default branch. No PR code runs here, which is why a PR cannot edit its own teardown to
-# reach secrets.
 on:
   pull_request_target:
     types: [unlabeled, closed]
@@ -47,4 +40,4 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases --delete-key "$TEST_SITE_KEY"
+        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --delete-key "$TEST_SITE_KEY"

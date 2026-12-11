@@ -1,4 +1,3 @@
-// Shared callback verification for the disposable contract and rehearsal Workers.
 const jobId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const receiptPath = /^\/receipts\/([a-f0-9-]+)\/([12])$/;
 const signatureHeader = /^sha256=([a-f0-9]{64})$/;

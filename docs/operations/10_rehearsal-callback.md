@@ -6,7 +6,6 @@ callback URL goes in `callback_urls` on the existing download credential's
 
 | Environment | Callback URL |
 | --- | --- |
-| Staging | `https://ts-sonari-rehearsalstaging-rehearsal.5150.workers.dev/callback` |
 | Production | `https://ts-sonari-rehearsalprod-rehearsal.5150.workers.dev/callback` |
 
 Run the commands from the repository root. Load `CLOUDFLARE_API_TOKEN`,

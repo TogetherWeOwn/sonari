@@ -1,6 +1,8 @@
 /// R2 multipart parts must all share one size except the last, and be at least 5 MiB.
 /// Six MiB keeps four parallel transfers well inside one isolate's memory.
 pub const PART_BYTES: usize = 6 * 1024 * 1024;
+/// Completed objects use larger parts to reduce Class A requests.
+pub const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 
 /// R2 computes the multipart ETag from the concatenated binary checksums of the parts.
 pub fn multipart_etag(parts: impl Iterator<Item = String>) -> Option<String> {
@@ -41,7 +43,6 @@ pub fn single_part_md5(etag: &str) -> Option<[u8; 16]> {
     Some(md5)
 }
 
-/// Regroups a byte stream of any chunk sizes into equal multipart parts.
 pub struct PartBuffer {
     part: usize,
     pending: Vec<u8>,
@@ -55,7 +56,6 @@ impl PartBuffer {
         }
     }
 
-    /// Append a chunk and return every part it completed.
     pub fn push(&mut self, mut chunk: &[u8]) -> Vec<Vec<u8>> {
         let mut full = Vec::new();
         while !chunk.is_empty() {
@@ -72,7 +72,6 @@ impl PartBuffer {
         full
     }
 
-    /// The final, possibly short or empty, part.
     pub fn finish(self) -> Vec<u8> {
         self.pending
     }

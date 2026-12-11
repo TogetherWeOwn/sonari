@@ -8,22 +8,15 @@ lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
 
-# Blueprint lints. A crate applies them with `[lints] workspace = true`; crates/core and
-# workers/api both do, and CI's `-D warnings` turns every warning below into an error.
 [workspace.lints.rust]
 unsafe_code = "warn"
 
 [workspace.lints.clippy]
-# Lower priority so the specific lints below win over the group.
 all = { level = "warn", priority = -1 }
-# Leftover debugging and unfinished code must not reach main.
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
-# A panic in production code is a bug report; return an error instead.
 unwrap_used = "warn"
-# Every `#[allow]` must say why, like require-suppression-reason in the other stacks.
 allow_attributes_without_reason = "warn"
-# Output goes through the logger so it can be filtered.
 print_stdout = "warn"
 print_stderr = "warn"

@@ -17,7 +17,6 @@ use crate::refresh::{self, Shared, FAILURE_BACKOFF_MS};
 use crate::{now_ms, send_upstream, upstream, ApiError, UpstreamError};
 
 const API: &str = "https://www.qobuz.com/api.json/0.2/";
-// Leave room for cron and upstream latency between hourly keep-alives.
 const FRESH_MS: u64 = 55 * 60 * 1_000;
 pub(crate) const EXPIRED_BACKOFF_SECONDS: u64 = 60;
 const EXPIRED_BACKOFF_MS: u64 = EXPIRED_BACKOFF_SECONDS * 1_000;
@@ -47,7 +46,6 @@ impl Flight {
         now: u64,
     ) -> Result<(Secret, Option<u64>), SessionError> {
         let Some(record) = self.reusable(now) else {
-            // Every isolate uses the same generation for the deployed token.
             return Ok((configured, None));
         };
         let session = record.session.as_ref().ok_or(SessionError::Expired)?;
@@ -64,7 +62,6 @@ impl Flight {
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Record {
     refreshed_at: u64,
-    // None marks a token login rejected by the upstream.
     session: Option<Session>,
     #[serde(default)]
     recovered_configured: bool,
@@ -74,8 +71,6 @@ impl Record {
     fn reusable(&self, rejected_at: Option<u64>, now: u64) -> bool {
         let age = now.saturating_sub(self.refreshed_at);
         if self.session.is_none() {
-            // A rejected read can invalidate a token generation. A failed login
-            // has no token and keeps its cooldown even after later rejections.
             return age < EXPIRED_BACKOFF_MS;
         }
         rejected_at.is_none_or(|rejected| self.refreshed_at > rejected) && age < FRESH_MS
@@ -160,7 +155,6 @@ impl Source {
         } else {
             return Err(SessionError::Unconfigured);
         }
-        // Updating the Worker secret bypasses any record from the old sign-in.
         let mut kv_key = String::from("owner-session-v1-");
         for byte in hash.finalize() {
             let _ = write!(&mut kv_key, "{byte:02x}");
@@ -191,8 +185,6 @@ pub async fn status(env: &Env, request_id: &str) -> Result<Response, ApiError> {
         .map_err(|_| ApiError::INTERNAL)
 }
 
-/// Keep the deployed catalog token as the bootstrap credential. Once this
-/// isolate has a maintained session, catalog reads can reuse it without KV I/O.
 pub(crate) fn catalog_token(env: &Env) -> Result<(Option<Secret>, Option<u64>), SessionError> {
     let Some(configured) = secret(env, "UPSTREAM_USER_AUTH_TOKEN") else {
         return Ok((None, None));
@@ -232,14 +224,11 @@ pub(crate) fn reject_catalog_token(env: &Env, generation: u64) {
     };
     FLIGHTS.with_borrow_mut(|flights| {
         if let Some(flight) = flights.get_mut(&source.kv_key) {
-            // A rejected catalog replay does not establish that the owner
-            // session failed to log in. Cool down only the catalog path.
             flight.catalog_rejection = Some((generation, now_ms() + FAILURE_BACKOFF_MS));
         }
     });
 }
 
-/// Run an owner-scoped upstream call and replay it once if its user token is rejected.
 pub async fn with_session<T>(
     env: &Env,
     request_id: Option<&str>,
@@ -326,7 +315,6 @@ pub(crate) async fn coordinate(
     request: Refresh,
 ) -> Result<Record, SessionError> {
     let source = Source::read(env, request.scope)?;
-    // A caller from a previous deployment may be using the old secret.
     if source.kv_key != request.key {
         return Err(SessionError::Unavailable);
     }

@@ -1,11 +1,3 @@
-//! The release categories `/v1/artists/:id/albums` accepts.
-//!
-//! The artist releases call is paced upstream, so an unknown category must not reach it.
-//! The accepted list is the well-known categories plus every category the catalog lists on
-//! an artist page, cached for six hours per Cloudflare location. A category already in the
-//! cached list, or in the well-known set, never costs an upstream call; an unknown one costs
-//! one artist page read when the cached list is missing and none after that.
-
 use catalog_core::resolve::valid_id;
 use serde_json::Value;
 use worker::{Cache, Context, Env, Response, Url};
@@ -25,7 +17,6 @@ const KNOWN: [&str; 6] = [
 const CACHE_SECONDS: u32 = 21_600;
 const CACHE_PATH: &str = "/.catalog-cache/release-types/v1";
 
-/// The upstream spelling of `value`, matched without regard to case.
 fn canonical<S: AsRef<str>>(value: &str, accepted: &[S]) -> Option<String> {
     accepted
         .iter()
@@ -34,7 +25,6 @@ fn canonical<S: AsRef<str>>(value: &str, accepted: &[S]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The well-known categories followed by any the artist page lists that are not among them.
 fn accepted_with(page: &Value) -> Vec<String> {
     let mut accepted: Vec<String> = KNOWN.iter().map(|kind| (*kind).to_owned()).collect();
     for group in page["releases"].as_array().into_iter().flatten() {
@@ -48,7 +38,13 @@ fn accepted_with(page: &Value) -> Vec<String> {
     accepted
 }
 
-/// Check `value` against the accepted categories and return its upstream spelling.
+pub(crate) fn parse(value: &str) -> Result<String, ApiError> {
+    if !valid_id(value) {
+        return Err(ApiError::INVALID_IDENTIFIER);
+    }
+    Ok(canonical(value, &KNOWN).unwrap_or_else(|| value.to_owned()))
+}
+
 pub(crate) async fn resolve(
     env: &Env,
     ctx: &Context,

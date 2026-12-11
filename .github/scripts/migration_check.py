@@ -1,11 +1,3 @@
-"""Fail a change whose database or Durable Object migration is not rollback-safe.
-
-Production deploys on every merge, so a migration must work for the code before and after
-it (expand/contract): add first, stop using the old shape in a later release, drop last.
-The check reads only the lines a change adds. A destructive line needs a
-`rollback-safe: <reason>` comment on it or on the line above, which a reviewer reads.
-"""
-
 import re
 import subprocess
 import sys

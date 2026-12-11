@@ -12,7 +12,7 @@ To try a change on Cloudflare before merging, label the pull request `preview`. 
 
 ## Rollback-safe migrations
 
-A merge deploys immediately, so a state change must work for the code before and after it. Expand first (add a nullable column or a column with a default, a new table, a new Durable Object class), stop using the old shape in a later release, and only then contract. The `Migrations` job in `Check` rejects a change that adds a `DROP TABLE|COLUMN`, a rename, a `NOT NULL` column without a default, or a `deleted_classes`, `renamed_classes` or `transferred_classes` entry in `wrangler.toml`. A reviewed contract step carries a `rollback-safe: <why nothing reads it any more>` comment on the line or the line above.
+A merge deploys immediately, so a state change must work for the code before and after it. Expand first (add a nullable column or a column with a default, a new table, a new Durable Object class), stop using the old shape in a later release, and only then contract. The `Migrations` job in `Check` rejects the destructive lines that `.github/scripts/migration_check.py` lists. A reviewed contract step carries a `rollback-safe: <why nothing reads it any more>` comment on the line or the line above.
 
 ## Releases
 
@@ -20,7 +20,7 @@ A merge deploys immediately, so a state change must work for the code before and
 
 | Channel | Trigger | What it produces |
 | --- | --- | --- |
-| nightly | Scheduled (`17 9 * * *`) or manual `nightly` | A prerelease tagged `vX.Y.Z-nightly.YYYYMMDD.N` on `main`. Only when `main` is at least 20 hours and one commit past the last nightly |
+| nightly | Scheduled (`17 9 * * *`) or manual `nightly` | A prerelease tagged `vX.Y.Z-nightly.YYYYMMDD.N` on `main`. Only when `main` has commits since the last nightly and the gap in `.github/scripts/check-nightly-release.cjs` has passed |
 | stable | Manual `stable`, or push a `vX.Y.Z` tag | A release tagged `vX.Y.Z` on the commit of the latest published nightly |
 | preview | Manual only | An untagged draft release for any branch |
 

@@ -8,6 +8,7 @@ use worker::Url;
 
 use crate::matching;
 use crate::meta::{isrc, search_term, Endpoint};
+use crate::release_types;
 pub use catalog_core::jobs::Access;
 
 use crate::ApiError;
@@ -49,7 +50,6 @@ pub enum Route<'a> {
     Unknown,
 }
 
-// The same patterns drive both the Worker and the contract coverage test.
 macro_rules! routes {
     ($([$($segment:tt),+] => $route:expr),+ $(,)?) => {
         impl<'a> Route<'a> {
@@ -174,7 +174,7 @@ impl<'a> Route<'a> {
             | Self::KeyRevoke(_)
             | Self::CallbackRotate => Access::Owner,
             Self::OpenApi | Self::KeySelf | Self::Usage => Access::AnyKey,
-            Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
+            Self::Meta(endpoint) => endpoint.access(),
             Self::TrackFile(_)
             | Self::TrackDownload(_)
             | Self::Jobs
@@ -184,7 +184,16 @@ impl<'a> Route<'a> {
             | Self::JobFiles(_)
             | Self::JobFile(..)
             | Self::JobLive(_) => Access::Download,
-            _ => Access::Catalog,
+            Self::Health => Access::Public,
+            Self::Search
+            | Self::Entity(..)
+            | Self::ArtistReleases(_)
+            | Self::Genres
+            | Self::Featured
+            | Self::Resolve
+            | Self::Match
+            | Self::MatchBatch
+            | Self::Unknown => Access::Catalog,
         }
     }
 
@@ -262,17 +271,17 @@ impl<'a> Route<'a> {
             Self::Entity(kind, id) => Call::entity(kind, id, &query)?,
             Self::ArtistReleases(id) => {
                 let mut call = Call::new("artist/getReleasesList", Resource::ArtistReleases, 86400);
-                call.id("artist_id", id)?;
+                call.id(Kind::Artist, id)?;
                 call.page(&query)?;
                 if let Some(release_type) = query.get("release_type") {
-                    call.id("release_type", release_type)?;
+                    call.arg("release_type", release_types::parse(release_type)?);
                 }
                 call
             }
             Self::Genres => {
                 let mut call = Call::new("genre/list", Resource::Genres, 21600);
                 if let Some(id) = query.get("parent_id") {
-                    call.id("parent_id", id)?;
+                    call.id(ParentGenre, id)?;
                 }
                 call
             }
@@ -328,8 +337,7 @@ impl<'a> Route<'a> {
     }
 }
 
-/// Featured album categories the upstream accepts. Anything else is rejected here so an
-/// unknown value never costs an upstream call.
+/// Featured album categories the upstream accepts.
 const FEATURED_ALBUM_TYPES: [&str; 6] = [
     "most-streamed",
     "best-sellers",
@@ -386,6 +394,35 @@ impl Query {
     }
 }
 
+#[diagnostic::on_unimplemented(
+    message = "`Call::id` takes the entity an identifier names, not `{Self}`",
+    note = "a category is not an identifier: parse it against its allow-list, then send it with `Call::arg`"
+)]
+pub trait IdKey {
+    fn key(self) -> &'static str;
+}
+
+impl IdKey for Kind {
+    fn key(self) -> &'static str {
+        match self {
+            Kind::Album => "album_id",
+            Kind::Track => "track_id",
+            Kind::Artist => "artist_id",
+            Kind::Playlist => "playlist_id",
+            Kind::Label => "label_id",
+            Kind::Genre => "genre_id",
+        }
+    }
+}
+
+pub struct ParentGenre;
+
+impl IdKey for ParentGenre {
+    fn key(self) -> &'static str {
+        "parent_id"
+    }
+}
+
 pub struct Call {
     pub path: &'static str,
     pub resource: Resource,
@@ -404,31 +441,29 @@ impl Call {
     }
 
     pub(crate) fn entity(kind: Kind, id: &str, query: &Query) -> Result<Self, ApiError> {
-        let (endpoint, key, extra, ttl) = match kind {
-            Kind::Album => ("album/get", "album_id", None, 86400),
-            Kind::Track => ("track/get", "track_id", None, 86400),
-            Kind::Artist => ("artist/get", "artist_id", Some("albums"), 86400),
-            Kind::Playlist => ("playlist/get", "playlist_id", Some("tracks"), 600),
-            Kind::Label => ("label/get", "label_id", Some("albums"), 86400),
-            Kind::Genre => ("genre/get", "genre_id", None, 21600),
+        let (endpoint, extra, ttl) = match kind {
+            Kind::Album => ("album/get", None, 86400),
+            Kind::Track => ("track/get", None, 86400),
+            Kind::Artist => ("artist/get", Some("albums"), 86400),
+            Kind::Playlist => ("playlist/get", Some("tracks"), 600),
+            Kind::Label => ("label/get", Some("albums"), 86400),
+            Kind::Genre => ("genre/get", None, 21600),
         };
         let mut call = Self::new(endpoint, Resource::Entity(kind), ttl);
-        call.id(key, id)?;
+        call.id(kind, id)?;
+        // An embedded list arrives as one upstream page; let callers walk the rest.
         if let Some(extra) = extra {
             call.arg("extra", extra);
-        }
-        // Playlist tracks, label albums and artist albums arrive as one upstream page; let callers walk the rest.
-        if matches!(kind, Kind::Playlist | Kind::Label | Kind::Artist) {
             call.page(query)?;
         }
         Ok(call)
     }
 
-    pub fn id(&mut self, key: &'static str, value: &str) -> Result<(), ApiError> {
+    pub fn id(&mut self, key: impl IdKey, value: &str) -> Result<(), ApiError> {
         if !valid_id(value) {
             return Err(ApiError::INVALID_IDENTIFIER);
         }
-        self.arg(key, value);
+        self.arg(key.key(), value);
         Ok(())
     }
 
@@ -492,8 +527,6 @@ pub(crate) fn cache_key(
     let _ = key.set_password(None);
     key.query_pairs_mut().extend_pairs(args);
 
-    // Keep the Cache API key on this host. Hash the fixed-width authenticated
-    // identity and canonical URL so cache URLs contain neither query text nor key IDs.
     let mut digest = Sha256::new();
     digest.update(caller_hash);
     digest.update(key.as_str().as_bytes());
@@ -841,6 +874,10 @@ mod tests {
         let tls = Route::from_path("/v1/ops/tls");
         assert_eq!((tls.name(), tls.access()), ("/v1/ops/tls", Access::Owner));
         assert_eq!(Route::from_path("/v1/albums/1").access(), Access::Catalog);
-        assert_eq!(Route::from_path("/v1/jobs/a/files/b/c").name(), "unmatched");
+        let unknown = Route::from_path("/v1/jobs/a/files/b/c");
+        assert_eq!(
+            (unknown.name(), unknown.access()),
+            ("unmatched", Access::Catalog)
+        );
     }
 }

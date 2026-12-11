@@ -1,17 +1,10 @@
-//! Live tracks: the raw upstream bytes of one transfer are cut into fixed pieces as they arrive,
-//! so a player can read the track while it downloads. Pieces are indexed by absolute offset, so a
-//! resumed transfer continues the same sequence.
-
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
-/// Size of every piece except the last. A divisor of the transfer part size, so a resumed
-/// transfer always restarts on a piece boundary.
 pub const PIECE_BYTES: u64 = 1024 * 1024;
-/// A reader gives up when no new piece has appeared for this long.
+const _: () = assert!((super::PART_BYTES as u64).is_multiple_of(PIECE_BYTES));
 pub const LIVE_STALL_MS: u64 = 25_000;
-/// Open live jobs one key may hold at once.
 pub const LIVE_JOBS_IN_FLIGHT_LIMIT: usize = 4;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -35,14 +28,9 @@ impl Manifest {
         }
     }
 
-    /// A manifest this build can serve: a nonempty track cut into pieces of the known size.
     pub fn parse(body: &[u8]) -> Option<Self> {
         let manifest: Self = serde_json::from_slice(body).ok()?;
         (manifest.size > 0 && manifest.piece_bytes == PIECE_BYTES).then_some(manifest)
-    }
-
-    pub fn pieces(&self) -> u64 {
-        self.size.div_ceil(PIECE_BYTES)
     }
 }
 
@@ -58,15 +46,12 @@ pub fn piece_key(job: &str, track: usize, index: u64) -> String {
     format!("{}/{index:06}", live_prefix(job, track))
 }
 
-/// The part of one piece that a byte range covers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PieceSpan {
     pub index: u64,
-    /// Offsets inside the piece. `None` means the whole piece.
     pub within: Option<Range<u64>>,
 }
 
-/// The pieces, in order, that cover `bytes` of a track of `size` bytes.
 pub fn piece_spans(bytes: Range<u64>, size: u64) -> impl Iterator<Item = PieceSpan> {
     let end = bytes.end.min(size);
     let first = bytes.start / PIECE_BYTES;

@@ -109,8 +109,6 @@ pub(crate) async fn daily(env: &Env, scheduled_ms: u64) {
     );
 }
 
-// Each point is a complete snapshot for its day/route. Readback takes the
-// latest point per key so a repeated cron delivery does not double the totals.
 fn write_points(
     dataset: &AnalyticsEngineDataset,
     day: &str,
@@ -161,7 +159,6 @@ fn write_points(
             usage.map_or(-1.0, |usage| usage.class_b as f64),
             usage.map_or(-1.0, |usage| usage.bytes_written as f64),
             watch.map_or(-1.0, |watch| watch.retained_bytes as f64),
-            // Growth can be negative, so a separate flag marks it as known.
             watch
                 .and_then(|watch| watch.retained_growth_bytes)
                 .map_or(0.0, |growth| growth as f64),
@@ -173,6 +170,9 @@ fn write_points(
         .write_to(dataset);
     route_result.and(summary_result)
 }
+
+// Keep some connection slots free for the runtime.
+const CPU_QUERY_CONNECTIONS: usize = 4;
 
 struct Observability {
     endpoint: String,
@@ -236,7 +236,6 @@ impl Observability {
             "groupBys": [{"value": "route", "type": "string"}],
             "limit": 50,
         }));
-        // Group routed revalidations separately from invocation and cache counters.
         let revalidations = self.query(json!({
             "filters": [
                 filter("$metadata.service", "string", "eq", &self.script),
@@ -249,15 +248,13 @@ impl Observability {
         }));
         let (activity, revalidations) = join(activity, revalidations).await;
         let routes = activity_by_route(activity?, revalidations?)?;
-        // Keep some connection slots free for the runtime. An unavailable
-        // percentile query leaves just that route's CPU values null.
         Some(
             stream::iter(routes)
                 .map(|(route, mut activity)| async move {
                     activity.cpu = self.cpu(route).await.unwrap_or_default();
                     (route, activity)
                 })
-                .buffer_unordered(4)
+                .buffer_unordered(CPU_QUERY_CONNECTIONS)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -283,7 +280,6 @@ impl Observability {
                     "regex",
                     &format!("^{path}/?$"),
                 ));
-                // These two literal routes take precedence over a playlist ID.
                 if route == "/v1/playlists/:id" {
                     for path in [
                         "/v1/playlists/featured",

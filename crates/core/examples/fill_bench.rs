@@ -1,11 +1,3 @@
-//! Per-chunk copy profile of one track fill: `cargo run --release --example fill_bench -p catalog-core -- 100 64 7`.
-//!
-//! Builds a synthetic FLAC (default 100 MB) and replays the queue consumer's byte path with
-//! owned chunks like the Worker's streams hand out: transfer (chunks -> `PartBuffer`) and
-//! tagging (chunks -> `Tagger` -> `PartBuffer`). A counting allocator reports the bytes and
-//! allocations each stage requests beyond the source's own chunk allocation (a growing `Vec`
-//! counts its whole new size). The wall time is the best of several runs. Arguments: `[megabytes] [chunk KiB] [runs]`.
-
 #![allow(
     unsafe_code,
     clippy::print_stdout,
@@ -17,11 +9,9 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use catalog_core::jobs::{PartBuffer, PART_BYTES};
+use catalog_core::jobs::{PartBuffer, OUTPUT_PART_BYTES, PART_BYTES};
 use catalog_core::tagger::{Tagger, Tags};
 
-/// `storage.rs` regroups the tagged output into parts of this size.
-const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 const INPUT_FLAC: &[u8] = include_bytes!("../src/tagger/testdata/input.flac");
 
 struct Counting;
@@ -65,8 +55,6 @@ struct Measured {
     allocs: u64,
 }
 
-/// Runs `stage` over fresh owned chunks. Chunk allocation (what the stream hands over) is
-/// counted separately so it can be subtracted.
 fn measure(
     runs: usize,
     file: &[u8],

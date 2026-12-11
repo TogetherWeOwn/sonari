@@ -3,9 +3,6 @@ description: Install the Rust toolchain and fetch the workspace dependencies fro
 runs:
   using: composite
   steps:
-    # Pinned to a channel, not a version, so a new stable Rust reaches CI without an edit.
-    # rustfmt and clippy are what the Lint job runs; installing them here keeps
-    # every job on one toolchain.
     - name: Install Rust
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
@@ -19,7 +16,6 @@ runs:
       with:
         save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
-    # --locked fails when Cargo.lock is out of date instead of rewriting it.
     - name: Fetch dependencies
       shell: bash
       run: cargo fetch --locked

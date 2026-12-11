@@ -1,6 +1,3 @@
-//! Owner download jobs: `GET/POST /v1/jobs`, `GET/DELETE /v1/jobs/:id`, `GET /v1/jobs/:id/files` and the
-//! signed file links they hand out. Every route needs a key with the `download` scope.
-
 mod audio;
 mod consumer;
 mod cover;
@@ -25,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use worker::{
-    console_log, BatchMessageBuilder, Conditional, Context, Delay, Env, MessageBatch,
+    console_log, BatchMessageBuilder, Bucket, Conditional, Context, Delay, Env, MessageBatch,
     MessageBuilder, Object, Range, Request, Response, ResponseBody, Url,
 };
 
@@ -43,7 +40,6 @@ use ledger::{Cancelled, Command, Created, Notify, Placed, Retried};
 const MAX_BODY_BYTES: usize = 8 * 1024;
 
 fn job_credential_id(key_sha256: &str) -> Option<String> {
-    // Older jobs may lack a credential hash.
     catalog_core::jobs::unhex32(key_sha256).map(|hash| crate::keys::registry::key_id(&hash))
 }
 
@@ -76,18 +72,19 @@ pub(crate) fn policies(env: &Env) -> Result<Policies, ApiError> {
     parse(raw.as_deref()).map_err(|_| ApiError::INTERNAL)
 }
 
-pub(crate) async fn bounded_body(req: &Request, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
-    // Refuse oversized or unsized bodies before buffering anything.
-    let length = req
-        .headers()
-        .get("Content-Length")
-        .ok()
-        .flatten()
+fn declared_length(header: Option<&str>, max_bytes: usize) -> Result<(), ApiError> {
+    let length = header
         .and_then(|value| value.trim().parse::<usize>().ok())
         .ok_or(ApiError::LENGTH_REQUIRED)?;
     if length > max_bytes {
         return Err(ApiError::BODY_TOO_LARGE);
     }
+    Ok(())
+}
+
+pub(crate) async fn bounded_body(req: &Request, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    let header = req.headers().get("Content-Length").ok().flatten();
+    declared_length(header.as_deref(), max_bytes)?;
     let body = req
         .clone()
         .map_err(|_| ApiError::INTERNAL)?
@@ -166,8 +163,6 @@ pub(crate) async fn create(
     )
     .await?;
     if let Created::Promoted(promoted) = created {
-        // Its pending track may already sit on a slower queue. The ledger ignores a duplicate
-        // delivery of a track that is leased or done, so this never starts a second transfer.
         let tasks: Vec<Task> = (0..promoted.tracks.len())
             .filter(|&track| !promoted.tracks[track].state.terminal())
             .map(|track| Task::track(true, &promoted.id, track))
@@ -192,7 +187,6 @@ pub(crate) async fn create(
     }
     let queued = start::new_job(env, live, tasks).await;
     if send(env, &queued).await.is_err() {
-        // A keyed job keeps its original ID and lets the alarm recover missing deliveries.
         if !keyed {
             let _: Result<Notify, _> = ledger::call(
                 env,
@@ -244,9 +238,6 @@ fn accepted(job: &Job) -> Result<Response, ApiError> {
         .map_err(|_| ApiError::INTERNAL)
 }
 
-/// Send queue messages in batches of at most 100. Tracks and cover/booklet downloads go to the
-/// copy queue, which never waits on a transfer; its consumer hands tracks that need a transfer to
-/// the main queue. Without that queue (or when it rejects the batch) everything uses the main one.
 pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
     let mut lanes = BTreeMap::new();
     for task in tasks {
@@ -261,8 +252,6 @@ pub(crate) async fn send(env: &Env, tasks: &[Task]) -> worker::Result<()> {
     send_in(env, tasks, &lanes).await
 }
 
-/// Queue one task after `delay` seconds on the queue that serves it, else on the main queue,
-/// which runs every kind of task.
 pub(crate) async fn send_after(env: &Env, task: Task, delay: u32) -> worker::Result<()> {
     let first = match &task {
         Task::Live { job, .. } => {
@@ -286,8 +275,6 @@ pub(crate) async fn send_after(env: &Env, task: Task, delay: u32) -> worker::Res
     Err(worker::Error::RustError("job_queue_unavailable".to_owned()))
 }
 
-/// [`send`] with the live lane of each live job already known. The ledger itself sends this way,
-/// because it cannot call itself.
 pub(crate) async fn send_in(
     env: &Env,
     tasks: &[Task],
@@ -297,8 +284,6 @@ pub(crate) async fn send_in(
         .iter()
         .cloned()
         .partition(|task| matches!(task, Task::Live { .. }));
-    // Live tracks go straight to their lane's queue, which sees no other work. Without it, they
-    // use the main queue, which still gives them a live transfer slot.
     let mut by_lane = vec![Vec::new(); LIVE_QUEUES.len()];
     for task in live {
         let lane = match &task {
@@ -317,7 +302,6 @@ pub(crate) async fn send_in(
         .partition(|task| matches!(task, Task::Track { .. } | Task::Assets { .. }));
     main.extend(unsent);
     let routed: Vec<Task> = light.iter().cloned().map(Task::for_copy_queue).collect();
-    // Only tasks the copy queue did not accept fall back, so nothing is queued twice.
     let (Ok(accepted) | Err(accepted)) = send_to(env, COPY_QUEUE, &routed).await;
     main.extend(light.into_iter().skip(accepted));
     send_to_main(env, &main).await
@@ -330,12 +314,10 @@ async fn send_to_main(env: &Env, tasks: &[Task]) -> worker::Result<()> {
         .map_err(|_| worker::Error::RustError("job_queue_unavailable".to_owned()))
 }
 
-/// Queue a track for the transfer consumer, which runs one message at a time.
 pub(crate) async fn send_to_transfers(env: &Env, task: Task) -> worker::Result<()> {
     send_to_main(env, &[task]).await
 }
 
-/// Queue a task for the copy consumer, which runs several messages at once.
 pub(crate) async fn send_to_copies(env: &Env, task: Task) -> worker::Result<()> {
     send_to(env, COPY_QUEUE, &[task])
         .await
@@ -345,11 +327,9 @@ pub(crate) async fn send_to_copies(env: &Env, task: Task) -> worker::Result<()> 
 
 const QUEUE: &str = "JOBS";
 const COPY_QUEUE: &str = "JOBS_COPY";
-/// One queue per live lane, in lane order.
 const LIVE_QUEUES: [&str; 2] = ["JOBS_LIVE", "JOBS_LIVE_2"];
+const MAX_SEND_BATCH: usize = 100;
 
-/// Send in batches of at most 100. A failed batch stops the send: the result is the count of tasks
-/// accepted so far when it fails, so a caller can resend only the rest.
 async fn send_to(env: &Env, binding: &str, tasks: &[Task]) -> Result<usize, usize> {
     if tasks.is_empty() {
         return Ok(0);
@@ -358,7 +338,7 @@ async fn send_to(env: &Env, binding: &str, tasks: &[Task]) -> Result<usize, usiz
         return Err(0);
     };
     let mut sent = 0;
-    for chunk in tasks.chunks(100) {
+    for chunk in tasks.chunks(MAX_SEND_BATCH) {
         let mut batch = BatchMessageBuilder::new();
         for task in chunk {
             batch = batch.message(task.clone());
@@ -379,7 +359,7 @@ async fn find_owned(env: &Env, id: &str, caller: &Caller) -> Result<Option<Job>,
         env,
         &Command::Get {
             id: id.to_owned(),
-            key_sha256: Some(caller.key_sha256()),
+            key_sha256: ledger::ReadAs::Key(caller.key_sha256()),
         },
     )
     .await?;
@@ -487,7 +467,6 @@ pub(crate) async fn retry(env: &Env, id: &str, caller: &Caller) -> Result<Respon
             if job.assets.iter().any(|asset| !asset.state.terminal()) {
                 tasks.push(Task::Assets { job: id.to_owned() });
             }
-            // The ledger has armed reconciliation if any message fails to enqueue.
             if send(env, &tasks).await.is_err() {
                 console_log!(
                     "{}",
@@ -529,7 +508,6 @@ pub(crate) async fn redeliver(env: &Env, id: &str, caller: &Caller) -> Result<Re
     if !accepted.ok_or(ApiError::FORBIDDEN)? {
         return Err(ApiError::CALLBACK_NOT_REDELIVERABLE);
     }
-    // The ledger has already armed reconciliation if the immediate queue send fails.
     consumer::enqueue_callback(env, id).await;
     Response::empty().map_err(|_| ApiError::INTERNAL)
 }
@@ -552,27 +530,8 @@ pub(crate) async fn files(
         let bucket = env
             .bucket("DOWNLOADS")
             .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-        let prefix = format!("jobs/{output_id}/");
         let mut usage = R2Usage::default();
-        let result = find_missing_job_files(&mut keys, async |cursor| {
-            let mut list = bucket.list().prefix(&prefix).limit(1_000);
-            if let Some(cursor) = cursor {
-                list = list.cursor(cursor);
-            }
-            usage.class_a += 1;
-            let page = list
-                .execute()
-                .await
-                .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-            Ok((
-                page.objects()
-                    .into_iter()
-                    .map(|object| object.key())
-                    .collect(),
-                next_cursor(page.truncated(), page.cursor(), cursor)?,
-            ))
-        })
-        .await;
+        let result = list_missing_job_files(&bucket, output_id, &mut keys, &mut usage).await;
         crate::cost::r2(usage);
         record_usage(env, ctx, usage);
         result?;
@@ -625,7 +584,34 @@ pub(crate) fn file_links(
     })
 }
 
-// One prefix listing checks a typical album without issuing a HEAD per track.
+pub(super) async fn list_missing_job_files(
+    bucket: &Bucket,
+    output_id: &str,
+    keys: &mut HashSet<String>,
+    usage: &mut R2Usage,
+) -> Result<(), ApiError> {
+    let prefix = format!("jobs/{output_id}/");
+    find_missing_job_files(keys, async |cursor| {
+        let mut list = bucket.list().prefix(&prefix).limit(1_000);
+        if let Some(cursor) = cursor {
+            list = list.cursor(cursor);
+        }
+        usage.class_a += 1;
+        let page = list
+            .execute()
+            .await
+            .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
+        Ok((
+            page.objects()
+                .into_iter()
+                .map(|object| object.key())
+                .collect(),
+            next_cursor(page.truncated(), page.cursor(), cursor)?,
+        ))
+    })
+    .await
+}
+
 async fn find_missing_job_files(
     keys: &mut HashSet<String>,
     mut list_page: impl AsyncFnMut(Option<&str>) -> Result<(Vec<String>, Option<String>), ApiError>,
@@ -643,7 +629,6 @@ async fn find_missing_job_files(
     }
 }
 
-/// Stream one stored file. The link must be signed for this key, job and name, and unexpired.
 pub(crate) async fn file(
     req: &Request,
     env: &Env,
@@ -657,12 +642,10 @@ pub(crate) async fn file(
     }
     let url = req.url().map_err(|_| ApiError::INTERNAL)?;
     verify_file_query(&url, id, name, caller)?;
-    // The caller's key must own the job, and the file must be one the job recorded.
     let job = read(env, id, caller).await?;
     serve_job_file(req, env, ctx, &job, name).await
 }
 
-/// Stream one file a job recorded, honouring conditional and range requests.
 async fn serve_job_file(
     req: &Request,
     env: &Env,
@@ -670,10 +653,7 @@ async fn serve_job_file(
     job: &Job,
     name: &str,
 ) -> Result<Response, ApiError> {
-    let file = job
-        .files()
-        .find(|file| file.name == name)
-        .ok_or(ApiError::NOT_FOUND)?;
+    let (file, key) = job.stored_file(name).ok_or(ApiError::NOT_FOUND)?;
     let title = job.tracks.iter().find_map(|track| {
         track.file.as_ref().filter(|file| file.name == name)?;
         track.title.as_deref()
@@ -681,7 +661,6 @@ async fn serve_job_file(
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-    let key = object_key(job.output_id(), name);
     let head = req.inner().method() == "HEAD";
     let header = |name| req.headers().get(name).map_err(|_| ApiError::INTERNAL);
     let if_none_match = header("If-None-Match")?;
@@ -729,7 +708,6 @@ async fn serve_job_file(
                 }
                 FileResponse::Full => {}
             }
-            // Fetch only the object for which the range and validators were evaluated.
             get = get.only_if(Conditional {
                 etag_matches: Some(metadata.etag()),
                 ..Conditional::default()
@@ -794,7 +772,7 @@ fn stored_file_response(
     };
     let body = match selection {
         FileResponse::Full | FileResponse::Partial(_) => {
-            // A failed R2 precondition returns only metadata. Let the client retry.
+            // A failed R2 precondition returns only metadata.
             object
                 .body()
                 .ok_or(ApiError::STORAGE_UNAVAILABLE)?
@@ -872,8 +850,6 @@ fn record_usage(env: &Env, ctx: &Context, usage: R2Usage) {
     });
 }
 
-/// Read the previous day's operation totals and scan the current inventory. The third value is
-/// the retained-audio bytes recorded for `previous_day`.
 pub(crate) async fn daily_r2_report(
     env: &Env,
     day: &str,
@@ -922,7 +898,6 @@ pub(crate) async fn daily_r2_report(
         )
         .await;
     }
-    // Only a complete inventory has a retained total worth recording.
     let previous = match &inventory {
         Some(inventory) => ledger::call::<Option<u64>>(
             env,
@@ -982,8 +957,6 @@ fn next_cursor(
         .ok_or(ApiError::STORAGE_UNAVAILABLE)
 }
 
-/// An account-wide transfer slot held by a direct download. Release it when the transfer
-/// ends; dropping it releases in the background, and an unreleased slot expires with its lease.
 pub(crate) struct TransferSlot {
     env: Env,
     token: Option<u64>,
@@ -996,7 +969,6 @@ struct SlotReply {
 }
 
 impl TransferSlot {
-    /// Wait briefly for a free slot under the account-wide cap shared with job transfers.
     pub(crate) async fn acquire(env: &Env) -> Result<Self, ApiError> {
         let command = Command::Slot {
             max_concurrency: crate::upstream::max_concurrency(env),
@@ -1047,6 +1019,22 @@ mod tests {
     use catalog_core::jobs::{hex, Access};
     use futures_util::FutureExt;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn bodies_need_a_content_length_within_the_limit_before_buffering() {
+        let declared =
+            |header| declared_length(header, MAX_BODY_BYTES).map_err(|error| error.code());
+        assert_eq!(declared(Some("8192")), Ok(()));
+        assert_eq!(declared(Some(" 2 ")), Ok(()));
+        for (header, code) in [
+            (None, "length_required"),
+            (Some("chunked"), "length_required"),
+            (Some("-1"), "length_required"),
+            (Some("8193"), "body_too_large"),
+        ] {
+            assert_eq!(declared(header), Err(code), "{header:?}");
+        }
+    }
 
     #[test]
     fn job_audit_uses_registry_id_from_stored_hash() {

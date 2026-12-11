@@ -1,5 +1,3 @@
-"""Rehearse playback contention through the queue and private R2 on a fixture site."""
-
 import json
 import re
 import time
@@ -29,8 +27,6 @@ def exercise(base_url, sha, keys):
 
 
 def transfer(api, key, mode, label, expected_state, attempts, code, minimum_seconds):
-    # The first simulated session occupies the account during the first attempt.
-    # Its contention clears before the queue is allowed to try again.
     until_ms = time.time_ns() // 1_000_000 + 20_000
     track_id = str(until_ms * 10 + mode)
     began = time.monotonic()
@@ -49,7 +45,6 @@ def transfer(api, key, mode, label, expected_state, attempts, code, minimum_seco
         if not saw_deferred and track["status"] == "queued" and track["last_error_code"] == code:
             saw_deferred = True
             if mode == 1:
-                # Check after the usual two-second spacing between account transfers.
                 time.sleep(3)
                 api.request("account transfer cooldown", "/v1/tracks/700011/download?quality=6",
                             key, (503,), error="transfers_busy",

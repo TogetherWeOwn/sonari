@@ -33,7 +33,6 @@ use worker::*;
 use crate::error::ApiError;
 use crate::routes::{Access, Call, CatalogRequest, Route};
 
-/// An authenticated key. The raw key is kept only to sign and verify its own file links.
 pub(crate) struct Caller {
     pub label: String,
     hash: [u8; 32],
@@ -41,7 +40,6 @@ pub(crate) struct Caller {
 }
 
 impl Caller {
-    /// Rate-limit bucket: hex SHA-256 of the key.
     fn rate_key(&self) -> String {
         self.hash
             .iter()
@@ -55,7 +53,6 @@ impl Caller {
         &self.key
     }
 
-    /// Hex SHA-256 of the key: the durable identity jobs are bound to.
     pub(crate) fn key_sha256(&self) -> String {
         self.rate_key()
     }
@@ -65,12 +62,10 @@ impl Caller {
 struct RequestLog {
     request_id: String,
     version: Option<String>,
-    /// Time until the response is ready, excluding consumption of a streamed body.
     duration_ms: u64,
     upstream_ms: u64,
     cache_hit: bool,
     cache_stale: bool,
-    /// Audit trail: policy label, registry credential ID and associated job.
     key: Option<String>,
     credential_id: Option<String>,
     usage_hash: Option<String>,
@@ -155,8 +150,6 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     };
     let (response, error) = match result {
         Ok(response) if (400..600).contains(&response.status_code()) => {
-            // Only ApiError carries public failure codes. Do not pass through a
-            // raw error response from a handler, cache, or binding.
             render_error(ApiError::INTERNAL)
         }
         Ok(response) => decorate(response).map(|response| (response, None)),
@@ -204,9 +197,7 @@ async fn handle(
     route: Route<'_>,
     log: &mut RequestLog,
 ) -> std::result::Result<Response, ApiError> {
-    // Only /health answers without a key, so unknown paths and methods reveal
-    // nothing about the API surface to anonymous callers.
-    let caller = if matches!(route, Route::Health) {
+    let caller = if route.access() == Access::Public {
         None
     } else {
         let caller = authenticate(req, env, route.access()).await?;
@@ -220,7 +211,6 @@ async fn handle(
     if !route.methods().contains(&req.inner().method().as_str()) {
         return Err(ApiError::METHOD_NOT_ALLOWED);
     }
-    // Only routed requests spend the key's request budget.
     if let Some(caller) = &caller {
         rate_limit(env, caller.rate_key()).await?;
         match route {
@@ -278,7 +268,6 @@ async fn handle(
         let caller = caller.ok_or(ApiError::INTERNAL)?;
         return match_batch::respond(req, env, ctx, &url, &caller.hash, log).await;
     }
-    // Direct transfers share the account-wide cap with job transfers.
     if let Route::TrackDownload(id) = route {
         let slot = jobs::TransferSlot::acquire(env).await?;
         return download::route(env, id, &url, log, slot).await;
@@ -286,13 +275,12 @@ async fn handle(
     if let Route::TrackFile(id) = route {
         let slot = jobs::TransferSlot::acquire(env).await?;
         let started = now_ms();
-        let result = track_file::route(env, id, &url, &log.request_id).await;
+        let result = track_file::route(env, id, &url, &log.request_id, &slot).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         slot.release().await;
         return result;
     }
     let mut request = route.catalog_request(&url)?;
-    // An unknown release category is rejected before the paced upstream release call.
     if let (Route::ArtistReleases(id), CatalogRequest::Upstream(call, _)) = (route, &mut request) {
         if let Some(value) = call.args.get("release_type").cloned() {
             let kind = release_types::resolve(env, ctx, &url, id, &value).await?;
@@ -300,7 +288,6 @@ async fn handle(
         }
     }
     if route.access() == Access::Owner {
-        // Owner account data never enters the catalog cache.
         let CatalogRequest::Upstream(call, _) = request else {
             return Err(ApiError::INTERNAL);
         };
@@ -350,7 +337,6 @@ async fn authenticate(
         if !registry::is_minted_owner(key) {
             return Err(denial(access));
         }
-        // Bound lookups for keys that could have been minted by the registry.
         let ip = req
             .headers()
             .get("CF-Connecting-IP")
@@ -405,7 +391,7 @@ fn configured_grant(
 
 fn denial(access: Access) -> ApiError {
     match access {
-        Access::AnyKey | Access::Catalog => ApiError::UNAUTHORIZED,
+        Access::Public | Access::AnyKey | Access::Catalog => ApiError::UNAUTHORIZED,
         Access::Owner | Access::Download => ApiError::FORBIDDEN,
     }
 }
@@ -422,8 +408,6 @@ fn bearer(header: Option<&str>, access: Access) -> std::result::Result<&str, Api
     Ok(key)
 }
 
-/// Checks an `Authorization` header against the owner key, service keys in `policies` and the
-/// read-only `readers` list (JSON array or comma/newline separated), then the route's access.
 #[cfg(test)]
 fn authorize(
     header: Option<&str>,
@@ -451,7 +435,6 @@ fn authorize(
     })
 }
 
-/// Label the credential with SHA-256 `hash` holds for `access`, or a denial.
 fn grant(
     hash: &[u8; 32],
     owner: &str,
@@ -493,8 +476,6 @@ fn reader_hashes(readers: &str) -> std::result::Result<Vec<[u8; 32]>, ApiError> 
         .collect())
 }
 
-/// Whether the credential that created a job (its label and hex SHA-256) still holds
-/// download access. Pending callbacks are checked again before each delivery.
 pub(crate) async fn credential_active(
     env: &Env,
     label: &str,
@@ -510,7 +491,7 @@ pub(crate) async fn credential_active(
     let role = match configured.as_deref() {
         Some(held) if held == label && owner => Some(Role::Owner),
         Some(held) if held == label => Some(Role::Scoped),
-        _ if owner => None, // A minted owner key has no matching deployment secret.
+        _ if owner => None,
         _ => return Ok(false),
     };
     let needed = if owner { Role::Owner } else { Role::Scoped };
@@ -579,7 +560,6 @@ async fn upstream_body(env: &Env, call: &Call) -> std::result::Result<String, Ap
         .body()
 }
 
-/// Recover a rejected app ID once. Only shared catalog reads use the live policy.
 async fn catalog_with_app(
     env: &Env,
     call: &Call,
@@ -596,8 +576,6 @@ async fn catalog_with_app(
     }
 }
 
-/// Owner account views use the kept-alive session, replay once on a rejected
-/// token and recover rejected app credentials like the shared catalog path.
 async fn owner_catalog(
     env: &Env,
     call: &Call,
@@ -710,12 +688,10 @@ async fn send_upstream(request: Request) -> std::result::Result<Response, ApiErr
         .map_err(|_| ApiError::UPSTREAM)
 }
 
-/// Reports the key exchange this Worker's outbound fetch negotiates (release PQC check).
 async fn tls_trace() -> std::result::Result<catalog_core::tls_trace::TlsTrace, ApiError> {
     use futures_util::StreamExt;
     const MAX_TRACE_BYTES: usize = 4096;
     let url = Url::parse(catalog_core::tls_trace::TRACE_URL).map_err(|_| ApiError::INTERNAL)?;
-    // Manual redirects: a 3xx is a failure, never another host's trace.
     let mut response = fetch_upstream(&url, Headers::new()).await?;
     if response.status_code() != 200 {
         return Err(ApiError::UPSTREAM);
@@ -752,10 +728,7 @@ fn request_id(req: &Request) -> String {
     }) {
         return ray;
     }
-    random_id().unwrap_or_else(|_| {
-        // Correlation only. The cryptographic ID generator can fail separately.
-        format!("{:x}-{:x}", now_ms(), js_sys::Math::random().to_bits())
-    })
+    random_id().unwrap_or_else(|_| format!("{:x}-{:x}", now_ms(), js_sys::Math::random().to_bits()))
 }
 
 #[cfg(test)]
@@ -880,6 +853,101 @@ mod tests {
         }
     }
 
+    #[test]
+    fn request_path_rules_hold_in_source() {
+        let lib = include_str!("lib.rs");
+        let (jobs, session) = (include_str!("jobs/mod.rs"), include_str!("session.rs"));
+        let playlist = include_str!("jobs/playlist.rs");
+        let rules = [
+            (
+                lib,
+                "async fn fetch(",
+                &[
+                    "Ok(response) if (400..600).contains(&response.status_code())",
+                    "render_error(ApiError::INTERNAL)",
+                ][..],
+                "only ApiError carries public failure codes",
+            ),
+            (
+                lib,
+                "async fn handle(",
+                &[
+                    "let caller = if route.access() == Access::Public {",
+                    "authenticate(req, env, route.access())",
+                    "ApiError::NOT_FOUND",
+                    "ApiError::METHOD_NOT_ALLOWED",
+                ][..],
+                "only /health answers without a key, so unknown paths and methods reveal nothing",
+            ),
+            (
+                lib,
+                "async fn handle(",
+                &[
+                    "ApiError::METHOD_NOT_ALLOWED",
+                    "rate_limit(env, caller.rate_key())",
+                ][..],
+                "only routed requests spend the key's request budget",
+            ),
+            (
+                lib,
+                "async fn handle(",
+                &["release_types::resolve(", "catalog_cache::respond("][..],
+                "an unknown release category is rejected before the paced upstream release call",
+            ),
+            (
+                lib,
+                "async fn authenticate(",
+                &[
+                    "registry::is_minted_owner(key)",
+                    "rate_limit(env, format!(\"credential-probe:{ip}\"))",
+                    "registry::check(",
+                ][..],
+                "bound lookups for keys that could have been minted by the registry",
+            ),
+            (
+                lib,
+                "fn upstream_request(",
+                &["RequestRedirect::Manual"][..],
+                "manual redirects: a 3xx is a failure, never another host's trace",
+            ),
+            (
+                jobs,
+                "pub(crate) async fn bounded_body(",
+                &["declared_length(", ".bytes()"][..],
+                "refuse oversized or unsized bodies before buffering anything",
+            ),
+            (
+                playlist,
+                "pub(super) async fn load(",
+                &["owner_catalog(env, &call, request_id)"][..],
+                "the owner session can read private playlists without using the catalog cache",
+            ),
+            (
+                session,
+                "pub(crate) async fn coordinate(",
+                &[
+                    "source.kv_key != request.key",
+                    "SessionError::Unavailable",
+                    ".kv(\"CREDENTIALS\")",
+                ][..],
+                "a caller from a previous deployment may be using the old secret",
+            ),
+        ];
+        for (source, function, markers, rule) in rules {
+            let mut rest = source
+                .split(&format!("\n{function}"))
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .unwrap_or_else(|| panic!("{function} not found"));
+            for marker in markers {
+                let at = rest
+                    .find(marker)
+                    .unwrap_or_else(|| panic!("{rule}: {function} lost or reordered {marker}"));
+                rest = &rest[at + marker.len()..];
+            }
+        }
+    }
+
     fn hex_sha(key: &str) -> String {
         catalog_core::jobs::hex(&Sha256::digest(key.as_bytes()))
     }
@@ -930,7 +998,6 @@ mod tests {
         assert_eq!(route.methods(), ["GET"]);
         let key = Some("Bearer service-key");
         let revoked = policies(true);
-        // A legacy reader entry must not re-enable a revoked service key.
         let Err(error) = authorize(key, "owner-key", "service-key", &revoked, route.access())
         else {
             panic!("revoked credential passed the self-usage auth gate");

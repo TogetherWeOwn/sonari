@@ -1,6 +1,3 @@
-// Workflow safety rules, checked on every pull request (node --test, no dependencies).
-// Generic form of the template repo's workflow-credentials.test.cjs: a reviewer
-// cannot reliably spot these mistakes in YAML, so a test does it.
 const assert = require("node:assert/strict");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
@@ -9,7 +6,6 @@ const { test } = require("node:test");
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
   .filter((f) => /\.ya?ml$/.test(f))
-  // Comment lines are dropped so prose such as "reach secrets." is not read as code.
   .map((f) => ({
     file: f,
     text: readFileSync(join(dir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
@@ -75,9 +71,79 @@ for (const { file, text } of workflows) {
         /ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)/,
         "pull_request_target runs with secrets; checking out the PR head runs untrusted code with them",
       );
+      assert.doesNotMatch(
+        text,
+        /\bgit\b[^\n]*\s(?:checkout|switch|restore|reset|worktree)\b|["'](?:checkout|switch|restore|reset|worktree)["']/,
+        "pull_request_target may fetch PR commits only as data; checking them out runs their scripts",
+      );
     });
   }
 }
+
+const workflow = (name) => workflows.find(({ file }) => file === name).text;
+
+test("a pull_request job that reads secrets runs only the default branch's code", () => {
+  for (const { file, text } of workflows) {
+    if (!/^ {2}pull_request:/m.test(text)) continue;
+    for (const [name, block] of Object.entries(jobs(text))) {
+      if (!/secrets\./.test(block)) continue;
+      assert.ok(!runsProjectCode(block), `${file} ${name} reads secrets and builds the pull request`);
+      for (const step of steps(block).filter((step) => /uses: actions\/checkout@/.test(step))) {
+        assert.match(
+          step,
+          /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/,
+          `${file} ${name} reads secrets and checks out the pull request`,
+        );
+      }
+    }
+  }
+});
+
+test("production deploys only from main, one run at a time, never cancelled", () => {
+  const deploying = workflows.filter(
+    ({ text }) => /^ {6}name: production$|deploy-worker\.py production/m.test(text),
+  );
+  assert.deepEqual(
+    deploying.map(({ file }) => file),
+    ["deploy-production.yml"],
+    "another workflow deploys production",
+  );
+  const text = workflow("deploy-production.yml");
+  assert.match(
+    text,
+    /^concurrency:\n {2}group: [\w-]+\n {2}cancel-in-progress: false\n/m,
+    "deploys must share one fixed group and never cancel a running deploy",
+  );
+  for (const [name, block] of Object.entries(jobs(text))) {
+    assert.match(header(block), /^ {4}if: .*github\.ref == 'refs\/heads\/main'/m, `${name} deploys any ref`);
+  }
+});
+
+test("the production deploy checks the key-policy pin before the upload and reads it back after", () => {
+  const text = workflow("deploy-production.yml");
+  const at = [
+    "release_key_policies.py preflight",
+    "deploy-worker.py production",
+    "release_key_policies.py readback",
+  ].map((command) => text.indexOf(command));
+  assert.ok(at[0] >= 0 && at[0] < at[1] && at[1] < at[2], `key-policy checks out of order: ${at}`);
+});
+
+test("ci.yml: Check needs every other job, so no gate can fail without blocking a merge", () => {
+  const { check, ...others } = jobs(workflow("ci.yml"));
+  const needs = /^ {4}needs:\s*\[([^\]]*)\]/m.exec(check)[1].split(",").map((name) => name.trim());
+  assert.deepEqual(needs.filter(Boolean).sort(), Object.keys(others).sort(), "Check does not need every job");
+});
+
+test("test sites are swept every day", () => {
+  const text = workflow("test-site-sweep.yml");
+  assert.match(text, /^ {4}- cron: "[\d,]+ [\d,]+ \* \* \*"$/m, "the sweep has no daily schedule");
+  const apply = steps(jobs(text).sweep).filter((step) => /test_site_sweep\.py .*--apply/.test(step));
+  assert.ok(
+    apply.length > 0 && apply.every((step) => /if: github\.event_name == 'schedule'/.test(step)),
+    "the scheduled sweep does not apply",
+  );
+});
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
   for (const { file, text } of workflows) {

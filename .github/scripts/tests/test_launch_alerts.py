@@ -1,3 +1,4 @@
+import ast
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -50,6 +51,17 @@ class LaunchAlertTest(unittest.TestCase):
             "oldest_queued_seconds": "invalid_oldest_timestamp",
             "per_key_429": "no_request_logs_with_edge_traffic",
         })
+
+    def test_unavailable_reasons_are_fixed_codes(self):
+        tree = ast.parse(Path(check.__file__).read_text())
+        calls = [node for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Unavailable"]
+        self.assertTrue(calls)
+        for call in calls:
+            reason = call.args[0] if len(call.args) == 1 and not call.keywords else None
+            with self.subTest(line=call.lineno):
+                self.assertIsInstance(reason, ast.Constant, "a reason must be a literal code")
+                self.assertRegex(str(reason.value), r"^[a-z][a-z0-9_]*$")
 
     def test_log_query_uses_numeric_429_and_label_only(self):
         response = {"result": {

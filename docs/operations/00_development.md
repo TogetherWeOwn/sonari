@@ -13,29 +13,17 @@ make setup
 
 ## Checks
 
-CI runs the same commands (`.github/workflows/ci.yml`):
-
-| Command | What it checks |
-| --- | --- |
-| `make fmt-check` | `cargo fmt --all --check` |
-| `make lint` | Clippy on the whole workspace with `-D warnings` |
-| `make typecheck` / `make test` | `cargo check` / `cargo test` on the workspace |
-| `make deny` | advisories, bans, licenses and sources (`deny.toml`) |
-| `cargo build -p catalog-api-worker --release --target wasm32-unknown-unknown --locked` | the Worker builds for wasm32 |
-| `python3 -m unittest discover -s .github/scripts/tests` | the deploy and test-site scripts |
-| `node --test .github/scripts/tests/test_job_contract_receiver.mjs` | the job callback receiver |
-| `python3 .github/scripts/pqc_check.py static` | the Worker ships no TLS client of its own |
-| `python3 .github/scripts/tag_conformance.py` | streamed audio tags read back in standard readers (needs `ffmpeg`, `flac` and `python3-mutagen`) |
+CI runs the checks in `.github/workflows/ci.yml`. Its `run:` steps work locally too, and `make check` runs the Rust ones.
 
 Do not use `--all-features`: the `load-fixtures` feature swaps the Worker's outbound calls for fixtures and exists only for the [fixture load test](./09_load-test.md).
 
 ## Running the Worker locally
 
-Put local settings in `workers/api/.dev.vars` (ignored by git; see `.env.example` for the names), then `cd workers/api && npx --yes wrangler@4.170.0 dev`. Package the release build with `worker-build --release . -- --locked` in `workers/api`; the release workflow deploys that package.
+Put local settings in `workers/api/.dev.vars` (ignored by git; see `.env.example` for the names), then `cd workers/api && npx --yes wrangler@4.170.0 dev`. Package the release build with `worker-build --release . -- --locked` in `workers/api`; `deploy-production.yml` packages and deploys it on every merge to `main`.
 
 ## Test sites
 
-To try a change against Cloudflare before merging, label the pull request `preview`. `deploy-preview.yml` builds the PR head without secrets, then deploys it with the deploy scripts from `main` to a disposable site keyed `pr<number>` and redeploys it on every push. The run reports the site URL, deployed commit and smoke results. Use the test-site owner key for requests. Each site permits one queued job transfer at a time, plus one for a live job; sites share the upstream account, so transfers can overlap across sites.
+To try a change against Cloudflare before merging, label the pull request `preview`. `deploy-preview.yml` builds the PR head without secrets, then deploys it with the deploy scripts from `main` to a disposable site keyed `pr<number>` and redeploys it on every push. The run reports the site URL, deployed commit and smoke results. Use the test-site owner key for requests. Each site permits one queued job transfer at a time, plus the slots reserved for live tracks. Sites share the upstream account, so transfers can overlap across sites.
 
 Run the job contract against a fresh site dedicated to the check with `python3 .github/scripts/deploy-worker.py test-site-contract <key>`. Supply the same `TEST_SITE_SHA`, `WORKERS_DEV_SUBDOMAIN`, `OWNER_API_KEY`, and Cloudflare account and token as the site deploy. The check installs and revokes its own service key and prints request IDs.
 

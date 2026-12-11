@@ -1,5 +1,3 @@
-//! One pacing clock for upstream catalog and file requests across the Worker's keys and isolates.
-
 use std::time::Duration;
 
 use catalog_core::jobs::MAX_RETRY_AFTER_SECONDS;
@@ -26,7 +24,6 @@ fn concurrency(value: Option<&str>) -> u32 {
         .clamp(1, 2)
 }
 
-/// Update the ledger's persisted pacing clock. A rejected permit leaves the clock unchanged.
 pub(crate) fn pace(next: &mut u64, now: u64, cooldown: Option<u32>) -> u64 {
     if let Some(seconds) = cooldown {
         *next = (*next).max(now + u64::from(seconds.min(MAX_RETRY_AFTER_SECONDS)) * 1_000);
@@ -40,8 +37,6 @@ pub(crate) fn pace(next: &mut u64, now: u64, cooldown: Option<u32>) -> u64 {
 }
 
 pub(crate) async fn permit(env: &Env) -> Result<(), ApiError> {
-    // No upstream service to protect in the fixture Worker. Keep job transfer
-    // pacing active so consumer backpressure is still exercised.
     if cfg!(feature = "load-fixtures") {
         return Ok(());
     }
@@ -58,7 +53,6 @@ pub(crate) async fn permit(env: &Env) -> Result<(), ApiError> {
     }
 }
 
-/// Share a cooldown as soon as the upstream response headers arrive. Callers own their retries.
 pub(crate) async fn observe(env: &Env, response: &Response) -> Result<(), ApiError> {
     let error = match response.status_code() {
         429 => ApiError::UPSTREAM_RATE_LIMITED,
@@ -69,9 +63,11 @@ pub(crate) async fn observe(env: &Env, response: &Response) -> Result<(), ApiErr
     Err(error.with_retry_after(seconds))
 }
 
+pub(crate) const DEFAULT_COOLDOWN_SECONDS: u32 = 5;
+
 pub(crate) async fn record_cooldown(env: &Env, headers: &Headers) -> Result<u64, ApiError> {
     let seconds = retry_hint(headers)
-        .unwrap_or(5)
+        .unwrap_or(DEFAULT_COOLDOWN_SECONDS)
         .clamp(1, MAX_RETRY_AFTER_SECONDS);
     ledger::call::<u64>(
         env,

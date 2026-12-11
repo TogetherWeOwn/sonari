@@ -1,10 +1,5 @@
 name: test-site-sweep
 
-# Owner rule 2026-12-04: parallel test sites live on *.workers.dev only and are
-# swept daily. The inventory includes Workers and their secret names, R2,
-# queues and KV. Sites expire after 24 hours or when their keyed PR is gone. PR sites are
-# deployed by deploy-preview.yml and torn down by preview-cleanup.yml; this sweep is the retry.
-
 on:
   schedule:
     - cron: "17 6 * * *"
@@ -35,7 +30,6 @@ jobs:
     environment:
       name: test-sites
       deployment: false
-    # Secrets go in step env only (workflow policy), so the unit tests never see the Cloudflare token.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,7 +41,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/test_site_sweep.py --project sonari --no-databases
+        run: python3 .github/scripts/test_site_sweep.py --project sonari
       - name: Live self-test
         if: inputs.apply && inputs.selftest
         env:
@@ -62,4 +56,4 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply --no-databases
+        run: python3 .github/scripts/test_site_sweep.py --project sonari --apply

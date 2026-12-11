@@ -1,5 +1,3 @@
-"""Exercise the generic job API against a disposable, credentialed test site."""
-
 from contextlib import closing
 from datetime import datetime
 import hmac
@@ -10,7 +8,6 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 
-# Small, known catalog fixtures. Write both jobs at CD quality to bound transfer size.
 ISRC = "USQX91300101"
 UPC = "0724389721157"
 RID = re.compile(r"[A-Za-z0-9-]{1,128}")
@@ -44,7 +41,6 @@ def read_json(response):
 
 
 def flac_comments(response):
-    """Read only the metadata needed to prove a tagged FLAC is actually served."""
     require(response.read(4) == b"fLaC", "file did not start with a FLAC header")
     remaining = 8 * MAX_BODY
     while remaining >= 4:
@@ -128,7 +124,6 @@ class Client:
                 body = self.check_error(label, response, method, error, rid)
                 return body, rid
         except (OSError, HTTPException, ValueError):
-            # Never include response bodies, signed paths, headers, or socket exceptions.
             raise ContractError(f"{label} request failed") from None
 
     def check_error(self, label, response, method, expected, rid):
@@ -246,7 +241,6 @@ def start(api, key, payload, *, send_headers=None):
 
 
 def check_progress(track, rid):
-    """Every polled track carries a stage and byte counters that fit its status."""
     track = obj(track)
     status = track.get("status")
     stage, done, total = (track.get(name, "missing") for name in ("stage", "bytes_done", "bytes_total"))
@@ -327,7 +321,6 @@ def signed_file(api, key, owner, job):
             and type(item.get("bytes")) is int and item["bytes"] > 0 and isinstance(item.get("url"), str),
             "file listing did not describe the completed FLAC")
     path = f"/v1/jobs/{job_id}/files/{name}"
-    # Reject unexpected origins, paths, or credentials in the URL, without logging its value.
     try:
         link = urlsplit(item["url"])
         query = parse_qs(link.query, strict_parsing=True, max_num_fields=2)
@@ -346,7 +339,6 @@ def signed_file(api, key, owner, job):
                 expect_headers={"Content-Range": f"bytes */{item['bytes']}", "Accept-Ranges": "bytes"})
     api.request("another download key", live_path, owner, (403,), error="link_invalid_or_expired")
     api.request("anonymous file link", live_path, None, (403,), error="forbidden")
-    # Sign the past timestamp with the same MAC as a genuine link to isolate expiry from tampering.
     expired = int(time.time()) - 60
     query = urlencode({"expires": expired, "signature": link_signature(key, job_id, name, expired)})
     api.request("expired signed link", f"{path}?{query}", key, (403,), error="link_invalid_or_expired")
@@ -504,8 +496,6 @@ def verify_job_list(api, owner, key, album, cancelled_id, track):
 
 
 def read_live(api, key, job_id, *, byte_range=None, limit=1024):
-    """Read the start of GET /v1/jobs/{id}/live. Returns the response, its first bytes and the
-    seconds until the first body byte. A response with no body byte is not a success."""
     headers = {"Authorization": f"Bearer {key}", "User-Agent": "catalog-job-contract/1.0"}
     if byte_range:
         headers["Range"] = f"bytes={byte_range}"
@@ -527,7 +517,6 @@ def read_live(api, key, job_id, *, byte_range=None, limit=1024):
 
 
 def live_total(response, status, byte_range_start=0):
-    """The total size a live response promises, from Content-Range or Content-Length."""
     if status == 206:
         match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.getheader("Content-Range") or "")
         require(match and int(match[1]) == byte_range_start and int(match[2]) < int(match[3]),
@@ -538,7 +527,6 @@ def live_total(response, status, byte_range_start=0):
 
 
 def verify_live_job(api, owner, key, rehearsal, receipt_key, album):
-    """A live job streams its track while the one transfer runs, with a stable total size."""
     listing, _ = api.request("album tracks for the live job", f"/v1/albums/{album['album']['id']}",
                              key, (200,))
     items = [item for item in obj(listing.get("tracks")).get("items", []) if isinstance(item, dict)
@@ -568,7 +556,6 @@ def verify_live_job(api, owner, key, rehearsal, receipt_key, album):
             and response.getheader("Content-Type") == "audio/mpeg"
             and int(response.getheader("Content-Length") or 0) == total
             and len(first) == 65536, "live response headers or body were wrong")
-    # A seek inside the pieces that already exist, and one past the end.
     seek = min(total - 4096, 2 * 1024 * 1024)
     response, status, middle, _, rid = read_live(api, key, job_id, byte_range=f"{seek}-", limit=4096)
     print(f"live seek HTTP {status} rid={rid}", flush=True)
@@ -618,7 +605,6 @@ def run(api, owner, key, receiver, receipt_key, revoke, rehearsal):
     album_request = {"type": "album", "id": album["album"]["id"], "quality": 6,
                      "callback_url": f"{rehearsal.base}/callback"}
     cancelled_id = cancel_album(api, owner, key, album_request)
-    # The replacement is admitted before waiting for R2 cleanup or the callback.
     replay = {"Idempotency-Key": "contract-album"}
     album_id = start(api, key, album_request, send_headers=replay)
     require(album_id != cancelled_id, "a cancelled job prevented replacement")

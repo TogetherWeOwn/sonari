@@ -1,5 +1,3 @@
-# Pin the compiler so every machine and CI build with the same rustc.
-# The Worker builds for wasm32-unknown-unknown (workers/api, worker-build).
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]

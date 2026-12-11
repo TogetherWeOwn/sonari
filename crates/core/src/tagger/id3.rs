@@ -1,5 +1,3 @@
-//! MP3: drop leading ID3v2 tags and a trailing ID3v1 tag, write one ID3v2.4 tag.
-
 use super::{Field, TagError, Tags};
 
 const ID3V1: usize = 128;
@@ -8,21 +6,15 @@ pub(super) struct Rewriter {
     tag: Option<Vec<u8>>,
     state: State,
     pending: Vec<u8>,
-    /// The last bytes seen, held back in case they are an ID3v1 tag.
     tail: Vec<u8>,
     frames: Frames,
 }
 
-/// Follows MPEG frame lengths through the audio so a trailing `TAG` is only treated as ID3v1
-/// when it starts exactly where the last frame ends.
 #[derive(Default)]
 struct Frames {
-    /// Audio bytes seen so far.
     position: u64,
-    /// Offset of the next frame header.
     next: u64,
     header: Vec<u8>,
-    /// End of the first frame, once known.
     first_end: Option<u64>,
     walk: Walk,
 }
@@ -31,9 +23,7 @@ struct Frames {
 enum Walk {
     #[default]
     Walking,
-    /// An ID3v1 marker starts at this frame boundary.
     TagAt(u64),
-    /// Lost track (free-format bitrate or junk between frames): leave the tail alone.
     Lost,
 }
 
@@ -70,7 +60,6 @@ impl Frames {
 }
 
 enum State {
-    /// Reading a possible ID3v2 header (10 bytes) at the start of the stream.
     Header,
     Skip(usize),
     Audio,
@@ -87,7 +76,6 @@ impl Rewriter {
         }
     }
 
-    /// True once the first MPEG audio frame has fully arrived.
     pub(super) fn confirmed(&self) -> bool {
         matches!(self.state, State::Audio)
             && self
@@ -170,7 +158,6 @@ impl Rewriter {
     }
 }
 
-/// MPEG audio Layer III frame header: sync, a valid version, bitrate and sample rate.
 pub(super) fn is_layer3_frame(header: &[u8]) -> bool {
     let [first, second, third, fourth, ..] = header else {
         return false;
@@ -184,7 +171,6 @@ pub(super) fn is_layer3_frame(header: &[u8]) -> bool {
         && fourth & 0x03 != 0x02
 }
 
-/// Bytes in the Layer III frame starting with `header`; `None` for free format or junk.
 fn frame_length(header: &[u8]) -> Option<u64> {
     if !is_layer3_frame(header) {
         return None;
@@ -205,7 +191,6 @@ fn frame_length(header: &[u8]) -> Option<u64> {
     (kbps > 0).then(|| factor * kbps / sample_rate + padding)
 }
 
-/// Total length (header excluded) of the ID3v2 tag whose 10-byte header is `header`.
 fn id3v2_length(header: &[u8]) -> Option<usize> {
     let size = &header[6..10];
     if header[3] == 0xFF || header[4] == 0xFF || size.iter().any(|byte| byte & 0x80 != 0) {

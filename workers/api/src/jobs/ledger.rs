@@ -1,8 +1,3 @@
-//! One Durable Object instance holds every job, the per-key in-flight index, the account-wide
-//! transfer leases, pending callbacks and daily counters. Ledger updates atomically write
-//! the job and shared index. A creation lock covers lookups that await R2 or KV. An alarm
-//! reconciles jobs whose queue messages were lost.
-
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
     Promotion, R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
@@ -25,12 +20,9 @@ const META: &str = "meta";
 pub(super) const JOB_PREFIX: &str = "job:";
 const UPSTREAM_NEXT: &str = "upstream-next";
 const OBJECT: &str = "ledger";
-/// Job records stay readable as long as their R2 objects live.
 pub(crate) const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
-/// Reconciliation cadence while any job or callback is open.
 const ALARM_MS: u64 = 10 * 60 * 1_000;
 
-/// Usage is keyed by the full credential hash. The job cap is keyed by label.
 #[derive(Deserialize, Serialize)]
 pub(crate) struct UsageKey {
     pub label: String,
@@ -87,6 +79,28 @@ pub(crate) struct UsageReport {
     pub snapshots: Vec<UsageSnapshot>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(from = "Option<String>", into = "Option<String>")]
+pub(crate) enum ReadAs {
+    Key(String),
+    Internal,
+}
+
+impl From<Option<String>> for ReadAs {
+    fn from(key: Option<String>) -> Self {
+        key.map_or(Self::Internal, Self::Key)
+    }
+}
+
+impl From<ReadAs> for Option<String> {
+    fn from(read: ReadAs) -> Self {
+        match read {
+            ReadAs::Key(key) => Some(key),
+            ReadAs::Internal => None,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum Command {
@@ -102,14 +116,11 @@ pub(crate) enum Command {
     },
     Get {
         id: String,
-        /// SHA-256 (hex) of the reading credential; `None` for internal reads.
-        key_sha256: Option<String>,
+        key_sha256: ReadAs,
     },
-    /// The live queue lane of an open job.
     Lane {
         id: String,
     },
-    /// A job plus the tracks queued ahead of it on the account-wide transfer queue.
     Status {
         id: String,
         key_sha256: String,
@@ -152,7 +163,6 @@ pub(crate) enum Command {
         id: String,
         track: usize,
         max_concurrency: u32,
-        /// The track is served from retained audio and opens no upstream transfer.
         #[serde(default)]
         copy: bool,
     },
@@ -162,8 +172,6 @@ pub(crate) enum Command {
         token: u64,
         upload: UploadCheckpoint,
     },
-    /// End the transfer lease without completing the track: its copy into the job moves to
-    /// the copy queue.
     Handoff {
         id: String,
         track: usize,
@@ -219,9 +227,7 @@ pub(crate) enum Command {
     },
     KeyRequest {
         hash: String,
-        /// When the Worker accepted the request, before any background dispatch.
         at_ms: u64,
-        /// When nonempty, read these credentials in the same command that counts the request.
         read: Vec<UsageKey>,
         #[serde(default)]
         traffic: Traffic,
@@ -230,19 +236,15 @@ pub(crate) enum Command {
         keys: Vec<UsageKey>,
         days: Vec<String>,
     },
-    /// Take an account-wide transfer slot for a direct download.
     Slot {
         max_concurrency: u32,
     },
-    /// Free a direct download slot.
     Release {
         token: u64,
     },
     Report {
         day: String,
     },
-    /// Record the retained-audio bytes the inventory found on `day`, and return the bytes
-    /// recorded for `previous_day`. A repeat for the same day replaces the record.
     RetainedSnapshot {
         day: String,
         previous_day: String,
@@ -256,7 +258,6 @@ pub(crate) enum Command {
 pub(super) enum Created {
     New,
     Existing(Box<Job>),
-    /// An open job of the caller became live; its pending tracks need a live message.
     Promoted(Box<Job>),
     Busy,
     Conflict,
@@ -283,13 +284,10 @@ pub(crate) struct Retried {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Acquired {
-    /// Present when this delivery holds the slot.
     pub token: Option<u64>,
     pub skip: bool,
     #[serde(default)]
     pub recover_only: bool,
-    /// This copy lease is the first after a transfer handed the track on. The track's upload
-    /// checkpoint names the file to write.
     #[serde(default)]
     pub handed_off: bool,
     pub job: Option<Job>,
@@ -309,10 +307,8 @@ pub(crate) struct Checkpointed {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Claimed {
-    /// Send now with this job snapshot and claim token.
     pub job: Option<Job>,
     pub token: Option<u64>,
-    /// Otherwise look again after this many seconds; `None` means nothing is left to send.
     pub retry_after: Option<u32>,
 }
 
@@ -321,7 +317,6 @@ pub(crate) struct CallbackReply {
     pub retry_after: Option<u32>,
 }
 
-/// Send one command to the ledger object.
 pub(crate) async fn call<T: DeserializeOwned>(
     env: &Env,
     command: &Command,
@@ -329,14 +324,54 @@ pub(crate) async fn call<T: DeserializeOwned>(
     call_at(env, OBJECT, "/command", command).await
 }
 
-/// Pauses before resending a command the ledger could not answer.
+pub(crate) struct Idempotent(Command);
+
+impl Idempotent {
+    pub(crate) fn can_write(job: &Job) -> Self {
+        Self(Command::CanWrite {
+            id: job.id.clone(),
+            retry_started_at: job.retry_started_at,
+        })
+    }
+
+    pub(crate) fn can_write_transfer(id: String, track: usize, token: u64) -> Self {
+        Self(Command::CanWriteTransfer { id, track, token })
+    }
+
+    pub(crate) fn checkpoint(
+        id: String,
+        track: usize,
+        token: u64,
+        upload: UploadCheckpoint,
+    ) -> Self {
+        Self(Command::Checkpoint {
+            id,
+            track,
+            token,
+            upload,
+        })
+    }
+
+    pub(crate) fn checkpoint_transfer(
+        id: String,
+        track: usize,
+        token: u64,
+        transfer: Option<TransferCheckpoint>,
+    ) -> Self {
+        Self(Command::CheckpointTransfer {
+            id,
+            track,
+            token,
+            transfer,
+        })
+    }
+}
+
 const RESEND_DELAYS_MS: [u64; 2] = [250, 1_000];
 
-/// Send a read or a command that stores the same value when repeated. A restarting
-/// ledger gets a moment to come back before the track gives up its attempt.
 pub(crate) async fn call_idempotent<T: DeserializeOwned>(
     env: &Env,
-    command: &Command,
+    Idempotent(command): &Idempotent,
 ) -> std::result::Result<T, ApiError> {
     let mut delays = RESEND_DELAYS_MS.iter();
     loop {
@@ -364,8 +399,8 @@ pub(crate) async fn call_at<T: DeserializeOwned>(
     call_stub(stub, path, command).await
 }
 
-/// [`call_at`] on a new, unnamed ledger object. A new name costs a global uniqueness check of up
-/// to a few hundred milliseconds; a unique id needs none.
+/// A new name costs a global uniqueness check of up to a few hundred milliseconds; a unique id
+/// needs none.
 pub(crate) async fn call_new<T: DeserializeOwned>(
     env: &Env,
     path: &str,
@@ -463,14 +498,14 @@ impl DurableObject for JobLedger {
             } => {
                 let _guard = self.creating.lock().await;
                 Response::from_json(
-                    &dedupe::replay(&storage, &self.env, &key, &key_sha256, &label, now_ms())
-                        .await?,
+                    &dedupe::replay(&storage, &key, &key_sha256, &label, now_ms()).await?,
                 )
             }
             Command::Get { id, key_sha256 } => {
-                let job = load(&storage, &id)
-                    .await?
-                    .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
+                let job = load(&storage, &id).await?.filter(|job| match &key_sha256 {
+                    ReadAs::Key(key) => job.owned_by(key),
+                    ReadAs::Internal => true,
+                });
                 Response::from_json(&job)
             }
             Command::Lane { id } => Response::from_json(&meta(&storage).await?.lane(&id)),
@@ -627,7 +662,6 @@ impl DurableObject for JobLedger {
                         None
                     }
                     Acquire::Later(_) if job.is_live() => {
-                        // A waiting live track holds back the background tracks.
                         storage.put(META, &meta).await?;
                         None
                     }
@@ -660,7 +694,6 @@ impl DurableObject for JobLedger {
                             .get(track)
                             .is_some_and(|task| task.ledger_retries == 0)
                 }) {
-                    // Stand in for a ledger restart on each track's first delivery.
                     return Response::error("Fixture ledger fault", 503);
                 }
                 let saved = update(&storage, &id, false, |meta, job| {
@@ -719,7 +752,6 @@ impl DurableObject for JobLedger {
             } => {
                 add_usage(&storage, usage, key_traffic, now).await?;
                 let notify = update(&storage, &id, false, |meta, job| {
-                    // A late completion may refer to a cancelled job's old output prefix.
                     job.retry_started_at == retry_started_at
                         && meta.complete_assets(job, results, now)
                 })
@@ -887,7 +919,6 @@ impl DurableObject for JobLedger {
         }
     }
 
-    /// Resend work lost to dropped or never-sent queue messages, and fail jobs that stalled.
     async fn alarm(&self) -> Result<Response> {
         let storage = self.state.storage();
         if !start::run(&self.env, &storage).await? {
@@ -907,13 +938,16 @@ impl JobLedger {
     ) -> Result<Created> {
         if let Some(key) = &replay {
             if let Some(existing) =
-                dedupe::replay(storage, &self.env, key, &job.key_sha256, &job.key, now_ms()).await?
+                dedupe::replay(storage, key, &job.key_sha256, &job.key, now_ms()).await?
             {
                 return Ok(existing);
             }
         }
-        let existing = dedupe::equivalent(storage, &self.env, &job).await?;
+        let mut usage = R2Usage::default();
+        let existing = dedupe::equivalent(storage, &self.env, &job, &mut usage).await;
         let now = now_ms();
+        add_usage(storage, usage, None, now).await?;
+        let existing = existing?;
         if let Some(mut existing) = existing {
             let promote = job.is_live() && !existing.is_live() && !existing.is_terminal();
             let mut promoted_meta = None;
@@ -924,7 +958,7 @@ impl JobLedger {
                 }
                 promoted_meta = Some(meta);
             }
-            let mut record = replay.as_ref().map(|key| key.record(&mut existing, now));
+            let record = replay.as_ref().map(|key| key.record(&mut existing, now));
             if promote || record.is_some() {
                 let batch = job_batch(&existing)?;
                 if let Some(meta) = &promoted_meta {
@@ -934,9 +968,6 @@ impl JobLedger {
                     batch_entry(&batch, &key.storage_key, record)?;
                 }
                 storage.put_multiple_raw(batch).await?;
-            }
-            if let Some((key, record)) = replay.as_ref().zip(record.as_mut()) {
-                record.mirror(storage, &self.env, key, false).await?;
             }
             return Ok(if promote {
                 Created::Promoted(Box::new(existing))
@@ -949,12 +980,11 @@ impl JobLedger {
             storage.put(META, &meta).await?;
             return Ok(Created::Busy);
         }
-        // Arm recovery before committing either the job or its replay record.
         arm(storage, now).await?;
         let usage_key = key_usage_key(&utc_day(now), &job.key_sha256);
         let mut counts = key_counts(storage, &usage_key).await?;
         counts.jobs_today += 1;
-        let mut record = replay.as_ref().map(|key| key.record(&mut job, now));
+        let record = replay.as_ref().map(|key| key.record(&mut job, now));
         let batch = job_batch(&job)?;
         batch_entry(&batch, META, &meta)?;
         batch_entry(&batch, &usage_key, &counts)?;
@@ -962,9 +992,6 @@ impl JobLedger {
             batch_entry(&batch, &key.storage_key, record)?;
         }
         storage.put_multiple_raw(batch).await?;
-        if let Some((key, record)) = replay.as_ref().zip(record.as_mut()) {
-            record.mirror(storage, &self.env, key, false).await?;
-        }
         Ok(Created::New)
     }
 
@@ -1029,7 +1056,6 @@ impl JobLedger {
     }
 }
 
-/// Load a job and the shared index, apply one state change and store both atomically.
 async fn update<T>(
     storage: &Storage,
     id: &str,
@@ -1053,8 +1079,6 @@ async fn meta(storage: &Storage) -> Result<Meta> {
     Ok(storage.get(META).await?.unwrap_or_default())
 }
 
-/// Open tracks of earlier-admitted jobs, which the queue serves first. Only a job that is
-/// still waiting for its next transfer reads the other jobs.
 async fn tracks_ahead(storage: &Storage, job: &Job, now: u64) -> Result<usize> {
     if job.open_tracks() == 0 || job.count(TaskState::Running) > 0 {
         return Ok(0);
@@ -1072,7 +1096,6 @@ pub(super) async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
     storage.get(&job_key(id)).await
 }
 
-/// Count the first terminal transition on its UTC day, atomically with the job.
 async fn save_transition(
     storage: &Storage,
     job: &Job,
@@ -1097,7 +1120,6 @@ async fn save_transition(
     save(storage, job, meta, count).await
 }
 
-/// Write a job, the shared index and any daily count in one batch.
 async fn save(
     storage: &Storage,
     job: &Job,
@@ -1127,8 +1149,6 @@ fn batch_entry(batch: &js_sys::Object, key: &str, value: &impl Serialize) -> Res
     Ok(())
 }
 
-/// Make sure a reconciliation alarm is due within one cadence. A missing alarm, or one set
-/// later than that, is (re)scheduled.
 async fn arm(storage: &Storage, now: u64) -> Result<()> {
     let due = storage.get_alarm().await?;
     if needs_alarm(due, now) {
@@ -1171,12 +1191,11 @@ async fn add_usage(
     Ok(())
 }
 
-/// Drop job records and day counters past retention.
 async fn prune(storage: &Storage, now: u64) -> Result<()> {
     let cutoff = now.saturating_sub(RETENTION_MS);
     for key in keys(storage, JOB_PREFIX).await? {
         let job: Option<Job> = storage.get(&key).await?;
-        if job.is_none_or(|job| job.started_at() < cutoff && job.replay_until.unwrap_or(0) <= now) {
+        if job.is_none_or(|job| job.prunable(cutoff, now)) {
             storage.delete(&key).await?;
         }
     }
@@ -1255,8 +1274,192 @@ mod tests {
         assert!(needs_alarm(None, now));
         assert!(!needs_alarm(Some(1_000_000 + 60_000), now));
         assert!(!needs_alarm(Some(1_000_000 + ALARM_MS as i64), now));
-        // An absolute deadline mistakenly used as an offset lands decades out.
         assert!(needs_alarm(Some(2 * 1_000_000 + ALARM_MS as i64), now));
         assert_eq!(ALARM_DELAY.as_millis(), u128::from(ALARM_MS));
+    }
+
+    #[test]
+    fn job_reads_keep_the_wire_shape_of_the_previous_release() {
+        let read = |key_sha256| {
+            serde_json::to_value(Command::Get {
+                id: "job".into(),
+                key_sha256,
+            })
+            .unwrap()
+        };
+        let by_key = json!({"op": "get", "id": "job", "key_sha256": "hash"});
+        let internal = json!({"op": "get", "id": "job", "key_sha256": null});
+        let mixed = "the other release parses this read during a deploy or rollback";
+        assert_eq!(read(ReadAs::Key("hash".into())), by_key, "{mixed}");
+        assert_eq!(read(ReadAs::Internal), internal, "{mixed}");
+        let parsed = |value| match serde_json::from_value(value) {
+            Ok(Command::Get { key_sha256, .. }) => Option::<String>::from(key_sha256),
+            _ => panic!("{mixed}"),
+        };
+        assert_eq!(parsed(by_key), Some("hash".into()));
+        assert_eq!(parsed(internal), None);
+    }
+
+    #[test]
+    fn only_queue_work_and_the_canary_read_a_job_without_a_key() {
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let allowed = ["jobs/consumer.rs", "jobs/ledger.rs", "canary.rs"]
+                    .iter()
+                    .any(|file| path.ends_with(file));
+                let source = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    allowed || !source.contains(concat!("ReadAs::", "Internal")),
+                    "{}: a read for a caller must name the caller's key, so the ledger checks it owns the job",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    fn body<'a>(source: &'a str, header: &str) -> &'a str {
+        let start = source
+            .find(header)
+            .unwrap_or_else(|| panic!("no `{header}`"));
+        let line = source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let close = format!("\n{}}}", &source[line..start]);
+        let end = source[start..]
+            .find(&close)
+            .unwrap_or_else(|| panic!("no end to `{header}`"));
+        &source[start..start + end]
+    }
+
+    #[test]
+    fn each_durable_step_runs_before_the_step_that_relies_on_it() {
+        let rules = [
+            (
+                "the upload checkpoint commits before the track object becomes visible in R2",
+                include_str!("audio.rs"),
+                "pub(super) async fn store_track(",
+                "Idempotent::checkpoint(",
+                "copy_track(",
+            ),
+            (
+                "the copy is queued before the transfer lease ends",
+                include_str!("audio.rs"),
+                "async fn hand_off_copy(",
+                "send_to_copies(",
+                "Command::Handoff",
+            ),
+            (
+                "recovery is armed before a new job or its replay record commits",
+                include_str!("ledger.rs"),
+                "async fn create_job(",
+                "arm(storage, now)",
+                "job_batch(&job)",
+            ),
+            (
+                "the check for an existing job's files reaches the daily R2 totals",
+                include_str!("ledger.rs"),
+                "async fn create_job(",
+                "dedupe::equivalent(",
+                "add_usage(storage, usage",
+            ),
+            (
+                "a retired upload's checkpoint is cleared under the current lease before the abort",
+                include_str!("transfer.rs"),
+                "pub async fn open(",
+                "self.save_checkpoint(None)",
+                "upload.abort()",
+            ),
+            (
+                "a lost checkpoint reply never aborts parts: each ETag is kept before it is sent",
+                include_str!("transfer.rs"),
+                "async fn write_part(",
+                "checkpoint.parts.push(",
+                "self.save_checkpoint(",
+            ),
+            (
+                "a resumed finish reads back a possible commit before completing the upload",
+                include_str!("transfer.rs"),
+                "async fn finish(",
+                ".get(&key)",
+                ".complete(",
+            ),
+            (
+                "the generation is recorded before KV publication",
+                include_str!("../refresh.rs"),
+                "pub(crate) async fn publish<",
+                "checkpoint.save(storage)",
+                "self.write_saved(",
+            ),
+            (
+                "a refresh stores its recovery deferral",
+                include_str!("../refresh.rs"),
+                "pub(crate) async fn begin(",
+                "RECOVERY_MS",
+                "self.save(storage)",
+            ),
+            (
+                "the bundle refresh stores its deferral before its upstream outcome is unknown",
+                include_str!("../credentials.rs"),
+                "pub(crate) async fn coordinate(",
+                ".begin(storage)",
+                "fetch_bundle(",
+            ),
+            (
+                "the session refresh stores its deferral before its upstream outcome is unknown",
+                include_str!("../session.rs"),
+                "pub(crate) async fn coordinate(",
+                ".begin(storage)",
+                "login(",
+            ),
+            (
+                "an unreadable batch is retried, never acked",
+                include_str!("consumer.rs"),
+                "pub(crate) async fn consume(",
+                "batch.retry_all",
+                "return;",
+            ),
+        ];
+        for (rule, source, function, first, then) in rules {
+            let body = body(source, function);
+            let at = |step| {
+                body.find(step)
+                    .unwrap_or_else(|| panic!("{rule}: `{step}` is gone from `{function}`"))
+            };
+            assert!(
+                at(first) < at(then),
+                "{rule}: `{first}` must come before `{then}`"
+            );
+        }
+    }
+
+    #[test]
+    fn every_command_that_names_a_credential_checks_it_owns_the_job() {
+        let handler = body(include_str!("ledger.rs"), "async fn fetch(");
+        let arms: Vec<_> = handler
+            .split("\n            Command::")
+            .filter(|arm| {
+                arm.split("=>")
+                    .next()
+                    .is_some_and(|pattern| pattern.contains("key_sha256"))
+            })
+            .collect();
+        assert!(arms.len() >= 7, "the command arms moved: {}", arms.len());
+        for arm in arms {
+            let checked = ["owned_by(", "list::read(", "dedupe::replay("]
+                .iter()
+                .any(|check| arm.contains(check));
+            assert!(
+                checked,
+                "Command::{} reads a job without checking its credential",
+                &arm[..arm.find(' ').unwrap_or(arm.len())]
+            );
+        }
     }
 }

@@ -17,7 +17,6 @@ redact_query_string = true
 enabled = true
 invocation_logs = false
 
-# Keep request logs at full sampling for ID lookup, and sample higher-volume spans.
 [observability.traces]
 enabled = true
 head_sampling_rate = 0.05
@@ -40,8 +39,6 @@ name = "REQUEST_LIMIT"
 namespace_id = "783122401"
 simple = { limit = 60, period = 60 }
 
-# Download jobs. Bucket and queue names are deployment identifiers; the deploy script creates
-# them, applies the lifecycle rules and checks the bucket has no public access.
 [[r2_buckets]]
 binding = "DOWNLOADS"
 bucket_name = "catalog-api-downloads"
@@ -58,8 +55,6 @@ max_retries = 100
 max_concurrency = 1
 dead_letter_queue = "catalog-api-jobs-dead"
 
-# Tracks and cover/booklet downloads enter here first. A track already retained in R2 is
-# copied here without waiting for a transfer; any other track is handed to the queue above.
 [[queues.producers]]
 binding = "JOBS_COPY"
 queue = "catalog-api-jobs-copy"
@@ -72,9 +67,8 @@ max_retries = 100
 max_concurrency = 3
 dead_letter_queue = "catalog-api-jobs-dead"
 
-# Live tracks enter here and skip the copy queue. The ledger gives live tracks two transfer
-# slots and puts each open live job in one of two lanes, one queue each. A queue never runs
-# two consumers fast enough for a live track to wait on the second, so each lane has its own.
+# A queue never runs two consumers fast enough for a live track to wait on the second, so each lane
+# has its own.
 [[queues.producers]]
 binding = "JOBS_LIVE"
 queue = "catalog-api-jobs-live"
@@ -115,7 +109,6 @@ name = "catalog-api-staging"
 workers_dev = true
 routes = []
 
-# Sample every staging trace so one smoke request can verify redaction.
 [env.staging.observability]
 enabled = true
 head_sampling_rate = 1
@@ -190,7 +183,6 @@ dead_letter_queue = "catalog-api-jobs-staging-dead"
 name = "JOB_LEDGER"
 class_name = "JobLedger"
 
-# The deploy script adds the site key and derives bindings from staging.
 [env.test-site]
 name = "ts-sonari"
 workers_dev = true
