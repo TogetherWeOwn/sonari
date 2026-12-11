@@ -228,7 +228,7 @@ impl Transfer<'_> {
         usage: &mut R2Usage,
     ) -> Result<(), SourceError> {
         self.ensure_lease(Phase::PartLease).await?;
-        let number = u16::try_from(checkpoint.parts.len() + 1).map_err(|_| storage_error())?;
+        let number = checkpoint.next_part().ok_or_else(storage_error)?;
         usage.class_a += 1;
         usage.bytes_written += bytes.len() as u64;
         let part = cost::timed(Phase::PartWrite, upload.upload_part(number, bytes))
@@ -309,10 +309,8 @@ impl Transfer<'_> {
                 None => self.resume(&key, &checkpoint)?,
             };
             let parts: Vec<_> = checkpoint
-                .parts
-                .into_iter()
-                .enumerate()
-                .map(|(index, etag)| UploadedPart::new((index + 1) as u16, etag))
+                .numbered_parts()
+                .map(|(number, etag)| UploadedPart::new(number, etag.to_owned()))
                 .collect();
             self.ensure_lease(Phase::MultipartComplete).await?;
             usage.class_a += 1;

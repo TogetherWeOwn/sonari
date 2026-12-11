@@ -195,6 +195,17 @@ impl TransferCheckpoint {
     pub fn offset(&self) -> u64 {
         (self.parts.len() as u64 * super::PART_BYTES as u64).min(self.source.bytes)
     }
+
+    pub fn next_part(&self) -> Option<u16> {
+        u16::try_from(self.parts.len() + 1).ok()
+    }
+
+    pub fn numbered_parts(&self) -> impl Iterator<Item = (u16, &str)> {
+        self.parts
+            .iter()
+            .zip(1..)
+            .map(|(etag, number)| (number, etag.as_str()))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -2311,6 +2322,7 @@ mod tests {
         let next = go(&mut meta, &mut job, 0, now);
         assert_eq!(job.tracks[0].transfer.as_ref(), Some(&checkpoint));
         assert_eq!(checkpoint.offset(), part_bytes);
+        assert_eq!(checkpoint.next_part(), Some(2));
         assert!(!job.detail().to_string().contains("multipart-id"));
         assert!(!meta.checkpoint_transfer(&mut job, 0, first, None, now));
         assert_eq!(job.tracks[0].transfer.as_ref(), Some(&checkpoint));
@@ -2318,6 +2330,10 @@ mod tests {
         assert!(job.tracks[0].transfer.is_none());
         checkpoint.parts.push("part-two".into());
         assert_eq!(checkpoint.offset(), part_bytes + 32);
+        assert_eq!(
+            checkpoint.numbered_parts().collect::<Vec<_>>(),
+            [(1, "part-one"), (2, "part-two")]
+        );
         assert!(meta.checkpoint_transfer(&mut job, 0, next, Some(checkpoint), now));
         meta.complete(&mut job, 0, next, stored("track.flac"), now);
         assert!(job.tracks[0].transfer.is_none());
