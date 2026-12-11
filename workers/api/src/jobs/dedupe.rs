@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use worker::{Env, Error, Request, Result, Storage};
 
 use super::{can_access_kind, ledger, list};
-use crate::{now_ms, ApiError};
+use crate::ApiError;
 
 const DAY_MS: u64 = 86_400_000;
 pub(super) const PREFIX: &str = "job-replay:";
@@ -67,6 +67,7 @@ pub(super) struct Record {
     id: String,
     body_hash: String,
     pub(super) expires_at: u64,
+    #[serde(default)]
     mirrored: bool,
 }
 
@@ -74,56 +75,17 @@ impl Record {
     fn active(&self, now: u64) -> bool {
         self.expires_at > now
     }
-
-    pub(super) async fn mirror(
-        &mut self,
-        storage: &Storage,
-        env: &Env,
-        key: &ReplayKey,
-        repair: bool,
-    ) -> Result<()> {
-        if self.mirrored {
-            return Ok(());
-        }
-        let expiration = self.expires_at.div_ceil(1_000);
-        // KV rejects TTLs below 60 seconds.
-        if expiration.saturating_sub(now_ms().div_ceil(1_000)) < 60 {
-            return Ok(());
-        }
-        let kv = env.kv("CREDENTIALS")?;
-        let already_written = repair
-            && kv
-                .get(&key.storage_key)
-                .json::<Record>()
-                .await?
-                .is_some_and(|saved| {
-                    saved.id == self.id
-                        && saved.body_hash == self.body_hash
-                        && saved.expires_at == self.expires_at
-                });
-        if !already_written {
-            let value = serde_json::to_string(self)?;
-            kv.put(&key.storage_key, value)?
-                .expiration(expiration)
-                .execute()
-                .await
-                .map_err(|_| Error::RustError("job replay KV write failed".into()))?;
-        }
-        self.mirrored = true;
-        storage.put(&key.storage_key, self).await
-    }
 }
 
 pub(super) async fn replay(
     storage: &Storage,
-    env: &Env,
     key: &ReplayKey,
     key_sha256: &str,
     label: &str,
     now: u64,
 ) -> Result<Option<ledger::Created>> {
     let record: Option<Record> = storage.get(&key.storage_key).await?;
-    let Some(mut record) = record.filter(|record| record.active(now)) else {
+    let Some(record) = record.filter(|record| record.active(now)) else {
         return Ok(None);
     };
     if record.body_hash != key.body_hash {
@@ -133,7 +95,6 @@ pub(super) async fn replay(
         .await?
         .filter(|job| job.owned_by(key_sha256) && can_access_kind(label, job.kind()))
         .ok_or_else(|| Error::RustError("job replay record is unavailable".into()))?;
-    record.mirror(storage, env, key, true).await?;
     Ok(Some(ledger::Created::Existing(Box::new(job))))
 }
 
@@ -304,6 +265,37 @@ mod tests {
         assert_eq!(job.replay_until, Some(10 + DAY_MS));
         assert!(record.active(10 + DAY_MS - 1));
         assert!(!record.active(10 + DAY_MS));
+    }
+
+    #[test]
+    fn replay_records_keep_the_mirrored_field_for_the_previous_release() {
+        let key = ReplayKey::parse("test-replay", "credential-one", b"{}")
+            .unwrap_or_else(|error| panic!("{}", error.code()));
+        let record = key.record(&mut album("10", "0123456789012", &[1]), 10);
+        let stored = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            stored["mirrored"], false,
+            "the previous release cannot read a replay record without `mirrored`"
+        );
+        let next: Record = serde_json::from_value(json!({
+            "id": "job", "body_hash": "hash", "expires_at": 20
+        }))
+        .unwrap();
+        assert!(next.active(19));
+    }
+
+    #[test]
+    fn job_state_has_no_kv_copy() {
+        let jobs = concat!(env!("CARGO_MANIFEST_DIR"), "/src/jobs");
+        for entry in std::fs::read_dir(jobs).unwrap() {
+            let path = entry.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                !source.contains(concat!(".kv", "(")),
+                "{}: job state and replays live in the ledger; a KV copy has no reader",
+                path.display()
+            );
+        }
     }
 
     #[test]

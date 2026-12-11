@@ -476,8 +476,7 @@ impl DurableObject for JobLedger {
             } => {
                 let _guard = self.creating.lock().await;
                 Response::from_json(
-                    &dedupe::replay(&storage, &self.env, &key, &key_sha256, &label, now_ms())
-                        .await?,
+                    &dedupe::replay(&storage, &key, &key_sha256, &label, now_ms()).await?,
                 )
             }
             Command::Get { id, key_sha256 } => {
@@ -916,7 +915,7 @@ impl JobLedger {
     ) -> Result<Created> {
         if let Some(key) = &replay {
             if let Some(existing) =
-                dedupe::replay(storage, &self.env, key, &job.key_sha256, &job.key, now_ms()).await?
+                dedupe::replay(storage, key, &job.key_sha256, &job.key, now_ms()).await?
             {
                 return Ok(existing);
             }
@@ -933,7 +932,7 @@ impl JobLedger {
                 }
                 promoted_meta = Some(meta);
             }
-            let mut record = replay.as_ref().map(|key| key.record(&mut existing, now));
+            let record = replay.as_ref().map(|key| key.record(&mut existing, now));
             if promote || record.is_some() {
                 let batch = job_batch(&existing)?;
                 if let Some(meta) = &promoted_meta {
@@ -943,9 +942,6 @@ impl JobLedger {
                     batch_entry(&batch, &key.storage_key, record)?;
                 }
                 storage.put_multiple_raw(batch).await?;
-            }
-            if let Some((key, record)) = replay.as_ref().zip(record.as_mut()) {
-                record.mirror(storage, &self.env, key, false).await?;
             }
             return Ok(if promote {
                 Created::Promoted(Box::new(existing))
@@ -962,7 +958,7 @@ impl JobLedger {
         let usage_key = key_usage_key(&utc_day(now), &job.key_sha256);
         let mut counts = key_counts(storage, &usage_key).await?;
         counts.jobs_today += 1;
-        let mut record = replay.as_ref().map(|key| key.record(&mut job, now));
+        let record = replay.as_ref().map(|key| key.record(&mut job, now));
         let batch = job_batch(&job)?;
         batch_entry(&batch, META, &meta)?;
         batch_entry(&batch, &usage_key, &counts)?;
@@ -970,9 +966,6 @@ impl JobLedger {
             batch_entry(&batch, &key.storage_key, record)?;
         }
         storage.put_multiple_raw(batch).await?;
-        if let Some((key, record)) = replay.as_ref().zip(record.as_mut()) {
-            record.mirror(storage, &self.env, key, false).await?;
-        }
         Ok(Created::New)
     }
 
