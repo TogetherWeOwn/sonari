@@ -421,11 +421,9 @@ impl Call {
         };
         let mut call = Self::new(endpoint, Resource::Entity(kind), ttl);
         call.id(key, id)?;
+        // An embedded list arrives as one upstream page; let callers walk the rest.
         if let Some(extra) = extra {
             call.arg("extra", extra);
-        }
-        // Playlist tracks, label albums and artist albums arrive as one upstream page; let callers walk the rest.
-        if matches!(kind, Kind::Playlist | Kind::Label | Kind::Artist) {
             call.page(query)?;
         }
         Ok(call)
