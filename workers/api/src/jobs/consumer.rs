@@ -1,6 +1,6 @@
 use catalog_core::jobs::{
-    callback_signature, hex, object_key, track_retry_delay, AssetKind, Job, Outcome, Policies,
-    R2Usage, StoredFile,
+    callback_signature, hex, object_key, track_retry_delay, AssetKind, Job, KeyPolicy, Outcome,
+    Policies, R2Usage, StoredFile,
 };
 use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -667,12 +667,7 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
         Ok(active) => active,
         Err(_) => return Next::Retry(60),
     };
-    let status = match policy
-        .as_ref()
-        .ok()
-        .filter(|_| active)
-        .and_then(|policy| policy.callback_key(&url))
-    {
+    let status = match signing_key(policy.as_ref().ok(), active, &url) {
         None => Some(403),
         Some(signing_key) => {
             let rotated = match crate::keys::registry::callback_keys(env, &job.key).await {
@@ -727,6 +722,10 @@ async fn deliver_callback(env: &Env, id: &str) -> Next {
     }
 }
 
+fn signing_key<'a>(policy: Option<&'a KeyPolicy>, active: bool, url: &str) -> Option<&'a str> {
+    policy.filter(|_| active)?.callback_key(url)
+}
+
 async fn post_callback(
     url: &str,
     (signature, next_signature): (String, Option<String>),
@@ -755,7 +754,9 @@ async fn post_callback(
 
 #[cfg(test)]
 mod tests {
-    use super::{batch_concurrency, Task, COPY_BATCH_CONCURRENCY};
+    use catalog_core::jobs::{Policies, OWNER};
+
+    use super::{batch_concurrency, signing_key, Task, COPY_BATCH_CONCURRENCY};
 
     fn copy(track: usize) -> Task {
         Task::Copy {
@@ -781,6 +782,24 @@ mod tests {
         assert_eq!(batch_concurrency(&[copy(0), track]), 1);
         assert_eq!(batch_concurrency(&[callback, copy(1)]), 1);
         assert_eq!(batch_concurrency(&[]), 1);
+    }
+
+    #[test]
+    fn a_callback_is_signed_only_for_an_allowed_url_while_its_credential_is_active() {
+        let policies = Policies::parse(Some(
+            r#"{"owner": {"callback_urls": ["https://hooks.example/done"],
+                "callback_signing_key": "fake-callback-signing-key-0123456789abcdef"}}"#,
+        ))
+        .unwrap();
+        let policy = policies.policy(OWNER);
+        let url = "https://hooks.example/done";
+        assert!(signing_key(Some(&policy), true, url).is_some());
+        assert_eq!(signing_key(Some(&policy), false, url), None);
+        assert_eq!(
+            signing_key(Some(&policy), true, "https://hooks.example/x"),
+            None
+        );
+        assert_eq!(signing_key(None, true, url), None);
     }
 
     #[test]
