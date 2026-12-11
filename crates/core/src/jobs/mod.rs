@@ -532,6 +532,15 @@ mod tests {
                 Err(CreateError::InvalidTrackIds)
             );
         }
+        let ids = |count: u64| {
+            json!({"type": "album", "id": "a1", "track_ids": (1..=count).collect::<Vec<_>>()})
+                .to_string()
+        };
+        assert!(CreateRequest::parse(ids(MAX_TRACKS as u64).as_bytes()).is_ok());
+        assert_eq!(
+            CreateRequest::parse(ids(MAX_TRACKS as u64 + 1).as_bytes()),
+            Err(CreateError::InvalidTrackIds)
+        );
     }
 
     #[test]
@@ -551,6 +560,22 @@ mod tests {
             assert_eq!(selected.tracks.len(), 1);
             assert_eq!(selected.tracks[0].track_id, "11");
         }
+        let tracks = |count: u64| json!({"tracks": {"total": count, "items": (1..=count).map(|id| json!({"id": id})).collect::<Vec<_>>()}});
+        assert_eq!(
+            plan(JobKind::Album, &tracks(MAX_TRACKS as u64), None)
+                .unwrap()
+                .tracks
+                .len(),
+            MAX_TRACKS
+        );
+        assert_eq!(
+            plan_error(&tracks(MAX_TRACKS as u64 + 1)),
+            PlanError::AlbumTooLarge
+        );
+        assert_eq!(
+            plan(JobKind::Playlist, &tracks(MAX_TRACKS as u64 + 1), None),
+            Err(PlanError::PlaylistTooLarge)
+        );
     }
 
     fn plan_error(value: &Value) -> PlanError {
