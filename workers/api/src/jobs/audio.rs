@@ -112,34 +112,42 @@ fn refresh_due(tags_complete: bool, uploaded_at: u64, now: u64) -> bool {
 
 pub(super) struct Retained(CachedTrack);
 
-/// A copy lease is outside the account transfer cap and the transfer start interval, so it holds
-/// the retained audio it serves and no transfer token: no upstream transfer can start under it.
-pub(super) enum Lease {
-    Copy(u64, Retained),
-    Transfer(TransferToken),
-}
+pub(super) use lease::{Lease, TransferToken};
 
-impl Lease {
-    pub(super) fn new(token: u64, retained: Option<Retained>) -> Self {
-        match retained {
-            Some(retained) => Self::Copy(token, retained),
-            None => Self::Transfer(TransferToken(token)),
+/// Only `Lease::new` makes a `TransferToken`, so the rest of this file cannot start a transfer.
+mod lease {
+    use super::Retained;
+
+    /// A copy lease is outside the account transfer cap and the transfer start interval, so it
+    /// holds the retained audio it serves and no transfer token: no upstream transfer can start
+    /// under it.
+    pub(in crate::jobs) enum Lease {
+        Copy(u64, Retained),
+        Transfer(TransferToken),
+    }
+
+    impl Lease {
+        pub(in crate::jobs) fn new(token: u64, retained: Option<Retained>) -> Self {
+            match retained {
+                Some(retained) => Self::Copy(token, retained),
+                None => Self::Transfer(TransferToken(token)),
+            }
+        }
+
+        pub(in crate::jobs) fn token(&self) -> u64 {
+            match self {
+                Self::Copy(token, _) | Self::Transfer(TransferToken(token)) => *token,
+            }
         }
     }
 
-    fn token(&self) -> u64 {
-        match self {
-            Self::Copy(token, _) | Self::Transfer(TransferToken(token)) => *token,
+    #[derive(Clone, Copy)]
+    pub(in crate::jobs) struct TransferToken(u64);
+
+    impl TransferToken {
+        pub(in crate::jobs) fn get(self) -> u64 {
+            self.0
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct TransferToken(u64);
-
-impl TransferToken {
-    pub(super) fn get(self) -> u64 {
-        self.0
     }
 }
 
