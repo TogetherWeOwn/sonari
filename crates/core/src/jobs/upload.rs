@@ -1,6 +1,7 @@
 /// R2 multipart parts must all share one size except the last, and be at least 5 MiB.
 /// Six MiB keeps four parallel transfers well inside one isolate's memory.
 pub const PART_BYTES: usize = 6 * 1024 * 1024;
+/// Completed objects use larger parts to reduce Class A requests.
 pub const OUTPUT_PART_BYTES: usize = 12 * 1024 * 1024;
 
 /// R2 computes the multipart ETag from the concatenated binary checksums of the parts.
