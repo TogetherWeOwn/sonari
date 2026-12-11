@@ -244,6 +244,27 @@ class TestSiteDeploy(unittest.TestCase):
         config = deploy.worker_config(False)
         self.assertIn("global_fetch_strictly_public", config["compatibility_flags"])
 
+    @patch.dict(os.environ, {
+        "GITHUB_SHA": "c" * 40, "CREDENTIALS_KV_ID": "b" * 32,
+        "PRODUCTION_HOSTNAME": "catalog-api.pyr8zdl.com", "WORKERS_DEV_SUBDOMAIN": "account",
+        "OWNER_API_KEY": "o" * 32, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
+        "COST_ANALYTICS_TOKEN": "fake",
+    })
+    @patch.object(deploy, "deploy")
+    @patch.object(deploy, "provision")
+    @patch.object(deploy, "cloudflare")
+    def test_a_stale_production_route_stops_the_deploy_before_the_upload(self, cloudflare, provision, upload):
+        cloudflare.side_effect = lambda path, **_: (
+            [{"id": "f" * 32}] if path.startswith("/zones?")
+            else [{"pattern": "catalog-api.pyr8zdl.com/*"}] if path.startswith("/zones/")
+            else []
+        )
+        argv = ["deploy-worker.py", "production"]
+        with patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as stopped:
+            deploy.main()
+        upload.assert_not_called()
+        self.assertIn("ordinary route intercepts", str(stopped.exception))
+
     @patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account"})
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "read_transfer_concurrency")
