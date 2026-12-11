@@ -1366,4 +1366,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn every_command_that_names_a_credential_checks_it_owns_the_job() {
+        let handler = body(include_str!("ledger.rs"), "async fn fetch(");
+        let arms: Vec<_> = handler
+            .split("\n            Command::")
+            .filter(|arm| {
+                arm.split("=>")
+                    .next()
+                    .is_some_and(|pattern| pattern.contains("key_sha256"))
+            })
+            .collect();
+        assert!(arms.len() >= 7, "the command arms moved: {}", arms.len());
+        for arm in arms {
+            let checked = ["owned_by(", "list::read(", "dedupe::replay("]
+                .iter()
+                .any(|check| arm.contains(check));
+            assert!(
+                checked,
+                "Command::{} reads a job without checking its credential",
+                &arm[..arm.find(' ').unwrap_or(arm.len())]
+            );
+        }
+    }
 }
