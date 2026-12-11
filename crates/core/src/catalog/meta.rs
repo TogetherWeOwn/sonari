@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn count_returns_totals_per_collection() {
         let result = Meta::Count
-            .normalize(r#"{"albums":{"total":1000},"artists":{"total":189},"saved":{"total":3}}"#)
+            .normalize(r#"{"albums":{"total":1000},"artists":{"total":189},"playlists":{"total":7},"saved":{"total":3}}"#)
             .unwrap()
             .unwrap();
         assert_eq!(result, json!({"albums": 1000, "artists": 189}));
