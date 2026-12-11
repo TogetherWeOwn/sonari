@@ -318,6 +318,15 @@ class TestSiteDeploy(unittest.TestCase):
         ])
         self.assertEqual(sleep.call_args_list, [call(10), call(2), call(4)])
 
+        request.side_effect = [
+            (200, {"ok": True, "commit": sha}),
+            (401, {"error": {"code": "unauthorized", "request_id": "test2"}}),
+            (522, {}),
+            (200, {"items": [{"id": "test", "title": "Test", "quality": {}}]}),
+        ]
+        with self.assertRaisesRegex(SystemExit, r"catalog smoke failed \(HTTP 522\)"):
+            deploy.smoke_search(url, "owner", sha)
+
     @patch.object(deploy.time, "sleep")
     @patch.object(deploy, "request")
     def test_smoke_fails_on_persistent_platform_error_without_owner_search(self, request, sleep):
