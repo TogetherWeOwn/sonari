@@ -21,7 +21,10 @@ impl R2Usage {
 }
 
 pub fn utc_day(ms: u64) -> String {
-    let days = (ms / 86_400_000) as i64;
+    civil_from_days((ms / 86_400_000) as i64)
+}
+
+pub(crate) fn civil_from_days(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
