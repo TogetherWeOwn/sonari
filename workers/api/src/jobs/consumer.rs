@@ -123,15 +123,7 @@ async fn handle(env: &Env, task: &Task, attempts: u32) -> Next {
 }
 
 async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) -> Next {
-    let job: Option<Job> = match ledger::call(
-        env,
-        &Command::Get {
-            id: id.to_owned(),
-            key_sha256: None,
-        },
-    )
-    .await
-    {
+    let job: Option<Job> = match ledger::call(env, &Command::Load { id: id.to_owned() }).await {
         Ok(job) => job,
         Err(_) => return Next::Retry(30),
     };
@@ -427,18 +419,11 @@ async fn cleanup(env: &Env, id: &str) -> Next {
 }
 
 async fn run_assets(env: &Env, id: &str, attempts: u32) -> Next {
-    let job: Option<catalog_core::jobs::Job> = match ledger::call(
-        env,
-        &Command::Get {
-            id: id.to_owned(),
-            key_sha256: None,
-        },
-    )
-    .await
-    {
-        Ok(job) => job,
-        Err(_) => return Next::Retry(30),
-    };
+    let job: Option<catalog_core::jobs::Job> =
+        match ledger::call(env, &Command::Load { id: id.to_owned() }).await {
+            Ok(job) => job,
+            Err(_) => return Next::Retry(30),
+        };
     let Some(job) = job else {
         return Next::Ack;
     };

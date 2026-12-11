@@ -94,7 +94,10 @@ pub(crate) enum Command {
     },
     Get {
         id: String,
-        key_sha256: Option<String>,
+        key_sha256: String,
+    },
+    Load {
+        id: String,
     },
     Lane {
         id: String,
@@ -482,9 +485,10 @@ impl DurableObject for JobLedger {
             Command::Get { id, key_sha256 } => {
                 let job = load(&storage, &id)
                     .await?
-                    .filter(|job| key_sha256.as_ref().is_none_or(|key| job.owned_by(key)));
+                    .filter(|job| job.owned_by(&key_sha256));
                 Response::from_json(&job)
             }
+            Command::Load { id } => Response::from_json(&load(&storage, &id).await?),
             Command::Lane { id } => Response::from_json(&meta(&storage).await?.lane(&id)),
             Command::Status { id, key_sha256 } => {
                 let placed = match load(&storage, &id)

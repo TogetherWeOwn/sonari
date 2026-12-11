@@ -230,9 +230,8 @@ fn fixture_search() -> Result<(), ApiError> {
 async fn probe_job(env: &Env) -> Result<(), ApiError> {
     let job: Option<Job> = jobs::ledger::call(
         env,
-        &Command::Get {
+        &Command::Load {
             id: JOB_ID.to_owned(),
-            key_sha256: None,
         },
     )
     .await?;

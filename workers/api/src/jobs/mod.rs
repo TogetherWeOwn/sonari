@@ -359,7 +359,7 @@ async fn find_owned(env: &Env, id: &str, caller: &Caller) -> Result<Option<Job>,
         env,
         &Command::Get {
             id: id.to_owned(),
-            key_sha256: Some(caller.key_sha256()),
+            key_sha256: caller.key_sha256(),
         },
     )
     .await?;
