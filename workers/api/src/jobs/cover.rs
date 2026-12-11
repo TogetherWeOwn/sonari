@@ -452,15 +452,21 @@ mod tests {
     }
 
     #[test]
-    fn malformed_art_is_never_written() {
-        let store = Memory::default();
+    fn malformed_or_unsupported_art_is_never_written() {
         let mut malformed = image();
         malformed.data.truncate(24);
-        let (_, access) = fill(&store, &Mutex::new(()), "key", || async { Some(malformed) })
-            .now_or_never()
-            .unwrap();
-        assert_eq!(access.outcome, Outcome::Uncacheable);
-        assert_eq!(access.usage.class_a, 0);
-        assert!(store.item.borrow().is_none());
+        let unsupported = Picture {
+            mime: "image/webp".into(),
+            ..image()
+        };
+        for picture in [malformed, unsupported] {
+            let store = Memory::default();
+            let (_, access) = fill(&store, &Mutex::new(()), "key", || async { Some(picture) })
+                .now_or_never()
+                .unwrap();
+            assert_eq!(access.outcome, Outcome::Uncacheable);
+            assert_eq!(access.usage.class_a, 0);
+            assert!(store.item.borrow().is_none());
+        }
     }
 }
