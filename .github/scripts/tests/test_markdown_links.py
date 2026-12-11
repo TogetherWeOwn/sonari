@@ -1,9 +1,8 @@
-from pathlib import Path
 import re
-import subprocess
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
+from committed import ROOT, committed_files
+
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
 ANCHOR = re.compile(r"<a\s+(?:id|name)=\"([^\"]+)\"")
@@ -49,8 +48,7 @@ def broken_links(path):
 
 class MarkdownLinksTest(unittest.TestCase):
     def test_relative_links_resolve(self):
-        files = subprocess.run(["git", "-C", str(ROOT), "ls-files", "*.md", "*.mdc"],
-                               capture_output=True, text=True, check=True).stdout.split()
+        files = [path for path in committed_files() if path.endswith((".md", ".mdc"))]
         broken = [hit for name in files for hit in broken_links(ROOT / name)]
         self.assertEqual(broken, [], "fix or delete each link:\n" + "\n".join(broken))
 
