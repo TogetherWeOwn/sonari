@@ -114,16 +114,6 @@ const STORE_FEATURES: [&str; 8] = [
 ];
 
 impl Me {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Profile => "me",
-            Self::Favorites => "me_favorites",
-            Self::FavoriteIds => "me_favorite_ids",
-            Self::Playlists => "me_playlists",
-            Self::Purchases => "me_purchases",
-        }
-    }
-
     pub fn normalize(self, body: &str) -> serde_json::Result<Option<Value>> {
         fn from<T: DeserializeOwned>(
             body: &str,
