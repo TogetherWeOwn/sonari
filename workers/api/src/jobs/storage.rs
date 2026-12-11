@@ -255,3 +255,48 @@ pub(super) async fn upload_with_checkpoint(
     }
     Ok(total)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn r2_deletes(dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                r2_deletes(&path, found);
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            let name = path.file_name().unwrap().to_string_lossy();
+            found.extend(
+                code.lines()
+                    .filter(|line| {
+                        line.contains("bucket.delete(") || line.contains(".delete_multiple(")
+                    })
+                    .map(|line| format!("{name}: {}", line.trim())),
+            );
+        }
+    }
+
+    /// Retained audio under `audio/` is kept indefinitely. Each R2 delete is listed here once it is
+    /// shown not to reach that prefix: temporary sources live under `tmp/`, job files under `jobs/`.
+    #[test]
+    fn no_r2_delete_reaches_retained_audio() {
+        let mut found = Vec::new();
+        r2_deletes(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+            &mut found,
+        );
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "audio.rs: let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;",
+                "audio.rs: let _ = cost::timed(Phase::TmpDelete, bucket.delete(key)).await;",
+                "storage.rs: bucket.delete_multiple(keys).await?;",
+            ]
+        );
+    }
+}
