@@ -115,7 +115,7 @@ When a mistake repeats, fix it with a type, a test or a lint, then update this t
 | --- | --- |
 | Kill only a PID you captured or whose port you own | nothing (policy) |
 | Secrets and signed links stay out of code, logs, commits and PRs | nothing (policy) |
-| The product name comes only from `APP_NAME` | `.github/scripts/tests/test_product_name.py` |
+| Code reads the product name only from `APP_NAME` | `.github/scripts/tests/test_product_name.py`, over `crates` and `workers` |
 | No downloader code or references | nothing (policy) |
 | No code, names or routes for one caller or project | nothing (judgment) |
 | Download routes need the `download` scope | `job_routes_need_the_download_scope` in `routes.rs`, the `x-access` test in `openapi.rs`, the key-policy pin in `release_key_policies.py` |
