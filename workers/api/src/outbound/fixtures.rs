@@ -37,7 +37,6 @@ pub(super) fn respond(request: &Request) -> Result<Response> {
 }
 
 fn audio() -> Result<Response> {
-    worker::console_log!(r#"{{"event":"load_fixture_audio_fetch"}}"#);
     let chunks = FLAC
         .chunks(4096)
         .map(|chunk| Ok::<_, worker::Error>(chunk.to_vec()));
@@ -169,7 +168,6 @@ fn api_response(url: &Url, token: Option<&str>) -> Option<Value> {
         }
         "track/getFileUrl" => {
             track_id()?;
-            worker::console_log!(r#"{{"event":"load_fixture_sign_fetch"}}"#);
             json!({"url": FLAC_URL, "format_id": 6})
         }
         "user/login" => {
