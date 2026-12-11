@@ -1856,10 +1856,7 @@ mod tests {
     fn direct_downloads_share_the_account_cap_with_job_transfers() {
         let mut meta = Meta::default();
         let mut job = job("a", 2, false);
-        assert!(matches!(
-            meta.acquire(&mut job, 0, 1, 0),
-            Acquire::Go { .. }
-        ));
+        let transfer = go(&mut meta, &mut job, 0, 0);
         assert_eq!(meta.acquire_direct(1, TRANSFER_INTERVAL_MS), None);
         let direct = meta
             .acquire_direct(2, TRANSFER_INTERVAL_MS)
@@ -1869,6 +1866,7 @@ mod tests {
             meta.acquire(&mut job, 1, 2, TRANSFER_INTERVAL_MS),
             Acquire::Wait
         );
+        meta.release_direct(transfer);
         meta.release_direct(direct + 100);
         assert_eq!(meta.in_flight(), 2);
         meta.release_direct(direct);
