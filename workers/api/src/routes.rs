@@ -337,6 +337,7 @@ impl<'a> Route<'a> {
     }
 }
 
+/// Featured album categories the upstream accepts.
 const FEATURED_ALBUM_TYPES: [&str; 6] = [
     "most-streamed",
     "best-sellers",

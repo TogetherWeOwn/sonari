@@ -247,6 +247,7 @@ pub(super) async fn upload_with_checkpoint(
             match cost::timed(Phase::TagWrite, multipart.complete(parts)).await {
                 Ok(object) => (object, etag),
                 Err(_) => {
+                    // `complete` consumes the handle; reopen it to release the stored parts.
                     if let Ok(open) = bucket.resume_multipart_upload(key, upload_id) {
                         let _ = open.abort().await;
                     }

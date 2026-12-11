@@ -241,6 +241,8 @@ async fn cdn_session_rejection(response: &Response) -> Option<ApiError> {
     let body = body?;
     let body = serde_json::from_slice(&body).ok()?;
     SessionRejection::from_json(&body)?;
+    // The CDN sees a signed URL. Only a token rejection from the signing API
+    // should trigger a login. Retry at the queue boundary with a fresh URL.
     Some(SessionRejection::retry_later(response.headers()))
 }
 

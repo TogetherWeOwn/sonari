@@ -171,6 +171,7 @@ fn write_points(
     route_result.and(summary_result)
 }
 
+// Keep some connection slots free for the runtime.
 const CPU_QUERY_CONNECTIONS: usize = 4;
 
 struct Observability {

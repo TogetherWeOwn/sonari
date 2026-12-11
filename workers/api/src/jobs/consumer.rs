@@ -64,6 +64,7 @@ pub(crate) async fn consume(batch: MessageBatch<Task>, env: &Env) {
         Ok(messages) => messages,
         Err(_) => {
             console_log!("{}", json!({"event": "job_message_invalid"}));
+            // Let the queue's delivery limit route unreadable messages to the DLQ.
             batch.retry_all_with_options(
                 &QueueRetryOptionsBuilder::new()
                     .with_delay_seconds(30)

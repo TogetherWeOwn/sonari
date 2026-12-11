@@ -1,3 +1,6 @@
+//! Checkpoint original CDN bytes before tagging. Rewriting metadata changes the
+//! offsets and MP3 tagging carries state through to the last frame.
+
 use catalog_core::jobs::{
     manifest_key, multipart_etag, Job, Manifest, R2Usage, TransferCheckpoint, PART_BYTES,
 };
