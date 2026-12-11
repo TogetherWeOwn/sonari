@@ -173,7 +173,7 @@ impl<'a> Route<'a> {
             | Self::KeyRevoke(_)
             | Self::CallbackRotate => Access::Owner,
             Self::OpenApi | Self::KeySelf | Self::Usage => Access::AnyKey,
-            Self::Meta(endpoint) if endpoint.owner_only() => Access::Owner,
+            Self::Meta(endpoint) => endpoint.access(),
             Self::TrackFile(_)
             | Self::TrackDownload(_)
             | Self::Jobs
@@ -183,7 +183,16 @@ impl<'a> Route<'a> {
             | Self::JobFiles(_)
             | Self::JobFile(..)
             | Self::JobLive(_) => Access::Download,
-            _ => Access::Catalog,
+            Self::Health
+            | Self::Search
+            | Self::Entity(..)
+            | Self::ArtistReleases(_)
+            | Self::Genres
+            | Self::Featured
+            | Self::Resolve
+            | Self::Match
+            | Self::MatchBatch
+            | Self::Unknown => Access::Catalog,
         }
     }
 

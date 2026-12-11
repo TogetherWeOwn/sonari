@@ -1,6 +1,6 @@
 use catalog_core::catalog::{me::Me, meta::Meta, Resource};
 
-use crate::routes::{Call, Query, SEARCH_TTL};
+use crate::routes::{Access, Call, Query, SEARCH_TTL};
 use crate::ApiError;
 
 const PLAYLIST_VIEW_TTL: u32 = 600;
@@ -43,15 +43,23 @@ impl<'a> Endpoint<'a> {
         }
     }
 
-    pub fn owner_only(self) -> bool {
-        matches!(
-            self,
+    pub fn access(self) -> Access {
+        match self {
             Self::Me
-                | Self::MeFavorites
-                | Self::MeFavoriteIds
-                | Self::MePlaylists
-                | Self::MePurchases
-        )
+            | Self::MeFavorites
+            | Self::MeFavoriteIds
+            | Self::MePlaylists
+            | Self::MePurchases => Access::Owner,
+            Self::SearchCount
+            | Self::ArtistPage(_)
+            | Self::SimilarArtists(_)
+            | Self::Labels
+            | Self::Discover
+            | Self::DiscoverFeatured
+            | Self::FeaturedTypes
+            | Self::FeaturedPlaylists
+            | Self::PlaylistTags => Access::Catalog,
+        }
     }
 
     pub fn call(self, query: &Query) -> Result<Call, ApiError> {
