@@ -15,6 +15,7 @@ use crate::{cost, now_ms, ApiError};
 pub(crate) const MAX_TERM: usize = 128;
 const DEFAULT_LIMIT: u32 = 10;
 const STRONG_MATCH: u64 = 98;
+const CACHE_VERSION: &str = "match/v2";
 
 pub(crate) struct Lookup {
     mode: Mode,
@@ -114,7 +115,7 @@ impl Lookup {
         if let Some(explicit) = self.preferences.explicit {
             args.insert("explicit", explicit.to_string());
         }
-        cache_key(url, caller_hash, "match/v2", &args)
+        cache_key(url, caller_hash, CACHE_VERSION, &args)
     }
 
     async fn find(&self, client: &Client<'_>) -> Result<Value, ApiError> {
@@ -297,5 +298,75 @@ async fn album_tracks(client: &Client<'_>, code: &str) -> Result<Vec<Value>, Api
         Ok(value) => Ok(items(value)),
         Err(error) if error.status() == 404 => Ok(Vec::new()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use catalog_core::jobs::hex;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    fn without_prose(value: &Value, refs: &mut Vec<String>) -> Value {
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .filter(|(key, _)| !matches!(key.as_str(), "description" | "example" | "examples"))
+                .map(|(key, field)| {
+                    if let (Some(name), "$ref") = (field.as_str(), key.as_str()) {
+                        refs.push(name.trim_start_matches("#/components/schemas/").to_owned());
+                    }
+                    (key.clone(), without_prose(field, refs))
+                })
+                .collect(),
+            Value::Array(items) => items.iter().map(|item| without_prose(item, refs)).collect(),
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn the_cache_version_moves_with_the_match_response_and_ranking() {
+        let spec: Value = serde_json::from_str(include_str!("../openapi.json")).unwrap();
+        let mut shape = BTreeMap::new();
+        let mut pending = vec!["MatchResult".to_owned()];
+        while let Some(name) = pending.pop() {
+            let schema = &spec["components"]["schemas"][&name];
+            shape
+                .entry(name)
+                .or_insert_with(|| without_prose(schema, &mut pending));
+        }
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../crates/core/tests/fixtures/match-quality.json"
+        ))
+        .unwrap();
+        let mut ranked = Vec::new();
+        for case in &cases {
+            let credit = Credit::new(
+                case["artist"].as_str().unwrap_or_default(),
+                case["title"].as_str().unwrap_or_default(),
+            );
+            let preferences = Preferences {
+                duration: case["duration"].as_u64().map(|seconds| seconds as u32),
+                explicit: case["explicit"].as_bool().or(credit.explicit()),
+            };
+            for identity in [Identity::Credit(&credit), Identity::Isrc, Identity::Upc] {
+                let body = json!({"tracks": {"items": case["tracks"]}}).to_string();
+                let mut items = items(
+                    Resource::Match(Match::Tracks)
+                        .normalize(&body)
+                        .unwrap()
+                        .unwrap(),
+                );
+                rank(&mut items, identity, preferences);
+                ranked.push(items);
+            }
+        }
+        let fingerprint = hex(&Sha256::digest(json!([shape, ranked]).to_string()));
+        assert_eq!(
+            (CACHE_VERSION, fingerprint.as_str()),
+            ("match/v2", "c0d53b961b0ee0aff3933bf6521738648036b27e32ca939964059dc09c0d8d52"),
+            "the match response or its ranking changed: bump CACHE_VERSION, then pin the new fingerprint"
+        );
     }
 }
