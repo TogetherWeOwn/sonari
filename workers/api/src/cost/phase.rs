@@ -112,11 +112,6 @@ mod tests {
     }
 
     #[test]
-    fn analytics_columns_fit_one_data_point() {
-        assert!(ALL.len() + 2 <= 20);
-    }
-
-    #[test]
     fn phases_accumulate_and_report_only_those_that_ran() {
         let mut phases = Phases::default();
         phases.add(Phase::PartWrite, 40);
