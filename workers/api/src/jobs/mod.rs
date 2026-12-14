@@ -139,12 +139,17 @@ pub(crate) async fn create(
     let (call, _) = Route::Entity(kind, &request.id).call(&lookup)?;
     let plan = if request.kind == JobKind::Playlist {
         let started = now_ms();
-        let result = playlist::load(env, call, &log.request_id).await;
+        let result = playlist::load(env, call, &request.id, &log.request_id).await;
         log.upstream_ms = now_ms().saturating_sub(started);
         result?
     } else {
         let metadata = crate::catalog(env, &call).await?;
-        plan(request.kind, &metadata, request.track_ids.as_ref())?
+        plan(
+            request.kind,
+            &request.id,
+            &metadata,
+            request.track_ids.as_ref(),
+        )?
     };
     let id = crate::random_id().map_err(|_| ApiError::INTERNAL)?;
     let mut job = Job::new(id.clone(), caller.label.clone(), &request, plan, now_ms());

@@ -8,9 +8,14 @@ const PAGE_SIZE: usize = 100;
 const TOO_LARGE: ApiError = ApiError::PLAYLIST_TOO_LARGE;
 const INVALID_PAGE: ApiError = ApiError::PLAYLIST_PAGINATION_INVALID;
 
-pub(super) async fn load(env: &Env, mut call: Call, request_id: &str) -> Result<Plan, ApiError> {
+pub(super) async fn load(
+    env: &Env,
+    mut call: Call,
+    id: &str,
+    request_id: &str,
+) -> Result<Plan, ApiError> {
     call.arg("limit", PAGE_SIZE.to_string());
-    load_pages(async |offset| {
+    load_pages(id, async |offset| {
         call.arg("offset", offset.to_string());
         owner_catalog(env, &call, request_id).await
     })
@@ -18,6 +23,7 @@ pub(super) async fn load(env: &Env, mut call: Call, request_id: &str) -> Result<
 }
 
 async fn load_pages(
+    id: &str,
     mut fetch_page: impl AsyncFnMut(usize) -> Result<Value, ApiError>,
 ) -> Result<Plan, ApiError> {
     let mut metadata = fetch_page(0).await?;
@@ -30,7 +36,7 @@ async fn load_pages(
         items.extend(take_items(&mut page, offset, total)?);
     }
     metadata["tracks"]["items"] = Value::Array(items);
-    plan(JobKind::Playlist, &metadata, None).map_err(ApiError::from)
+    plan(JobKind::Playlist, id, &metadata, None).map_err(ApiError::from)
 }
 
 fn reported_total(page: &Value) -> Option<u64> {
@@ -86,7 +92,7 @@ mod tests {
 
     fn load(pages: impl IntoIterator<Item = (usize, Value)>) -> Result<Plan, &'static str> {
         let mut pages = pages.into_iter();
-        let result = load_pages(async |offset| {
+        let result = load_pages("p1", async |offset| {
             let (expected, page) = pages.next().expect("unexpected extra fetch");
             assert_eq!(offset, expected);
             Ok(page)

@@ -216,12 +216,12 @@ fn job(callback: bool) -> Job {
         max_retries: Some(3),
         track_ids: None,
     };
-    let album: Value = serde_json::from_str(ALBUM).unwrap();
+    let album = normalize(Resource::Entity(Kind::Album), ALBUM);
     Job::new(
         "00000000-0000-4000-8000-000000000001".to_owned(),
         "service".to_owned(),
         &request,
-        plan(request.kind, &album, None).unwrap(),
+        plan(request.kind, &request.id, &album, None).unwrap(),
         1_700_000_000_000,
     )
 }

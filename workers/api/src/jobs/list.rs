@@ -302,12 +302,15 @@ mod tests {
             max_retries: None,
             track_ids: None,
         };
-        let album = json!({"tracks": {"items": [{"id": "1"}, {"id": "2"}]}});
+        let album = json!({"tracks": {"items": [
+            {"id": "1", "track_number": 1},
+            {"id": "2", "track_number": 2},
+        ]}});
         let mut job = Job::new(
             format!("00000000-0000-4000-8000-0000000000{suffix:02}"),
             "service".to_owned(),
             &request,
-            plan(request.kind, &album, None).unwrap(),
+            plan(request.kind, &request.id, &album, None).unwrap(),
             created_at,
         );
         job.key_sha256 = hash.to_owned();
