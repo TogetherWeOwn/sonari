@@ -316,6 +316,7 @@ pub(super) fn fixture_job(now: u64) -> Job {
             isrc: None,
         }],
         assets: vec![],
+        album_incomplete: false,
     };
     let mut job = Job::new(JOB_ID.to_owned(), LABEL.to_owned(), &request, plan, now);
     job.finished_at = Some(now);

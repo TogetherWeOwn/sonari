@@ -261,6 +261,8 @@ pub struct Job {
     pub quality: u8,
     pub title: Option<String>,
     pub upc: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    album_incomplete: bool,
     pub created_at: u64,
     #[serde(default)]
     pub retry_started_at: Option<u64>,
@@ -366,6 +368,7 @@ impl Job {
             quality: request.quality,
             title: plan.title,
             upc: plan.upc,
+            album_incomplete: plan.album_incomplete,
             created_at: now,
             retry_started_at: None,
             output_id: None,
@@ -473,6 +476,7 @@ impl Job {
             "quality": self.quality,
             "priority": self.priority,
             "status": self.status(),
+            "album_incomplete": self.album_incomplete,
             "created_at_ms": self.created_at,
             "finished_at_ms": self.finished_at,
             "progress": {
@@ -1786,6 +1790,7 @@ mod tests {
                 })
                 .collect(),
             assets: vec![(AssetKind::Cover, "https://images.example/c.jpg".into())],
+            album_incomplete: false,
         };
         Job::new(id.into(), "owner".into(), &request, plan, 0)
     }
@@ -3021,6 +3026,7 @@ mod tests {
                 (AssetKind::Booklet, "https://x/1.pdf".into()),
                 (AssetKind::Booklet, "https://x/2.pdf".into()),
             ],
+            album_incomplete: false,
         };
         let job = Job::new("j".into(), "owner".into(), &request, plan, 0);
         let stems: Vec<_> = job.tracks.iter().map(|track| track.stem.as_str()).collect();

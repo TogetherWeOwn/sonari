@@ -199,6 +199,8 @@ pub struct Plan {
     pub upc: Option<String>,
     pub tracks: Vec<PlannedTrack>,
     pub assets: Vec<(AssetKind, String)>,
+    /// The store listed fewer tracks than the album holds; only a track selection can plan one.
+    pub album_incomplete: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,10 +237,11 @@ pub fn plan(
             isrc: text(&track["isrc"]),
         })
     };
-    let (tracks, album) = match kind {
+    let (tracks, album, album_incomplete) = match kind {
         JobKind::Track => (
             vec![planned(object).ok_or(PlanError::TrackUnavailable)?],
             &object["album"],
+            false,
         ),
         JobKind::Album => {
             if id(&object["id"]).is_some_and(|served| served != requested) {
@@ -297,7 +300,7 @@ pub fn plan(
             if tracks.is_empty() {
                 return Err(PlanError::AlbumHasNoTracks);
             }
-            (tracks, object)
+            (tracks, object, incomplete)
         }
         JobKind::Playlist => {
             let items = object["tracks"]["items"]
@@ -311,7 +314,7 @@ pub fn plan(
                 .iter()
                 .map(|track| planned(track).ok_or(PlanError::PlaylistTrackUnavailable))
                 .collect::<Result<Vec<_>, _>>()?;
-            (tracks, &Value::Null)
+            (tracks, &Value::Null, false)
         }
     };
     let mut assets = Vec::new();
@@ -340,6 +343,7 @@ pub fn plan(
         upc: text(&object["upc"]).or_else(|| text(&album["upc"])),
         tracks,
         assets,
+        album_incomplete,
     })
 }
 
@@ -538,6 +542,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("11", 1, 2), ("13", 2, 4)]
         );
+        assert_eq!(album_incomplete(&album, &[11, 13]), false);
         assert_eq!(
             plan(
                 JobKind::Album,
@@ -588,6 +593,7 @@ mod tests {
             let selected = plan(JobKind::Album, "a1", &album, Some(&BTreeSet::from([11]))).unwrap();
             assert_eq!(selected.tracks.len(), 1);
             assert_eq!(selected.tracks[0].track_id, "11");
+            assert_eq!(album_incomplete(&album, &[11]), true, "{album}");
         }
         let tracks = |count: u64| json!({"tracks": {"total": count, "items": (1..=count).map(|id| json!({"id": id, "track_number": id})).collect::<Vec<_>>()}});
         assert_eq!(
@@ -706,6 +712,14 @@ mod tests {
 
     fn plan_error(value: &Value) -> PlanError {
         plan(JobKind::Album, "a1", value, None).unwrap_err()
+    }
+
+    fn album_incomplete(album: &Value, track_ids: &[u64]) -> Value {
+        let body = json!({"type": "album", "id": "a1", "track_ids": track_ids}).to_string();
+        let request = CreateRequest::parse(body.as_bytes()).unwrap();
+        let plan = plan(request.kind, &request.id, album, request.track_ids.as_ref()).unwrap();
+        let job = Job::new("j".into(), "owner".into(), &request, plan, 0);
+        job.summary()["album_incomplete"].clone()
     }
 
     #[test]
