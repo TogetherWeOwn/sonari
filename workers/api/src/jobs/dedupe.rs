@@ -213,7 +213,7 @@ mod tests {
             "job".into(),
             "owner".into(),
             &request,
-            plan(kind, &metadata, request.track_ids.as_ref()).unwrap(),
+            plan(kind, &request.id, &metadata, request.track_ids.as_ref()).unwrap(),
             10,
         )
     }

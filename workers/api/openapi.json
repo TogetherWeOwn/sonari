@@ -2619,7 +2619,7 @@
             "maxItems": 200,
             "uniqueItems": true,
             "items": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "string", "pattern": "^[0-9]+$"}]},
-            "description": "Track selection for album jobs only. IDs are positive decimal identifiers and must be distinct across string and integer forms."
+            "description": "Track selection for album jobs only. IDs are positive decimal identifiers and must be distinct across string and integer forms. A selection can be made from an album whose track list is incomplete; the job then reports album_incomplete."
           },
           "priority": {
             "anyOf": [{"type": "string", "enum": ["normal", "live"]}, {"type": "null"}],
@@ -2647,6 +2647,10 @@
           "quality": {"type": "integer", "enum": [27, 7, 6, 5]},
           "priority": {"type": "string", "enum": ["normal", "live"]},
           "status": {"type": "string", "enum": ["queued", "running", "done", "partial", "failed", "cancelled"]},
+          "album_incomplete": {
+            "type": "boolean",
+            "description": "True when the store listed fewer usable tracks than the album holds as the job was created. Only an album job with track_ids can have one, so a done job then covers the selection and not the whole album. Absent from jobs reported before this field existed; treat absent as false."
+          },
           "created_at_ms": {"type": "integer", "minimum": 0},
           "finished_at_ms": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
           "progress": {

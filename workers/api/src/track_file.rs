@@ -214,6 +214,7 @@ impl FileRequest<'_> {
         let result = interpret(
             status,
             &body,
+            self.track_id,
             format_id,
             &[
                 app.id.expose(),
@@ -295,6 +296,7 @@ async fn try_bundle(
 fn interpret(
     status: u16,
     body: &Value,
+    track_id: u64,
     requested: u8,
     sensitive: &[&str],
 ) -> Result<Reply, ApiError> {
@@ -334,7 +336,10 @@ fn interpret(
             .and_then(|id| u8::try_from(id).ok());
         let url = body["url"].as_str().filter(|url| is_https_file(url));
         if let (Some(format_id), Some(url)) = (format, url) {
-            if !FORMATS.contains(&format_id) || format_id > requested {
+            let served = &body["track_id"];
+            let other_track = !served.is_null()
+                && served.as_u64().or_else(|| served.as_str()?.parse().ok()) != Some(track_id);
+            if !FORMATS.contains(&format_id) || format_id > requested || other_track {
                 return Err(ApiError::UPSTREAM);
             }
             return Ok(Reply::File(TrackFile {
@@ -407,6 +412,7 @@ mod tests {
     use crate::routes::Access;
     use crate::{RequestLog, Route};
 
+    const TRACK: u64 = 71022;
     const FILE_URL: &str = "https://cdn.example.test/audio?lease=fake-signed-url";
 
     fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -462,7 +468,7 @@ mod tests {
                         _ => panic!("unexpected signing candidate"),
                     };
                     steps.borrow_mut().push(step);
-                    interpret(status, &body, 6, &[])
+                    interpret(status, &body, TRACK, 6, &[])
                 },
                 async || {
                     steps.borrow_mut().push("read");
@@ -489,7 +495,13 @@ mod tests {
                 Some(cached.bundle),
                 async |app: &SigningApp| {
                     assert!(app.id.expose() == replacement_id && app.secret.expose() == "rotated");
-                    interpret(200, &json!({"url": FILE_URL, "format_id": 6}), 6, &[])
+                    interpret(
+                        200,
+                        &json!({"url": FILE_URL, "format_id": 6}),
+                        TRACK,
+                        6,
+                        &[],
+                    )
                 },
                 async || panic!("validated candidate must avoid another read"),
                 async |_| panic!("validated candidate must avoid another refresh"),
@@ -511,7 +523,7 @@ mod tests {
                     "restrictions": [{"code": "TrackRestrictedByFormat"}],
                 })
             };
-            interpret(200, &body, format, &[])
+            interpret(200, &body, TRACK, format, &[])
         }));
         assert_eq!(requested, [27, 7]);
         let Ok(file) = result else {
@@ -522,6 +534,22 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_file_the_store_serves_for_another_track() {
+        let file = |served: Value| {
+            let body = json!({"url": FILE_URL, "format_id": 6, "track_id": served});
+            interpret(200, &body, TRACK, 6, &[])
+        };
+        assert!(matches!(file(json!(TRACK)), Ok(Reply::File(_))));
+        assert!(matches!(file(json!(TRACK.to_string())), Ok(Reply::File(_))));
+        for other in [json!(71025), json!("71012"), json!("")] {
+            let Err(error) = file(other.clone()) else {
+                panic!("accepted a file for track {other}")
+            };
+            assert_eq!(error.code(), "upstream_error", "{other}");
+        }
+    }
+
+    #[test]
     fn exhausts_each_tier_only_for_format_restrictions() {
         let mut requested = Vec::new();
         let result = ready(resolve_quality(27, async |format| {
@@ -529,6 +557,7 @@ mod tests {
             interpret(
                 400,
                 &json!({"message": "TrackRestrictedByFormat"}),
+                TRACK,
                 format,
                 &[],
             )
@@ -551,6 +580,7 @@ mod tests {
                 &json!({"url": FILE_URL, "format_id": 5, "restrictions": [
                     {"code": "TrackRestrictedByTerritory"}, {"code": "TrackRestrictedByFormat"}
                 ]}),
+                TRACK,
                 format,
                 &[],
             )
@@ -599,7 +629,7 @@ mod tests {
             ),
         ] {
             let result = ready(resolve_quality(27, async |format| {
-                interpret(status, &body, format, &[])
+                interpret(status, &body, TRACK, format, &[])
             }));
             let Err(error) = result else {
                 panic!("expected a restriction for {body}")
@@ -631,6 +661,7 @@ mod tests {
             interpret(
                 401,
                 &json!({"code": "SessionConflict", "message": "Invalid request signature"}),
+                TRACK,
                 format,
                 &[],
             )
@@ -641,9 +672,15 @@ mod tests {
 
     #[test]
     fn signing_token_revocation_uses_the_existing_session_recovery_path() {
-        let result = interpret(403, &json!({"code": "SessionRevoked"}), 6, &[]);
+        let result = interpret(403, &json!({"code": "SessionRevoked"}), TRACK, 6, &[]);
         assert_eq!(result.err().unwrap().code(), "session_expired");
-        let result = interpret(403, &json!({"code": "TrackRestrictedByTerritory"}), 6, &[]);
+        let result = interpret(
+            403,
+            &json!({"code": "TrackRestrictedByTerritory"}),
+            TRACK,
+            6,
+            &[],
+        );
         assert!(matches!(
             result,
             Ok(Reply::Restricted(Some(code))) if code == "TrackRestrictedByTerritory"
@@ -696,7 +733,7 @@ mod tests {
                 body["error"] = json!({"code": "SessionConflict", "detail": diagnostic});
             }
             let result = ready(resolve_quality(27, async |format| {
-                interpret(status, &body, format, sensitive)
+                interpret(status, &body, TRACK, format, sensitive)
             }));
             let Err(error) = result else {
                 panic!("expected a redacted error")

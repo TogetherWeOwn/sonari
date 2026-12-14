@@ -267,6 +267,7 @@ impl From<PlanError> for ApiError {
         match error {
             PlanError::AlbumHasNoTracks => Self::ALBUM_HAS_NO_TRACKS,
             PlanError::AlbumTooLarge => Self::ALBUM_TOO_LARGE,
+            PlanError::OtherRelease => Self::UPSTREAM,
             PlanError::PlaylistHasNoTracks => Self::PLAYLIST_HAS_NO_TRACKS,
             PlanError::PlaylistTooLarge => Self::PLAYLIST_TOO_LARGE,
             PlanError::PlaylistTrackUnavailable => Self::PLAYLIST_TRACK_UNAVAILABLE,

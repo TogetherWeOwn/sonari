@@ -199,12 +199,15 @@ pub struct Plan {
     pub upc: Option<String>,
     pub tracks: Vec<PlannedTrack>,
     pub assets: Vec<(AssetKind, String)>,
+    /// The store listed fewer tracks than the album holds; only a track selection can plan one.
+    pub album_incomplete: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlanError {
     AlbumHasNoTracks,
     AlbumTooLarge,
+    OtherRelease,
     PlaylistHasNoTracks,
     PlaylistTooLarge,
     PlaylistTrackUnavailable,
@@ -214,16 +217,18 @@ pub enum PlanError {
 
 pub fn plan(
     kind: JobKind,
+    requested: &str,
     object: &Value,
     track_ids: Option<&BTreeSet<u64>>,
 ) -> Result<Plan, PlanError> {
     let text = |value: &Value| value.as_str().map(str::to_owned);
+    let id = |value: &Value| match value {
+        Value::String(id) => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    };
     let planned = |track: &Value| -> Option<PlannedTrack> {
-        let track_id = match &track["id"] {
-            Value::String(id) => id.clone(),
-            Value::Number(id) => id.to_string(),
-            _ => return None,
-        };
+        let track_id = id(&track["id"])?;
         valid_id(&track_id).then(|| PlannedTrack {
             track_id,
             disc: number(&track["disc_number"]).unwrap_or(1),
@@ -232,12 +237,16 @@ pub fn plan(
             isrc: text(&track["isrc"]),
         })
     };
-    let (tracks, album) = match kind {
+    let (tracks, album, album_incomplete) = match kind {
         JobKind::Track => (
             vec![planned(object).ok_or(PlanError::TrackUnavailable)?],
             &object["album"],
+            false,
         ),
         JobKind::Album => {
+            if id(&object["id"]).is_some_and(|served| served != requested) {
+                return Err(PlanError::OtherRelease);
+            }
             let page = &object["tracks"];
             let items = page["items"]
                 .as_array()
@@ -246,12 +255,24 @@ pub fn plan(
                 .as_u64()
                 .or_else(|| object["tracks_count"].as_u64())
                 .unwrap_or(items.len() as u64);
-            let incomplete =
-                total != items.len() as u64 || page["offset"].as_u64().unwrap_or(0) != 0;
+            let discs = items
+                .iter()
+                .filter_map(|track| number(&track["disc_number"]))
+                .chain(number(&object["discs_count"]))
+                .max()
+                .unwrap_or(1);
+            let positioned = |track: &&Value| {
+                number(&track["track_number"]).is_some_and(|number| number > 0)
+                    && (discs == 1 || number(&track["disc_number"]).is_some())
+            };
+            let incomplete = total != items.len() as u64
+                || page["offset"].as_u64().unwrap_or(0) != 0
+                || !items.iter().all(|track| positioned(&track));
             let tracks = if let Some(ids) = track_ids {
                 let mut missing = ids.clone();
                 let selected: Vec<_> = items
                     .iter()
+                    .filter(positioned)
                     .filter_map(planned)
                     .filter(|track| {
                         track
@@ -279,7 +300,7 @@ pub fn plan(
             if tracks.is_empty() {
                 return Err(PlanError::AlbumHasNoTracks);
             }
-            (tracks, object)
+            (tracks, object, incomplete)
         }
         JobKind::Playlist => {
             let items = object["tracks"]["items"]
@@ -293,7 +314,7 @@ pub fn plan(
                 .iter()
                 .map(|track| planned(track).ok_or(PlanError::PlaylistTrackUnavailable))
                 .collect::<Result<Vec<_>, _>>()?;
-            (tracks, &Value::Null)
+            (tracks, &Value::Null, false)
         }
     };
     let mut assets = Vec::new();
@@ -322,6 +343,7 @@ pub fn plan(
         upc: text(&object["upc"]).or_else(|| text(&album["upc"])),
         tracks,
         assets,
+        album_incomplete,
     })
 }
 
@@ -447,7 +469,7 @@ mod tests {
                 {"id": 12, "title": "Two", "disc_number": 2, "track_number": 1}
             ]}
         });
-        let plan = plan(JobKind::Album, &album, None).unwrap();
+        let plan = plan(JobKind::Album, "a1", &album, None).unwrap();
         assert_eq!(plan.upc.as_deref(), Some("0035100000000"));
         assert_eq!(plan.tracks.len(), 2);
         assert_eq!(plan.tracks[1].track_id, "12");
@@ -485,9 +507,9 @@ mod tests {
         ] {
             let album = json!({
                 "goodies": [{"url": url}],
-                "tracks": {"items": [{"id": 11}]},
+                "tracks": {"items": [{"id": 11, "track_number": 1}]},
             });
-            let plan = plan(JobKind::Album, &album, None).unwrap();
+            let plan = plan(JobKind::Album, "a1", &album, None).unwrap();
             let expected: Vec<_> = is_booklet
                 .then(|| (AssetKind::Booklet, url.to_owned()))
                 .into_iter()
@@ -505,7 +527,13 @@ mod tests {
         ]}});
         let request =
             CreateRequest::parse(br#"{"type":"album","id":"a1","track_ids":["13",11]}"#).unwrap();
-        let partial = plan(request.kind, &album, request.track_ids.as_ref()).unwrap();
+        let partial = plan(
+            request.kind,
+            &request.id,
+            &album,
+            request.track_ids.as_ref(),
+        )
+        .unwrap();
         assert_eq!(
             partial
                 .tracks
@@ -514,8 +542,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("11", 1, 2), ("13", 2, 4)]
         );
+        assert_eq!(album_incomplete(&album, &[11, 13]), false);
         assert_eq!(
-            plan(JobKind::Album, &album, Some(&BTreeSet::from([11, 99]))),
+            plan(
+                JobKind::Album,
+                "a1",
+                &album,
+                Some(&BTreeSet::from([11, 99]))
+            ),
             Err(PlanError::TrackNotInAlbum)
         );
         for body in [
@@ -546,23 +580,24 @@ mod tests {
     #[test]
     fn full_album_requires_a_complete_usable_track_list() {
         let short = crate::catalog::Resource::Entity(Kind::Album)
-            .normalize(r#"{"id":"a1","title":"Album","tracks_count":2,"tracks":{"items":[{"id":11,"title":"Track"}]}}"#)
+            .normalize(r#"{"id":"a1","title":"Album","tracks_count":2,"tracks":{"items":[{"id":11,"title":"Track","track_number":1}]}}"#)
             .unwrap()
             .unwrap();
         for album in [
             short,
-            json!({"tracks": {"offset": 1, "items": [{"id": 11}]}}),
-            json!({"tracks": {"total": 0, "items": [{"id": 11}]}}),
-            json!({"tracks": {"total": 2, "items": [{"id": 11}, {"id": ""}]}}),
+            json!({"tracks": {"offset": 1, "items": [{"id": 11, "track_number": 1}]}}),
+            json!({"tracks": {"total": 0, "items": [{"id": 11, "track_number": 1}]}}),
+            json!({"tracks": {"total": 2, "items": [{"id": 11, "track_number": 1}, {"id": ""}]}}),
         ] {
             assert_eq!(plan_error(&album), PlanError::AlbumTooLarge);
-            let selected = plan(JobKind::Album, &album, Some(&BTreeSet::from([11]))).unwrap();
+            let selected = plan(JobKind::Album, "a1", &album, Some(&BTreeSet::from([11]))).unwrap();
             assert_eq!(selected.tracks.len(), 1);
             assert_eq!(selected.tracks[0].track_id, "11");
+            assert_eq!(album_incomplete(&album, &[11]), true, "{album}");
         }
-        let tracks = |count: u64| json!({"tracks": {"total": count, "items": (1..=count).map(|id| json!({"id": id})).collect::<Vec<_>>()}});
+        let tracks = |count: u64| json!({"tracks": {"total": count, "items": (1..=count).map(|id| json!({"id": id, "track_number": id})).collect::<Vec<_>>()}});
         assert_eq!(
-            plan(JobKind::Album, &tracks(MAX_TRACKS as u64), None)
+            plan(JobKind::Album, "a1", &tracks(MAX_TRACKS as u64), None)
                 .unwrap()
                 .tracks
                 .len(),
@@ -573,20 +608,125 @@ mod tests {
             PlanError::AlbumTooLarge
         );
         assert_eq!(
-            plan(JobKind::Playlist, &tracks(MAX_TRACKS as u64 + 1), None),
+            plan(
+                JobKind::Playlist,
+                "p1",
+                &tracks(MAX_TRACKS as u64 + 1),
+                None
+            ),
             Err(PlanError::PlaylistTooLarge)
         );
     }
 
+    fn echo_harbor(edition: u8) -> Value {
+        let (id, upc, tracks) = match edition {
+            1 => (
+                "7100001",
+                "0000007100017",
+                &[(71011, 1, 1), (71012, 1, 2), (71013, 1, 3)][..],
+            ),
+            _ => (
+                "7100002",
+                "0000007100024",
+                &[
+                    (71021, 1, 1),
+                    (71022, 1, 2),
+                    (71023, 1, 3),
+                    (71024, 2, 1),
+                    (71025, 2, 2),
+                ][..],
+            ),
+        };
+        let titles = [
+            "Tidewater",
+            "Harbor Lights",
+            "Undertow",
+            "Lantern",
+            "Harbor Lights",
+        ];
+        json!({"id": id, "title": "Echo Harbor", "upc": upc, "tracks": {"total": tracks.len(), "items":
+            tracks.iter().zip(titles).enumerate().map(|(index, (&(id, disc, number), title))| json!({
+                "id": id, "title": title, "isrc": format!("ZZSYN26{:05}", index + 1),
+                "disc_number": disc, "track_number": number,
+            })).collect::<Vec<_>>()}})
+    }
+
+    fn positions(plan: &Plan) -> Vec<(&str, u32, u32)> {
+        plan.tracks
+            .iter()
+            .map(|track| (track.track_id.as_str(), track.disc, track.number))
+            .collect()
+    }
+
+    #[test]
+    fn album_plan_refuses_a_reply_for_another_edition() {
+        let first = echo_harbor(1);
+        assert_eq!(
+            plan(JobKind::Album, "7100002", &first, None),
+            Err(PlanError::OtherRelease)
+        );
+        assert_eq!(
+            plan(
+                JobKind::Album,
+                "7100002",
+                &first,
+                Some(&BTreeSet::from([71012]))
+            ),
+            Err(PlanError::OtherRelease)
+        );
+        let second = plan(JobKind::Album, "7100002", &echo_harbor(2), None).unwrap();
+        assert_eq!(positions(&second)[4], ("71025", 2, 2));
+    }
+
+    #[test]
+    fn multi_disc_album_plan_refuses_a_track_without_a_position() {
+        for field in ["disc_number", "track_number"] {
+            let mut album = echo_harbor(2);
+            album["tracks"]["items"][4][field] = Value::Null;
+            assert_eq!(
+                plan(JobKind::Album, "7100002", &album, None),
+                Err(PlanError::AlbumTooLarge),
+                "{field}"
+            );
+            assert_eq!(
+                plan(
+                    JobKind::Album,
+                    "7100002",
+                    &album,
+                    Some(&BTreeSet::from([71025]))
+                ),
+                Err(PlanError::AlbumTooLarge),
+                "{field}"
+            );
+        }
+        let mut single = echo_harbor(1);
+        for track in single["tracks"]["items"].as_array_mut().unwrap() {
+            track["disc_number"] = Value::Null;
+        }
+        let single = plan(JobKind::Album, "7100001", &single, None).unwrap();
+        assert_eq!(
+            positions(&single),
+            [("71011", 1, 1), ("71012", 1, 2), ("71013", 1, 3)]
+        );
+    }
+
     fn plan_error(value: &Value) -> PlanError {
-        plan(JobKind::Album, value, None).unwrap_err()
+        plan(JobKind::Album, "a1", value, None).unwrap_err()
+    }
+
+    fn album_incomplete(album: &Value, track_ids: &[u64]) -> Value {
+        let body = json!({"type": "album", "id": "a1", "track_ids": track_ids}).to_string();
+        let request = CreateRequest::parse(body.as_bytes()).unwrap();
+        let plan = plan(request.kind, &request.id, album, request.track_ids.as_ref()).unwrap();
+        let job = Job::new("j".into(), "owner".into(), &request, plan, 0);
+        job.summary()["album_incomplete"].clone()
     }
 
     #[test]
     fn track_plan_uses_album_upc() {
         let track = json!({"id": "5", "title": "T", "upc": "0035100000001", "track_number": 3,
             "cover": {"large": "https://images.example/c_600.jpg"}});
-        let plan = plan(JobKind::Track, &track, None).unwrap();
+        let plan = plan(JobKind::Track, "5", &track, None).unwrap();
         assert_eq!(plan.tracks[0].number, 3);
         assert_eq!(plan.upc.as_deref(), Some("0035100000001"));
         assert_eq!(plan.assets.len(), 1);
