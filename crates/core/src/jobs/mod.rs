@@ -613,6 +613,7 @@ mod tests {
             .unwrap();
         for album in [
             short,
+            json!({"tracks_count": 2, "tracks": {"total": 1, "items": [{"id": 11, "track_number": 1}]}}),
             json!({"tracks": {"offset": 1, "items": [{"id": 11, "track_number": 1}]}}),
             json!({"tracks": {"total": 0, "items": [{"id": 11, "track_number": 1}]}}),
             json!({"tracks": {"total": 2, "items": [{"id": 11, "track_number": 1}, {"id": ""}]}}),
@@ -704,6 +705,30 @@ mod tests {
         );
         let second = plan(JobKind::Album, "7100002", &echo_harbor(2), None).unwrap();
         assert_eq!(positions(&second)[4], ("71025", 2, 2));
+    }
+
+    #[test]
+    fn only_unambiguous_positions_can_be_selected_from_a_colliding_album() {
+        let mut album = echo_harbor(2);
+        album["tracks"]["items"][4]["disc_number"] = json!(1);
+        let select = |id| {
+            plan(
+                JobKind::Album,
+                "7100002",
+                &album,
+                Some(&BTreeSet::from([id])),
+            )
+        };
+        assert_eq!(
+            plan(JobKind::Album, "7100002", &album, None),
+            Err(PlanError::AlbumTooLarge)
+        );
+        for id in [71022, 71025] {
+            assert_eq!(select(id), Err(PlanError::AlbumTooLarge));
+        }
+        let subset = select(71024).unwrap();
+        assert!(subset.album_incomplete);
+        assert_eq!(positions(&subset), [("71024", 2, 1)]);
     }
 
     #[test]

@@ -320,6 +320,25 @@ mod tests {
     }
 
     #[test]
+    fn album_reuse_checks_recordings_at_each_position() {
+        let mut original = album("10", "0123456789012", &[1, 2]);
+        original.tracks[0].isrc = Some("ZZSYN2603101".into());
+        original.tracks[1].isrc = Some("ZZSYN2603102".into());
+        for id in ["10", "20"] {
+            let mut other = album(id, "123456789012", &[2, 1]);
+            other.tracks[0].isrc = Some("zz-syn-26-03102".into());
+            other.tracks[1].isrc = Some("ZZSYN2603101".into());
+            assert!(same_media(&original, &other));
+            other.tracks[0].isrc = Some("ZZSYN2603202".into());
+            assert!(!same_media(&original, &other));
+        }
+        let mut swapped = original.clone();
+        swapped.tracks[0].number = 2;
+        swapped.tracks[1].number = 1;
+        assert!(!same_media(&original, &swapped));
+    }
+
+    #[test]
     fn partial_failed_and_cancelled_jobs_do_not_block_equivalent_creation() {
         let mut job = album("10", "0123456789012", &[1, 2]);
         assert!(reusable(&job));
