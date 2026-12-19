@@ -1081,6 +1081,21 @@ mod tests {
     }
 
     #[test]
+    fn live_job_refusals_keep_their_own_error_codes() {
+        let parsed = CreateRequest::parse(br#"{"type":"album","id":"1","priority":"live"}"#);
+        let busy = |live| {
+            existing_creation(Created::Busy, &mut crate::RequestLog::default(), live).unwrap_err()
+        };
+        for (error, status, code) in [
+            (ApiError::from(parsed.unwrap_err()), 422, "live_track_only"),
+            (busy(true), 429, "live_jobs_in_flight_limit"),
+            (busy(false), 429, "jobs_in_flight_limit"),
+        ] {
+            assert_eq!((error.status(), error.code()), (status, code));
+        }
+    }
+
+    #[test]
     fn playlist_jobs_require_the_owner_key_even_among_download_callers() {
         let service_hash = hex(&Sha256::digest(b"service-key"));
         let config = json!({"service": {"key_sha256": service_hash, "scopes": ["download"]}});

@@ -1747,6 +1747,8 @@ mod tests {
     #[test]
     fn retry_reopens_only_failed_tracks_and_uses_one_key_slot() {
         let mut job = job("partial", 2, true);
+        job.tracks[1].isrc = Some("ZZSYN2600002".into());
+        let release = job.audio_key(1);
         let mut meta = Meta::default();
         assert_eq!(meta.admit(&job, 1, 0), Admission::Admitted);
         assert_eq!(
@@ -1780,6 +1782,7 @@ mod tests {
         assert_eq!(meta.jobs_in_flight(&job.key, now), 1);
         assert_eq!(job.tracks[0], before.tracks[0]);
         assert_eq!(job.assets, before.assets);
+        assert_eq!(job.audio_key(1), release);
         assert_eq!(job.tracks[1].attempts, 0);
         assert_eq!(job.tracks[1].error, None);
         assert_eq!(job.failure_reason, None);
@@ -2386,14 +2389,33 @@ mod tests {
         let mut album = job("j1", 1, false);
         meta.admit(&album, 1, 0);
         let first = go(&mut meta, &mut album, 0, 0);
-        let second = go(&mut meta, &mut album, 0, LEASE_MS + 1);
-        let ignored = meta.complete(&mut album, 0, first, failure(false), LEASE_MS + 2);
-        assert_eq!(ignored, Completion::default());
+        let second = go(&mut meta, &mut album, 0, LEASE_MS);
+        for outcome in [failure(false), stored("stale.flac")] {
+            let ignored = meta.complete(&mut album, 0, first, outcome, LEASE_MS + 2);
+            assert_eq!(ignored, Completion::default());
+        }
         assert_eq!(album.tracks[0].state, TaskState::Running);
         assert_eq!(meta.in_flight(), 1);
         meta.complete(&mut album, 0, second, stored("01-01.flac"), LEASE_MS + 3);
         assert_eq!(album.tracks[0].state, TaskState::Done);
         assert_eq!(meta.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_late_delivery_finishes_a_track_nobody_else_holds_exactly_once() {
+        let mut meta = Meta::default();
+        let mut album = job("j1", 1, true);
+        meta.admit(&album, 1, 0);
+        meta.complete_assets(&mut album, cover(), 0);
+        let token = go(&mut meta, &mut album, 0, 0);
+        // A refusal would still acknowledge the queue message and leave the track to the sweep.
+        let late = meta.complete(&mut album, 0, token, stored("01-01.flac"), LEASE_MS);
+        assert!(late.notify);
+        assert_eq!(album.status(), JobStatus::Done);
+        let finished = (album.clone(), meta.clone());
+        let repeat = meta.complete(&mut album, 0, token, stored("again.flac"), LEASE_MS + 1);
+        assert_eq!(repeat, Completion::default());
+        assert_eq!((album, meta), finished);
     }
 
     #[test]
