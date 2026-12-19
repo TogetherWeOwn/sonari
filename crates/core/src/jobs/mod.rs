@@ -578,6 +578,34 @@ mod tests {
     }
 
     #[test]
+    fn selecting_every_track_checks_recording_ids_even_when_the_album_and_upc_match() {
+        let mut album = json!({
+            "id": "820001", "upc": "0000000820001", "tracks": {"total": 2, "items": [
+                {"id": 82011, "title": "Signal", "isrc": "ZZSYN2601001", "disc_number": 1, "track_number": 1},
+                {"id": 82012, "title": "Signal", "isrc": "ZZSYN2601002", "disc_number": 2, "track_number": 1}
+            ]}
+        });
+        let selected = |album: &Value, body: &[u8]| {
+            let request = CreateRequest::parse(body).unwrap();
+            plan(request.kind, &request.id, album, request.track_ids.as_ref())
+        };
+        let original = br#"{"type":"album","id":"820001","quality":6,"track_ids":[82011,82012]}"#;
+        assert_eq!(
+            positions(&selected(&album, original).unwrap()),
+            [("82011", 1, 1), ("82012", 2, 1)]
+        );
+
+        album["tracks"]["items"][1]["id"] = json!(82022);
+        album["tracks"]["items"][1]["isrc"] = json!("ZZSYN2602002");
+        assert_eq!(selected(&album, original), Err(PlanError::TrackNotInAlbum));
+        let current = br#"{"type":"album","id":"820001","quality":6,"track_ids":[82011,82022]}"#;
+        let full = br#"{"type":"album","id":"820001","quality":6}"#;
+        let listed = selected(&album, full).unwrap();
+        assert_eq!(listed, selected(&album, current).unwrap());
+        assert_eq!(positions(&listed), [("82011", 1, 1), ("82022", 2, 1)]);
+    }
+
+    #[test]
     fn full_album_requires_a_complete_usable_track_list() {
         let short = crate::catalog::Resource::Entity(Kind::Album)
             .normalize(r#"{"id":"a1","title":"Album","tracks_count":2,"tracks":{"items":[{"id":11,"title":"Track","track_number":1}]}}"#)
