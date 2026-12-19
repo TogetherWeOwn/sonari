@@ -394,6 +394,10 @@ impl Job {
         }
     }
 
+    pub fn audio_key(&self, index: usize) -> Option<String> {
+        track_cache_key(&self.tracks.get(index)?.track_id, self.quality)
+    }
+
     pub fn same_album_selection(&self, other: &Self) -> bool {
         use super::{recording_key, AlbumRecordings};
         use crate::catalog::matching::same_upc;
@@ -2203,6 +2207,33 @@ mod tests {
         let second = go(&mut meta, &mut album, 1, 2_000);
         meta.complete(&mut album, 1, second, stored("01-02.flac"), 2_010);
         go(&mut meta, &mut other, 0, 4_000);
+    }
+
+    #[test]
+    fn album_reuse_checks_padded_upcs_in_either_direction() {
+        let first = job("first", 1, false);
+        for (code, expected) in [(" 035100000000 ", true), (" 0035100000001 ", false)] {
+            let mut other = job("other", 1, false);
+            other.upc = Some(code.into());
+            assert_eq!(first.same_album_selection(&other), expected);
+            assert_eq!(other.same_album_selection(&first), expected);
+            other.catalog_id = "alias".into();
+            assert_eq!(first.same_album_selection(&other), expected);
+            assert_eq!(other.same_album_selection(&first), expected);
+        }
+    }
+
+    #[test]
+    fn older_album_jobs_remain_readable_without_becoming_new_delivery_candidates() {
+        let current = job("current", 1, false);
+        let mut stored = serde_json::to_value(&current).unwrap();
+        stored
+            .as_object_mut()
+            .unwrap()
+            .remove("recording_scoped_audio");
+        let prior: Job = serde_json::from_value(stored).unwrap();
+        assert_eq!(prior.summary(), current.summary());
+        assert!(!prior.same_album_selection(&current));
     }
 
     #[test]

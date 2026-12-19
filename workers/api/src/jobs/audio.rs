@@ -158,7 +158,7 @@ pub(super) async fn retained(
         return None;
     }
     let bucket = env.bucket("DOWNLOADS").ok()?;
-    let key = track_cache_key(&task.track_id, job.quality)?;
+    let key = job.audio_key(index)?;
     let mut cached = read_track(&bucket, &key, job.quality, usage).await.ok()??;
     if cached.refresh_due(now_ms()) {
         cached.checked_at = read_checked(&bucket, &key, usage).await;
@@ -208,7 +208,8 @@ pub(super) async fn store_track(
     if recover_only {
         return Err(SourceError::fatal("retry_budget_exhausted"));
     }
-    let key = track_cache_key(&task.track_id, job.quality)
+    let key = job
+        .audio_key(index)
         .ok_or_else(|| SourceError::fatal("invalid_identifier"))?;
     let copy_only = matches!(lease, Lease::Copy(..));
     let mut cached = match lease {
@@ -727,6 +728,44 @@ mod tests {
             assert_eq!(result, Ok(expected));
             assert_eq!(fills.get(), expected);
         }
+    }
+
+    #[test]
+    fn retained_bytes_follow_the_recording_across_jobs_and_retries() {
+        use catalog_core::jobs::{plan, CreateRequest};
+        use serde_json::json;
+
+        let request = CreateRequest::parse(br#"{"type":"album","id":"10","quality":6}"#).unwrap();
+        let tracks = RefCell::new(HashMap::from([(
+            "audio/v1/42/6".to_owned(),
+            b"legacy".as_slice(),
+        )]));
+        let fetch = |id: &str, code: Option<&str>, source: &'static [u8]| {
+            let album = json!({"tracks":{"items":[{"id":42,"track_number":1,"isrc":code}]}});
+            let plan = plan(request.kind, &request.id, &album, None).unwrap();
+            let job = Job::new(id.into(), "owner".into(), &request, plan, 0);
+            let key = job.audio_key(0).unwrap();
+            drive(get_or_fill(
+                &mut R2Usage::default(),
+                async |_| Ok(tracks.borrow().get(&key).copied()),
+                async |_| {
+                    tracks.borrow_mut().insert(key.clone(), source);
+                    Ok(())
+                },
+            ))
+            .unwrap()
+        };
+        assert_eq!(fetch("a", Some("ZZSYN2600001"), b"original"), b"original");
+        assert_eq!(
+            fetch("b", Some(" zz-syn-26-00001 "), b"unused"),
+            b"original"
+        );
+        assert_eq!(fetch("c", Some("ZZSYN2600002"), b"remaster"), b"remaster");
+        assert_eq!(fetch("d", None, b"unknown"), b"unknown");
+        assert_eq!(fetch("d", None, b"retry"), b"unknown");
+        assert_eq!(fetch("e", Some("invalid"), b"fresh"), b"fresh");
+        assert_eq!(fetch("f", Some("ZZSYN2600001"), b"unused"), b"original");
+        assert_eq!(tracks.borrow()["audio/v1/42/6"], b"legacy");
     }
 
     #[test]
