@@ -25,7 +25,8 @@ pub fn track_retry_delay(attempt: u32, jitter: f64, retry_after: u32) -> u32 {
     delay.max(retry_after).min(MAX_RETRY_AFTER_SECONDS)
 }
 
-pub fn track_cache_key(id: &str, quality: u8) -> Option<String> {
+// Keep the serialized lock shared with older workers. It never authorizes a cache read.
+fn transfer_lock(id: &str, quality: u8) -> Option<String> {
     let id = id.parse::<u64>().ok().filter(|&id| id > 0)?;
     Some(format!("audio/v1/{id}/{quality}"))
 }
@@ -129,6 +130,17 @@ pub enum TrackStage {
 }
 
 impl TrackTask {
+    fn recording_code(&self) -> Option<String> {
+        self.isrc.as_deref().and_then(super::album_isrc)
+    }
+
+    pub fn matches_source(&self, id: &str, isrc: Option<&str>) -> bool {
+        super::recording_key(&self.track_id) == super::recording_key(id)
+            && self
+                .recording_code()
+                .is_none_or(|expected| isrc.and_then(super::album_isrc).as_ref() == Some(&expected))
+    }
+
     pub fn file_stem(&self, token: u64) -> String {
         match self.upload {
             Some(_) => format!("{}-{token}", self.stem),
@@ -263,6 +275,9 @@ pub struct Job {
     pub upc: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     album_incomplete: bool,
+    // Older jobs could copy another recording even when their planned ISRC matched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recording_scoped_audio: bool,
     pub created_at: u64,
     #[serde(default)]
     pub retry_started_at: Option<u64>,
@@ -369,6 +384,7 @@ impl Job {
             title: plan.title,
             upc: plan.upc,
             album_incomplete: plan.album_incomplete,
+            recording_scoped_audio: request.kind == JobKind::Album,
             created_at: now,
             retry_started_at: None,
             output_id: None,
@@ -395,9 +411,17 @@ impl Job {
     }
 
     pub fn audio_key(&self, index: usize) -> Option<String> {
-        track_cache_key(&self.tracks.get(index)?.track_id, self.quality)
+        let task = self.tracks.get(index)?;
+        let id = task.track_id.parse::<u64>().ok().filter(|&id| id > 0)?;
+        let quality = self.quality;
+        Some(match task.recording_code() {
+            Some(code) => format!("audio/v2/{id}/{quality}/{code}"),
+            // Without a recording code only this job's own copy and retry can use the bytes.
+            None => format!("tmp/audio/{}/{index}/{id}/{quality}", self.output_id()),
+        })
     }
 
+    /// Can this candidate satisfy the requested selection and its known recording codes?
     pub fn same_album_selection(&self, other: &Self) -> bool {
         use super::{recording_key, AlbumRecordings};
         use crate::catalog::matching::same_upc;
@@ -405,10 +429,13 @@ impl Job {
         fn upc(job: &Job) -> Option<&str> {
             job.upc
                 .as_deref()
+                .map(str::trim)
                 .filter(|s| s.bytes().any(|b| b != b'0') && s.bytes().all(|b| b.is_ascii_digit()))
         }
 
-        if self.album_incomplete != other.album_incomplete
+        if !self.recording_scoped_audio
+            || !other.recording_scoped_audio
+            || self.album_incomplete != other.album_incomplete
             || self.tracks.len() != other.tracks.len()
         {
             return false;
@@ -421,12 +448,17 @@ impl Job {
             return false;
         }
 
-        // Codes for a repeated ID may be present on different rows in the two jobs.
-        let mut recordings = AlbumRecordings::default();
-        for track in self.tracks.iter().chain(&other.tracks) {
-            recordings.observe(&track.track_id, track.isrc.as_deref());
+        // A repeated ID may have a code on only one row. Keep the two jobs' evidence separate.
+        fn recordings(job: &Job) -> AlbumRecordings {
+            let mut recordings = AlbumRecordings::default();
+            for track in &job.tracks {
+                recordings.observe(&track.track_id, track.isrc.as_deref());
+            }
+            recordings
         }
-        if !recordings.conflicts.is_empty() {
+        let candidate = recordings(self);
+        let requested = recordings(other);
+        if !candidate.conflicts.is_empty() || !requested.conflicts.is_empty() {
             return false;
         }
 
@@ -448,22 +480,17 @@ impl Job {
             let Some(prior) = positions.remove(&(track.disc, track.number)) else {
                 return false;
             };
-            if same_id {
-                return prior.track_id == track.track_id;
-            }
             let left = recording_key(&prior.track_id);
             let right = recording_key(&track.track_id);
-            if left == right {
-                return true;
-            }
-            if ids.contains(right) {
+            if (same_id && prior.track_id != track.track_id)
+                || (left != right && ids.contains(right))
+            {
                 return false;
             }
-            recordings
+            requested
                 .codes
-                .get(left)
-                .zip(recordings.codes.get(right))
-                .is_none_or(|(a, b)| a == b)
+                .get(right)
+                .is_none_or(|code| candidate.codes.get(left) == Some(code))
         })
     }
 
@@ -1056,7 +1083,7 @@ impl Meta {
         if task.retry_at > now {
             return Acquire::Later(seconds_until(task.retry_at, now));
         }
-        let audio_key = track_cache_key(&task.track_id, job.quality).filter(|_| !copy);
+        let audio_key = transfer_lock(&task.track_id, job.quality).filter(|_| !copy);
         let held = self.leases.iter().any(|lease| {
             (lease.job == job.id && lease.track == index)
                 || (audio_key.is_some() && lease.audio_key == audio_key)
@@ -2221,6 +2248,18 @@ mod tests {
             assert_eq!(first.same_album_selection(&other), expected);
             assert_eq!(other.same_album_selection(&first), expected);
         }
+    }
+
+    #[test]
+    fn a_fresh_source_must_confirm_the_planned_recording() {
+        let mut album = job("album", 1, false);
+        let track = &mut album.tracks[0];
+        assert!(track.matches_source("1", None));
+        track.isrc = Some("ZZSYN2600001".into());
+        assert!(track.matches_source("001", Some(" zz-syn-26-00001 ")));
+        assert!(!track.matches_source("2", Some("ZZSYN2600001")));
+        assert!(!track.matches_source("1", Some("ZZSYN2600002")));
+        assert!(!track.matches_source("1", None));
     }
 
     #[test]

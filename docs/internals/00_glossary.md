@@ -8,7 +8,7 @@
 - **Job**: a track, album or playlist download request (`POST /v1/jobs`), split into one task per track.
 - **Transfer**: fetching a track from upstream, limited by the account-wide transfer cap. A **copy** reuses retained audio from R2 instead.
 - **Live job**: a track job created with `priority: "live"`, for a track a player is waiting for. It has its own job limit and transfer slot, and `GET /v1/jobs/{id}/live` streams the raw bytes of its one transfer while it runs.
-- **Retained audio**: the reusable per-track objects under `audio/v1/` in R2.
+- **Retained audio**: audio shared across jobs by track ID, requested quality and normalized ISRC under `audio/v2/` in R2. Legacy `audio/v1/` objects lack recording evidence and stay untouched. Tracks without a usable ISRC use temporary storage scoped to one job.
 - **Test site**: a disposable workers.dev deployment of one commit, keyed `pr<N>` or a row slug, swept after 24 hours.
 - **Smoke canary**: the 15-minute self-check against synthetic fixtures.
 - **Request ID**: the `X-Request-Id` / `error.request_id` value used to find a request in Workers Logs.

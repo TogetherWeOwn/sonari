@@ -327,6 +327,9 @@ mod tests {
         let mut second = first.clone();
         first.tracks[0].isrc = Some("ZZSYN2603101".into());
         assert!(same_media(&first, &second));
+        assert!(!same_media(&second, &first));
+        second.tracks[1].isrc = Some(" zz-syn-26-03101 ".into());
+        assert!(same_media(&second, &first));
         second.tracks[1].isrc = Some("ZZSYN2603201".into());
         assert!(!same_media(&first, &second));
     }

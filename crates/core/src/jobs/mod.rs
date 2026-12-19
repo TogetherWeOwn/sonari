@@ -321,23 +321,29 @@ pub fn plan(
                     .into_iter()
                     .flatten()
                     .any(|count| count != items.len() as u64);
+            let album_track = |item: &Value| {
+                let mut track = planned(item)?;
+                let key = recording_key(&track.track_id);
+                if recordings.conflicts.contains(key) {
+                    return None;
+                }
+                // Every occurrence must check the same recording, even if only one lists its code.
+                if track.isrc.as_deref().and_then(album_isrc).is_none() {
+                    track.isrc = recordings.codes.get(key).cloned().or(track.isrc);
+                }
+                Some(track)
+            };
             let tracks = if let Some(ids) = track_ids {
                 let mut missing = ids.clone();
                 let selected: Vec<_> = items
                     .iter()
                     .filter(|track| position(track).and_then(|key| positions.get(&key)) == Some(&1))
-                    .filter_map(planned)
-                    .filter_map(|mut track| {
-                        let id = track.track_id.parse::<u64>().ok()?;
-                        let key = recording_key(&track.track_id);
-                        if recordings.conflicts.contains(key) || !missing.remove(&id) {
-                            return None;
-                        }
-                        // A repeat may supply the only known code for this selection.
-                        if track.isrc.as_deref().and_then(album_isrc).is_none() {
-                            track.isrc = recordings.codes.get(key).cloned().or(track.isrc);
-                        }
-                        Some(track)
+                    .filter_map(album_track)
+                    .filter(|track| {
+                        track
+                            .track_id
+                            .parse::<u64>()
+                            .is_ok_and(|id| missing.remove(&id))
                     })
                     .collect();
                 if !missing.is_empty() {
@@ -353,7 +359,7 @@ pub fn plan(
             } else {
                 items
                     .iter()
-                    .map(|track| planned(track).ok_or(PlanError::AlbumTooLarge))
+                    .map(|track| album_track(track).ok_or(PlanError::AlbumTooLarge))
                     .collect::<Result<Vec<_>, _>>()?
             };
             if tracks.is_empty() {
@@ -792,6 +798,10 @@ mod tests {
             let full = plan(JobKind::Album, "7100002", &album, None).unwrap();
             assert_eq!(full.tracks.len(), 5);
             assert!(!full.album_incomplete);
+            assert_eq!(
+                full.tracks[4].isrc.as_deref().and_then(album_isrc),
+                Some("ZZSYN2600002".into())
+            );
         }
         album["tracks"]["items"].as_array_mut().unwrap().reverse();
         let selection = plan(
