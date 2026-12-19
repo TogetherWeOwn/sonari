@@ -12,7 +12,7 @@ pub use signing::*;
 pub use upload::*;
 pub use usage::*;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -199,7 +199,7 @@ pub struct Plan {
     pub upc: Option<String>,
     pub tracks: Vec<PlannedTrack>,
     pub assets: Vec<(AssetKind, String)>,
-    /// The store listed fewer tracks than the album holds; only a track selection can plan one.
+    /// Only a selection can use an incomplete or inconsistent album listing.
     pub album_incomplete: bool,
 }
 
@@ -251,28 +251,36 @@ pub fn plan(
             let items = page["items"]
                 .as_array()
                 .ok_or(PlanError::AlbumHasNoTracks)?;
-            let total = page["total"]
-                .as_u64()
-                .or_else(|| object["tracks_count"].as_u64())
-                .unwrap_or(items.len() as u64);
-            let discs = items
-                .iter()
-                .filter_map(|track| number(&track["disc_number"]))
-                .chain(number(&object["discs_count"]))
-                .max()
-                .unwrap_or(1);
-            let positioned = |track: &&Value| {
-                number(&track["track_number"]).is_some_and(|number| number > 0)
-                    && (discs == 1 || number(&track["disc_number"]).is_some())
+            let discs = number(&object["discs_count"]);
+            let single_disc = discs.unwrap_or(1) == 1
+                && items
+                    .iter()
+                    .all(|track| number(&track["disc_number"]).unwrap_or(1) <= 1);
+            let position = |track: &Value| {
+                let disc = if single_disc && track["disc_number"].is_null() {
+                    1
+                } else {
+                    number(&track["disc_number"])?
+                };
+                let slot = number(&track["track_number"])?;
+                (disc > 0 && slot > 0 && discs.is_none_or(|count| disc <= count))
+                    .then_some((disc, slot))
             };
-            let incomplete = total != items.len() as u64
+            let mut positions = BTreeMap::new();
+            for key in items.iter().filter_map(position) {
+                *positions.entry(key).or_insert(0) += 1;
+            }
+            let incomplete = positions.len() != items.len()
                 || page["offset"].as_u64().unwrap_or(0) != 0
-                || !items.iter().all(|track| positioned(&track));
+                || [page["total"].as_u64(), object["tracks_count"].as_u64()]
+                    .into_iter()
+                    .flatten()
+                    .any(|count| count != items.len() as u64);
             let tracks = if let Some(ids) = track_ids {
                 let mut missing = ids.clone();
                 let selected: Vec<_> = items
                     .iter()
-                    .filter(positioned)
+                    .filter(|track| position(track).and_then(|key| positions.get(&key)) == Some(&1))
                     .filter_map(planned)
                     .filter(|track| {
                         track

@@ -1,7 +1,4 @@
-use catalog_core::{
-    catalog::matching::same_upc,
-    jobs::{hex, object_key, Job, JobKind, JobStatus, R2Usage},
-};
+use catalog_core::jobs::{hex, object_key, Job, JobKind, JobStatus, R2Usage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -143,28 +140,7 @@ fn same_media(left: &Job, right: &Job) -> bool {
     let same_id = left.catalog_id == right.catalog_id;
     match left.kind() {
         JobKind::Track => same_id || isrc(left).zip(isrc(right)).is_some_and(|(a, b)| a == b),
-        JobKind::Album if same_id => {
-            let selected: HashSet<_> = left.tracks.iter().map(|track| &track.track_id).collect();
-            selected == right.tracks.iter().map(|track| &track.track_id).collect()
-        }
-        JobKind::Album => {
-            let same_code = left
-                .upc
-                .as_deref()
-                .zip(right.upc.as_deref())
-                .is_some_and(|(a, b)| a.bytes().any(|byte| byte != b'0') && same_upc(a, b));
-            let positions = |job: &Job| {
-                job.tracks
-                    .iter()
-                    .map(|track| (track.disc, track.number))
-                    .collect::<HashSet<_>>()
-            };
-            if !same_code || left.tracks.len() != right.tracks.len() {
-                return false;
-            }
-            let selected = positions(left);
-            selected.len() == left.tracks.len() && selected == positions(right)
-        }
+        JobKind::Album => left.same_album_selection(right),
         JobKind::Playlist => false,
     }
 }
@@ -332,9 +308,12 @@ mod tests {
             other.tracks[0].isrc = Some("ZZSYN2603202".into());
             assert!(!same_media(&original, &other));
         }
+        let original = album("10", "0123456789012", &[1, 2]);
         let mut swapped = original.clone();
         swapped.tracks[0].number = 2;
         swapped.tracks[1].number = 1;
+        assert!(!same_media(&original, &swapped));
+        swapped.catalog_id = "20".into();
         assert!(!same_media(&original, &swapped));
     }
 

@@ -394,6 +394,59 @@ impl Job {
         }
     }
 
+    pub fn same_album_selection(&self, other: &Self) -> bool {
+        use crate::catalog::matching::{isrc, same_upc};
+
+        fn upc(job: &Job) -> Option<&str> {
+            job.upc
+                .as_deref()
+                .filter(|s| s.bytes().any(|b| b != b'0') && s.bytes().all(|b| b.is_ascii_digit()))
+        }
+
+        if self.album_incomplete != other.album_incomplete
+            || self.tracks.len() != other.tracks.len()
+        {
+            return false;
+        }
+        let same_id = self.catalog_id == other.catalog_id;
+        let same_release = upc(self)
+            .zip(upc(other))
+            .map_or(same_id, |(a, b)| same_upc(a, b));
+        if !same_release {
+            return false;
+        }
+
+        // A UPC alias can introduce new IDs, but a shared ID cannot move to another position.
+        let mut positions = BTreeMap::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for track in &self.tracks {
+            if positions
+                .insert((track.disc, track.number), track)
+                .is_some()
+            {
+                return false;
+            }
+            if !same_id {
+                ids.insert(&track.track_id);
+            }
+        }
+        other.tracks.iter().all(|track| {
+            let Some(prior) = positions.remove(&(track.disc, track.number)) else {
+                return false;
+            };
+            if prior.track_id != track.track_id && (same_id || ids.contains(&track.track_id)) {
+                return false;
+            }
+            prior.isrc == track.isrc
+                || prior
+                    .isrc
+                    .as_deref()
+                    .and_then(isrc)
+                    .zip(track.isrc.as_deref().and_then(isrc))
+                    .is_none_or(|(a, b)| a == b)
+        })
+    }
+
     pub fn is_live(&self) -> bool {
         self.priority == Priority::Live
     }

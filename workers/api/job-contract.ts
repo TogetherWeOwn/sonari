@@ -30,7 +30,7 @@ export interface Job {
   quality: JobQuality
   priority: JobPriority
   status: JobStatus
-  /** True when the store listed fewer usable tracks than the album holds; only an album job with track_ids can have one. */
+  /** True for a track_ids selection from an incomplete or inconsistent album listing. */
   album_incomplete?: boolean
   created_at_ms: number
   finished_at_ms: number | null
