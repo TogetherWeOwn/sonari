@@ -395,7 +395,8 @@ impl Job {
     }
 
     pub fn same_album_selection(&self, other: &Self) -> bool {
-        use crate::catalog::matching::{isrc, same_upc};
+        use super::{recording_key, AlbumRecordings};
+        use crate::catalog::matching::same_upc;
 
         fn upc(job: &Job) -> Option<&str> {
             job.upc
@@ -416,6 +417,15 @@ impl Job {
             return false;
         }
 
+        // Codes for a repeated ID may be present on different rows in the two jobs.
+        let mut recordings = AlbumRecordings::default();
+        for track in self.tracks.iter().chain(&other.tracks) {
+            recordings.observe(&track.track_id, track.isrc.as_deref());
+        }
+        if !recordings.conflicts.is_empty() {
+            return false;
+        }
+
         // A UPC alias can introduce new IDs, but a shared ID cannot move to another position.
         let mut positions = BTreeMap::new();
         let mut ids = std::collections::BTreeSet::new();
@@ -427,23 +437,29 @@ impl Job {
                 return false;
             }
             if !same_id {
-                ids.insert(&track.track_id);
+                ids.insert(recording_key(&track.track_id));
             }
         }
         other.tracks.iter().all(|track| {
             let Some(prior) = positions.remove(&(track.disc, track.number)) else {
                 return false;
             };
-            if prior.track_id != track.track_id && (same_id || ids.contains(&track.track_id)) {
+            if same_id {
+                return prior.track_id == track.track_id;
+            }
+            let left = recording_key(&prior.track_id);
+            let right = recording_key(&track.track_id);
+            if left == right {
+                return true;
+            }
+            if ids.contains(right) {
                 return false;
             }
-            prior.isrc == track.isrc
-                || prior
-                    .isrc
-                    .as_deref()
-                    .and_then(isrc)
-                    .zip(track.isrc.as_deref().and_then(isrc))
-                    .is_none_or(|(a, b)| a == b)
+            recordings
+                .codes
+                .get(left)
+                .zip(recordings.codes.get(right))
+                .is_none_or(|(a, b)| a == b)
         })
     }
 

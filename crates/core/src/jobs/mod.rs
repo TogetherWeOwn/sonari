@@ -215,6 +215,41 @@ pub enum PlanError {
     TrackUnavailable,
 }
 
+// Decimal IDs compare like track_ids and retained audio keys. Other catalog IDs are opaque.
+fn recording_key(id: &str) -> &str {
+    if id.bytes().all(|b| b.is_ascii_digit()) {
+        id.trim_start_matches('0')
+    } else {
+        id
+    }
+}
+
+fn album_isrc(code: &str) -> Option<String> {
+    crate::catalog::matching::isrc(code.trim())
+}
+
+#[derive(Default)]
+struct AlbumRecordings {
+    codes: BTreeMap<String, String>,
+    conflicts: BTreeSet<String>,
+}
+
+impl AlbumRecordings {
+    fn observe(&mut self, id: &str, code: Option<&str>) {
+        let Some(code) = code.and_then(album_isrc) else {
+            return;
+        };
+        let key = recording_key(id);
+        if let Some(prior) = self.codes.get(key) {
+            if prior != &code {
+                self.conflicts.insert(key.to_owned());
+            }
+        } else {
+            self.codes.insert(key.to_owned(), code);
+        }
+    }
+}
+
 pub fn plan(
     kind: JobKind,
     requested: &str,
@@ -251,7 +286,7 @@ pub fn plan(
             let items = page["items"]
                 .as_array()
                 .ok_or(PlanError::AlbumHasNoTracks)?;
-            let discs = number(&object["discs_count"]);
+            let discs = object["discs_count"].as_u64();
             let single_disc = discs.unwrap_or(1) == 1
                 && items
                     .iter()
@@ -263,14 +298,24 @@ pub fn plan(
                     number(&track["disc_number"])?
                 };
                 let slot = number(&track["track_number"])?;
-                (disc > 0 && slot > 0 && discs.is_none_or(|count| disc <= count))
+                (disc > 0 && slot > 0 && discs.is_none_or(|count| u64::from(disc) <= count))
                     .then_some((disc, slot))
             };
             let mut positions = BTreeMap::new();
-            for key in items.iter().filter_map(position) {
-                *positions.entry(key).or_insert(0) += 1;
+            let mut seen_discs = BTreeSet::new();
+            let mut recordings = AlbumRecordings::default();
+            for track in items {
+                if let Some(key) = position(track) {
+                    seen_discs.insert(key.0);
+                    *positions.entry(key).or_insert(0) += 1;
+                }
+                if let Some(id) = id(&track["id"]) {
+                    recordings.observe(&id, track["isrc"].as_str());
+                }
             }
             let incomplete = positions.len() != items.len()
+                || discs.is_some_and(|count| count != seen_discs.len() as u64)
+                || !recordings.conflicts.is_empty()
                 || page["offset"].as_u64().unwrap_or(0) != 0
                 || [page["total"].as_u64(), object["tracks_count"].as_u64()]
                     .into_iter()
@@ -282,11 +327,17 @@ pub fn plan(
                     .iter()
                     .filter(|track| position(track).and_then(|key| positions.get(&key)) == Some(&1))
                     .filter_map(planned)
-                    .filter(|track| {
-                        track
-                            .track_id
-                            .parse::<u64>()
-                            .is_ok_and(|id| missing.remove(&id))
+                    .filter_map(|mut track| {
+                        let id = track.track_id.parse::<u64>().ok()?;
+                        let key = recording_key(&track.track_id);
+                        if recordings.conflicts.contains(key) || !missing.remove(&id) {
+                            return None;
+                        }
+                        // A repeat may supply the only known code for this selection.
+                        if track.isrc.as_deref().and_then(album_isrc).is_none() {
+                            track.isrc = recordings.codes.get(key).cloned().or(track.isrc);
+                        }
+                        Some(track)
                     })
                     .collect();
                 if !missing.is_empty() {
@@ -742,6 +793,15 @@ mod tests {
             assert_eq!(full.tracks.len(), 5);
             assert!(!full.album_incomplete);
         }
+        album["tracks"]["items"].as_array_mut().unwrap().reverse();
+        let selection = plan(
+            JobKind::Album,
+            "7100002",
+            &album,
+            Some(&BTreeSet::from([71022])),
+        )
+        .unwrap();
+        assert_eq!(selection.tracks[0].isrc.as_deref(), Some("ZZSYN2600002"));
     }
 
     #[test]
