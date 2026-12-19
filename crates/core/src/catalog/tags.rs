@@ -4,8 +4,30 @@ use super::{
 };
 use crate::tagger::Tags;
 
+// A second album lookup supplies disc totals. Check its identity before either
+// the tagger or the cover fetch can use anything from that reply.
+fn verified_album<'a>(track: &Track, album: Option<&'a Album>) -> Option<&'a Album> {
+    use super::matching::release_code;
+
+    let full = album?;
+    let Some(embedded) = track.album.as_deref() else {
+        // Standalone tagging can be given the album directly.
+        return Some(full);
+    };
+    let original = embedded.upc.as_ref().map(ToString::to_string);
+    let extra = full.upc.as_ref().map(ToString::to_string);
+    let same_release = match (
+        release_code(original.as_deref()),
+        release_code(extra.as_deref()),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => embedded.id.to_string() == full.id.to_string(),
+    };
+    same_release.then_some(full)
+}
+
 pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
-    let album = album.or(track.album.as_deref());
+    let album = verified_album(track, album).or(track.album.as_deref());
     let credits = performers(track.credits.performers.as_deref().unwrap_or_default());
     let names = |list: Vec<super::ArtistName<'_>>| -> Vec<String> {
         list.into_iter()
@@ -64,6 +86,7 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
         isrc: track.isrc.clone(),
         upc: album
             .and_then(|album| album.upc.as_ref())
+            .or_else(|| track.album.as_ref()?.upc.as_ref())
             .map(ToString::to_string),
         label: track
             .label
@@ -105,7 +128,7 @@ pub fn cover_urls(track: &Track, album: Option<&Album>) -> Vec<String> {
     let image: Option<&Image> = track
         .image
         .as_ref()
-        .or_else(|| album.and_then(|album| album.image.as_ref()))
+        .or_else(|| verified_album(track, album)?.image.as_ref())
         .or_else(|| track.album.as_ref().and_then(|album| album.image.as_ref()));
     let Some(image) = image else {
         return Vec::new();

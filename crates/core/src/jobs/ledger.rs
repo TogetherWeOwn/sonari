@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{CreateRequest, JobKind, Plan, Priority, LIVE_JOBS_IN_FLIGHT_LIMIT};
+use crate::catalog::matching::release_code;
 
 pub const LEASE_MS: u64 = 20 * 60 * 1_000;
 pub const MAX_ATTEMPTS: u32 = 3;
@@ -310,11 +311,6 @@ pub enum JobStatus {
     Partial,
     Failed,
     Cancelled,
-}
-
-fn release_code(upc: Option<&str>) -> Option<&str> {
-    upc.map(|s| s.trim().trim_start_matches('0'))
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl Job {
