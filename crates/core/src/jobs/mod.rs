@@ -621,6 +621,10 @@ mod tests {
             .unwrap();
         for album in [
             short,
+            json!({"discs_count": 3, "tracks": {"items": [
+                {"id": 11, "disc_number": 1, "track_number": 7},
+                {"id": 12, "disc_number": 3, "track_number": 9}
+            ]}}),
             json!({"tracks_count": 2, "tracks": {"total": 1, "items": [{"id": 11, "track_number": 1}]}}),
             json!({"tracks": {"offset": 1, "items": [{"id": 11, "track_number": 1}]}}),
             json!({"tracks": {"total": 0, "items": [{"id": 11, "track_number": 1}]}}),
@@ -713,6 +717,31 @@ mod tests {
         );
         let second = plan(JobKind::Album, "7100002", &echo_harbor(2), None).unwrap();
         assert_eq!(positions(&second)[4], ("71025", 2, 2));
+    }
+
+    #[test]
+    fn a_repeated_album_id_cannot_select_between_conflicting_recordings() {
+        let mut album = echo_harbor(2);
+        album["tracks"]["items"][4]["id"] = json!("071022");
+        album["tracks"]["items"][4]["isrc"] = json!(" ZZSYN2600005 ");
+        for _ in 0..2 {
+            let select = |ids: Option<&BTreeSet<u64>>| plan(JobKind::Album, "7100002", &album, ids);
+            assert_eq!(select(None), Err(PlanError::AlbumTooLarge));
+            assert_eq!(
+                select(Some(&BTreeSet::from([71022]))),
+                Err(PlanError::AlbumTooLarge)
+            );
+            let safe = select(Some(&BTreeSet::from([71024]))).unwrap();
+            assert!(safe.album_incomplete);
+            assert_eq!(positions(&safe), [("71024", 2, 1)]);
+            album["tracks"]["items"].as_array_mut().unwrap().reverse();
+        }
+        for code in [json!(" zz-syn-26-00002 "), Value::Null] {
+            album["tracks"]["items"][4]["isrc"] = code;
+            let full = plan(JobKind::Album, "7100002", &album, None).unwrap();
+            assert_eq!(full.tracks.len(), 5);
+            assert!(!full.album_incomplete);
+        }
     }
 
     #[test]

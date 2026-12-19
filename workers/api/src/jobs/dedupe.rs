@@ -302,11 +302,14 @@ mod tests {
         original.tracks[1].isrc = Some("ZZSYN2603102".into());
         for id in ["10", "20"] {
             let mut other = album(id, "123456789012", &[2, 1]);
-            other.tracks[0].isrc = Some("zz-syn-26-03102".into());
+            other.tracks[0].isrc = Some(" zz-syn-26-03102 ".into());
             other.tracks[1].isrc = Some("ZZSYN2603101".into());
             assert!(same_media(&original, &other));
-            other.tracks[0].isrc = Some("ZZSYN2603202".into());
-            assert!(!same_media(&original, &other));
+            for code in ["ZZSYN2603202", " zz-syn-26-03202 "] {
+                other.tracks[0].isrc = Some(code.into());
+                assert!(!same_media(&original, &other));
+                assert!(!same_media(&other, &original));
+            }
         }
         let original = album("10", "0123456789012", &[1, 2]);
         let mut swapped = original.clone();
@@ -315,6 +318,17 @@ mod tests {
         assert!(!same_media(&original, &swapped));
         swapped.catalog_id = "20".into();
         assert!(!same_media(&original, &swapped));
+    }
+
+    #[test]
+    fn reuse_checks_codes_across_repeated_occurrences_of_an_id() {
+        let mut first = album("10", "0123456789012", &[1, 2]);
+        first.tracks[1].track_id = first.tracks[0].track_id.clone();
+        let mut second = first.clone();
+        first.tracks[0].isrc = Some("ZZSYN2603101".into());
+        assert!(same_media(&first, &second));
+        second.tracks[1].isrc = Some("ZZSYN2603201".into());
+        assert!(!same_media(&first, &second));
     }
 
     #[test]
