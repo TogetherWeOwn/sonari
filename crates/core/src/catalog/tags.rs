@@ -247,6 +247,8 @@ mod tests {
 
     #[test]
     fn supplemental_album_must_match_before_it_supplies_tags_or_artwork() {
+        use serde_json::json;
+
         let track = track(
             r#"{
             "id": 2, "title": "B", "media_number": 2, "track_number": 1,
@@ -260,14 +262,19 @@ mod tests {
         assert_eq!(original.track_total, None);
         assert_eq!(artwork, ["https://images.example/original.jpg"]);
         for (id, upc, verified) in [
-            ("other", None, false),
-            ("a", Some("0000007100031"), false),
-            ("other", Some("0000007100031"), false),
-            ("other", Some("0000"), false),
-            ("a", None, true),
-            ("alias", Some(" 7100024 "), true),
+            ("other", json!(null), false),
+            ("a", json!(" 0000007100031 "), false),
+            ("other", json!("0000007100031"), false),
+            ("other", json!("0000"), false),
+            ("a", json!(null), true),
+            ("a", json!("0000"), true),
+            ("a", json!(0), true),
+            ("a", json!(""), true),
+            ("a", json!("   "), true),
+            ("a", json!("bogus"), true),
+            ("alias", json!(" 7100024 "), true),
         ] {
-            let album: Album = serde_json::from_value(serde_json::json!({
+            let album: Album = serde_json::from_value(json!({
                 "id": id, "title": "Full album", "upc": upc, "media_count": 2,
                 "tracks": {"items": [{"id": 2, "title": "B", "media_number": 2}]},
                 "image": {"large": "https://images.example/full.jpg"}
@@ -275,6 +282,7 @@ mod tests {
             .unwrap();
             let tags = track_tags(&track, Some(&album));
             let covers = cover_urls(&track, Some(&album));
+            assert_eq!(tags.upc.as_deref(), Some("0000007100024"), "{id} {upc}");
             if verified {
                 assert_eq!(tags.album.as_deref(), Some("Full album"));
                 assert_eq!(tags.track_total, Some(1));
