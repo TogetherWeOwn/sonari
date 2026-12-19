@@ -223,6 +223,47 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_album_must_match_before_it_supplies_tags_or_artwork() {
+        let track = track(
+            r#"{
+            "id": 2, "title": "B", "media_number": 2, "track_number": 1,
+            "album": {"id": "a", "title": "Original", "upc": "0000007100024", "media_count": 2,
+                      "image": {"large": "https://images.example/original.jpg"}}
+        }"#,
+        );
+        let original = track_tags(&track, None);
+        let artwork = cover_urls(&track, None);
+        assert_eq!(original.album.as_deref(), Some("Original"));
+        assert_eq!(original.track_total, None);
+        assert_eq!(artwork, ["https://images.example/original.jpg"]);
+        for (id, upc, verified) in [
+            ("other", None, false),
+            ("a", Some("0000007100031"), false),
+            ("other", Some("0000007100031"), false),
+            ("other", Some("0000"), false),
+            ("a", None, true),
+            ("alias", Some(" 7100024 "), true),
+        ] {
+            let album: Album = serde_json::from_value(serde_json::json!({
+                "id": id, "title": "Full album", "upc": upc, "media_count": 2,
+                "tracks": {"items": [{"id": 2, "title": "B", "media_number": 2}]},
+                "image": {"large": "https://images.example/full.jpg"}
+            }))
+            .unwrap();
+            let tags = track_tags(&track, Some(&album));
+            let covers = cover_urls(&track, Some(&album));
+            if verified {
+                assert_eq!(tags.album.as_deref(), Some("Full album"));
+                assert_eq!(tags.track_total, Some(1));
+                assert_eq!(covers, ["https://images.example/full.jpg"]);
+            } else {
+                assert_eq!(tags, original, "{id} {upc:?}");
+                assert_eq!(covers, artwork, "{id} {upc:?}");
+            }
+        }
+    }
+
+    #[test]
     fn counts_tracks_per_disc_from_a_full_album() {
         let track = track(r#"{"id": 2, "title": "B", "media_number": 2, "track_number": 1}"#);
         let album: Album = serde_json::from_str(
