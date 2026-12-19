@@ -1,3 +1,4 @@
+use super::matching::release_code;
 use super::upstream::{Album, Image, Track};
 use super::{
     artists, cover_image, credited_composers, performer_composers, performers, replaygain_values,
@@ -7,8 +8,6 @@ use crate::tagger::Tags;
 // A second album lookup supplies disc totals. Check its identity before either
 // the tagger or the cover fetch can use anything from that reply.
 fn verified_album<'a>(track: &Track, album: Option<&'a Album>) -> Option<&'a Album> {
-    use super::matching::release_code;
-
     let full = album?;
     let Some(embedded) = track.album.as_deref() else {
         // Standalone tagging can be given the album directly.
@@ -24,6 +23,12 @@ fn verified_album<'a>(track: &Track, album: Option<&'a Album>) -> Option<&'a Alb
         _ => embedded.id.to_string() == full.id.to_string(),
     };
     same_release.then_some(full)
+}
+
+fn album_upc(album: &Album) -> Option<String> {
+    let code = album.upc.as_ref()?.to_string();
+    release_code(Some(&code))?;
+    Some(code)
 }
 
 pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
@@ -84,10 +89,12 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
         album_artists,
         composers,
         isrc: track.isrc.clone(),
-        upc: album
-            .and_then(|album| album.upc.as_ref())
-            .or_else(|| track.album.as_ref()?.upc.as_ref())
-            .map(ToString::to_string),
+        // Preserve the selected barcode, including leading zeros lost in a numeric alias.
+        upc: track
+            .album
+            .as_deref()
+            .and_then(album_upc)
+            .or_else(|| album.and_then(album_upc)),
         label: track
             .label
             .as_ref()
@@ -263,6 +270,7 @@ mod tests {
         assert_eq!(artwork, ["https://images.example/original.jpg"]);
         for (id, upc, verified) in [
             ("other", json!(null), false),
+            ("a", json!("0000007100031"), false),
             ("a", json!(" 0000007100031 "), false),
             ("other", json!("0000007100031"), false),
             ("other", json!("0000"), false),
