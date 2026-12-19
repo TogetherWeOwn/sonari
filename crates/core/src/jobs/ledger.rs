@@ -2269,7 +2269,8 @@ mod tests {
         stored
             .as_object_mut()
             .unwrap()
-            .remove("recording_scoped_audio");
+            .remove("position_scoped_audio");
+        stored["recording_scoped_audio"] = json!(true);
         let prior: Job = serde_json::from_value(stored).unwrap();
         assert_eq!(prior.summary(), current.summary());
         assert!(!prior.same_album_selection(&current));

@@ -786,6 +786,38 @@ mod tests {
     }
 
     #[test]
+    fn retained_album_bytes_belong_to_one_release_and_position() {
+        let mut job = album_job("first", "42", 6, Some("ZZSYN2600001"));
+        job.upc = Some("0000007100024".into());
+        let tracks = RefCell::new(HashMap::new());
+        let fetch = |job: &Job, source: &'static [u8]| {
+            let key = job.audio_key(0).unwrap();
+            drive(get_or_fill(
+                &mut R2Usage::default(),
+                async |_| Ok(tracks.borrow().get(&key).copied()),
+                async |_| {
+                    tracks.borrow_mut().insert(key.clone(), source);
+                    Ok(())
+                },
+            ))
+            .unwrap()
+        };
+        assert_eq!(fetch(&job, b"original"), b"original");
+        let mut next = job.clone();
+        next.id = "second".into();
+        next.catalog_id = "alias".into();
+        next.upc = Some(" 7100024 ".into());
+        assert_eq!(fetch(&next, b"unused"), b"original");
+        next.tracks[0].disc = 2;
+        assert_eq!(fetch(&next, b"disc two"), b"disc two");
+        next.tracks[0].number = 2;
+        assert_eq!(fetch(&next, b"track two"), b"track two");
+        next.upc = Some("0000007100031".into());
+        assert_eq!(fetch(&next, b"other edition"), b"other edition");
+        assert_eq!(fetch(&job, b"unused"), b"original");
+    }
+
+    #[test]
     fn a_storage_read_failure_cannot_trigger_an_upstream_transfer() {
         let error = SourceError::retryable("storage_error");
         let result = get_or_fill::<u8>(
