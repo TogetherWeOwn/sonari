@@ -275,9 +275,9 @@ pub struct Job {
     pub upc: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     album_incomplete: bool,
-    // Older jobs could copy another recording even when their planned ISRC matched.
+    // Older jobs could have the right plan but copy files tagged for a different position.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    recording_scoped_audio: bool,
+    position_scoped_audio: bool,
     pub created_at: u64,
     #[serde(default)]
     pub retry_started_at: Option<u64>,
@@ -310,6 +310,11 @@ pub enum JobStatus {
     Partial,
     Failed,
     Cancelled,
+}
+
+fn release_code(upc: Option<&str>) -> Option<&str> {
+    upc.map(|s| s.trim().trim_start_matches('0'))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl Job {
@@ -384,7 +389,7 @@ impl Job {
             title: plan.title,
             upc: plan.upc,
             album_incomplete: plan.album_incomplete,
-            recording_scoped_audio: request.kind == JobKind::Album,
+            position_scoped_audio: request.kind == JobKind::Album,
             created_at: now,
             retry_started_at: None,
             output_id: None,
@@ -414,6 +419,21 @@ impl Job {
         let task = self.tracks.get(index)?;
         let id = task.track_id.parse::<u64>().ok().filter(|&id| id > 0)?;
         let quality = self.quality;
+        // A copy delivers the tagged object verbatim, including the album and slot.
+        if self.kind() == JobKind::Album {
+            let release = match release_code(self.upc.as_deref()) {
+                Some(upc) => format!("upc-{upc}"),
+                None => format!("album-{}", self.catalog_id),
+            };
+            let slot = format!("{release}/{}/{}", task.disc, task.number);
+            return Some(match task.recording_code() {
+                Some(code) => format!("audio/v3/{id}/{quality}/{code}/{slot}"),
+                None => format!(
+                    "tmp/audio/v3/{}/{index}/{id}/{quality}/{slot}",
+                    self.output_id()
+                ),
+            });
+        }
         Some(match task.recording_code() {
             Some(code) => format!("audio/v2/{id}/{quality}/{code}"),
             // Without a recording code only this job's own copy and retry can use the bytes.
@@ -421,29 +441,73 @@ impl Job {
         })
     }
 
+    /// The track lookup can describe another occurrence of a repeated recording.
+    /// Use the album plan for placement on both the initial write and later tag repairs.
+    pub fn delivery_tags(
+        &self,
+        index: usize,
+        source: &crate::catalog::upstream::Track,
+        mut tags: crate::tagger::Tags,
+    ) -> Option<crate::tagger::Tags> {
+        let task = self.tracks.get(index)?;
+        if !task.matches_source(&source.id.to_string(), source.isrc.as_deref()) {
+            return None;
+        }
+        if self.kind() != JobKind::Album {
+            return Some(tags);
+        }
+
+        let album = source.album.as_deref();
+        let upc = album.and_then(|a| a.upc.as_ref()).map(ToString::to_string);
+        let embedded = release_code(upc.as_deref());
+        let tagged = release_code(tags.upc.as_deref());
+        let planned = release_code(self.upc.as_deref());
+        // The embedded album and supplemental tag lookup must agree with the plan.
+        let release = planned.or(embedded).or(tagged);
+        if [embedded, tagged]
+            .into_iter()
+            .flatten()
+            .any(|code| Some(code) != release)
+        {
+            return None;
+        }
+        if album.is_some_and(|a| a.id.to_string() != self.catalog_id)
+            && (planned.is_none() || planned != embedded.or(tagged))
+        {
+            return None;
+        }
+        if planned.is_some() {
+            tags.upc = self.upc.as_deref().map(|s| s.trim().to_owned());
+        } else if tagged.is_none() {
+            tags.upc = upc;
+        }
+        tags.album = tags.album.or_else(|| self.title.clone());
+        if tags.disc_number.unwrap_or(1) != task.disc {
+            tags.track_total = None;
+        }
+        tags.disc_total = tags.disc_total.filter(|&total| total >= task.disc);
+        tags.track_total = tags.track_total.filter(|&total| total >= task.number);
+        tags.disc_number = Some(task.disc);
+        tags.track_number = Some(task.number);
+        Some(tags)
+    }
+
     /// Can this candidate satisfy the requested selection and its known recording codes?
     pub fn same_album_selection(&self, other: &Self) -> bool {
         use super::{recording_key, AlbumRecordings};
-        use crate::catalog::matching::same_upc;
 
-        fn upc(job: &Job) -> Option<&str> {
-            job.upc
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| s.bytes().any(|b| b != b'0') && s.bytes().all(|b| b.is_ascii_digit()))
-        }
-
-        if !self.recording_scoped_audio
-            || !other.recording_scoped_audio
+        if !self.position_scoped_audio
+            || !other.position_scoped_audio
             || self.album_incomplete != other.album_incomplete
             || self.tracks.len() != other.tracks.len()
         {
             return false;
         }
         let same_id = self.catalog_id == other.catalog_id;
-        let same_release = upc(self)
-            .zip(upc(other))
-            .map_or(same_id, |(a, b)| same_upc(a, b));
+        let same_release = match release_code(other.upc.as_deref()) {
+            Some(expected) => release_code(self.upc.as_deref()) == Some(expected),
+            None => same_id,
+        };
         if !same_release {
             return false;
         }
@@ -2260,6 +2324,33 @@ mod tests {
         assert!(!track.matches_source("2", Some("ZZSYN2600001")));
         assert!(!track.matches_source("1", Some("ZZSYN2600002")));
         assert!(!track.matches_source("1", None));
+    }
+
+    #[test]
+    fn album_tags_use_the_planned_occurrence_and_reject_conflicting_editions() {
+        use crate::catalog::{tags::track_tags, upstream::Track};
+
+        let mut album = job("album", 1, false);
+        album.tracks[0].disc = 2;
+        album.tracks[0].number = 3;
+        let mut source: Track = serde_json::from_value(json!({
+            "id": 1, "title": "Repeat", "media_number": 1, "track_number": 1,
+            "album": {"id": "alias", "title": "Synthetic", "upc": "35100000000",
+                      "tracks_count": 4, "media_count": 1}
+        }))
+        .unwrap();
+        let tags = album
+            .delivery_tags(0, &source, track_tags(&source, None))
+            .unwrap();
+        assert_eq!((tags.disc_number, tags.track_number), (Some(2), Some(3)));
+        assert_eq!((tags.disc_total, tags.track_total), (None, None));
+        let mut conflict = track_tags(&source, None);
+        conflict.upc = Some("35100000001".into());
+        assert!(album.delivery_tags(0, &source, conflict).is_none());
+        source.album.as_mut().unwrap().upc = None;
+        assert!(album
+            .delivery_tags(0, &source, track_tags(&source, None))
+            .is_none());
     }
 
     #[test]
