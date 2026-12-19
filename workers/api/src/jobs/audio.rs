@@ -285,9 +285,9 @@ pub(super) async fn store_track(
                         "file_fetch_failed"
                     };
                     let result = async {
-                        if !task.matches_source(&source.id.to_string(), source.isrc.as_deref()) {
-                            return Err(SourceError::fatal("source_changed"));
-                        }
+                        let tags = job
+                            .delivery_tags(index, &source, tags)
+                            .ok_or_else(|| SourceError::fatal("source_changed"))?;
                         let track = cost::timed(
                             Phase::TagStart,
                             TaggedTrack::tag(
@@ -336,9 +336,9 @@ pub(super) async fn store_track(
         )
         .await;
         if let Ok((source, tags, true)) = tags {
-            if !task.matches_source(&source.id.to_string(), source.isrc.as_deref()) {
-                return Err(SourceError::fatal("source_changed"));
-            }
+            let tags = job
+                .delivery_tags(index, &source, tags)
+                .ok_or_else(|| SourceError::fatal("source_changed"))?;
             let skipped = cached.has_tags(&tags.fingerprint());
             worker::console_log!(
                 "{}",
@@ -754,15 +754,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retained_bytes_follow_the_recording_across_jobs_and_retries() {
+    fn retained_store() -> impl Fn(&Job, &'static [u8]) -> &'static [u8] {
         let tracks = RefCell::new(HashMap::from([(
             "audio/v1/42/6".to_owned(),
             b"legacy".as_slice(),
         )]));
-        let fetch = |id: &str, code: Option<&str>, source: &'static [u8]| {
-            let key = album_job(id, "42", 6, code).audio_key(0).unwrap();
-            drive(get_or_fill(
+        move |job, source| {
+            let key = job.audio_key(0).unwrap();
+            let bytes = drive(get_or_fill(
                 &mut R2Usage::default(),
                 async |_| Ok(tracks.borrow().get(&key).copied()),
                 async |_| {
@@ -770,7 +769,17 @@ mod tests {
                     Ok(())
                 },
             ))
-            .unwrap()
+            .unwrap();
+            assert_eq!(tracks.borrow()["audio/v1/42/6"], b"legacy");
+            bytes
+        }
+    }
+
+    #[test]
+    fn retained_bytes_follow_the_recording_across_jobs_and_retries() {
+        let store = retained_store();
+        let fetch = |id: &str, code: Option<&str>, source: &'static [u8]| {
+            store(&album_job(id, "42", 6, code), source)
         };
         assert_eq!(fetch("a", Some("ZZSYN2600001"), b"original"), b"original");
         assert_eq!(
@@ -782,7 +791,26 @@ mod tests {
         assert_eq!(fetch("d", None, b"retry"), b"unknown");
         assert_eq!(fetch("e", Some("invalid"), b"fresh"), b"fresh");
         assert_eq!(fetch("f", Some("ZZSYN2600001"), b"unused"), b"original");
-        assert_eq!(tracks.borrow()["audio/v1/42/6"], b"legacy");
+    }
+
+    #[test]
+    fn retained_album_bytes_belong_to_one_release_and_position() {
+        let mut job = album_job("first", "42", 6, Some("ZZSYN2600001"));
+        job.upc = Some("0000007100024".into());
+        let fetch = retained_store();
+        assert_eq!(fetch(&job, b"original"), b"original");
+        let mut next = job.clone();
+        next.id = "second".into();
+        next.catalog_id = "alias".into();
+        next.upc = Some(" 7100024 ".into());
+        assert_eq!(fetch(&next, b"unused"), b"original");
+        next.tracks[0].disc = 2;
+        assert_eq!(fetch(&next, b"disc two"), b"disc two");
+        next.tracks[0].number = 2;
+        assert_eq!(fetch(&next, b"track two"), b"track two");
+        next.upc = Some("0000007100031".into());
+        assert_eq!(fetch(&next, b"other edition"), b"other edition");
+        assert_eq!(fetch(&job, b"unused"), b"original");
     }
 
     #[test]
