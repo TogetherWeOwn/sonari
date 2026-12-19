@@ -12,7 +12,7 @@ pub use signing::*;
 pub use upload::*;
 pub use usage::*;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -199,7 +199,7 @@ pub struct Plan {
     pub upc: Option<String>,
     pub tracks: Vec<PlannedTrack>,
     pub assets: Vec<(AssetKind, String)>,
-    /// The store listed fewer tracks than the album holds; only a track selection can plan one.
+    /// Only a selection can use an incomplete or inconsistent album listing.
     pub album_incomplete: bool,
 }
 
@@ -213,6 +213,41 @@ pub enum PlanError {
     PlaylistTrackUnavailable,
     TrackNotInAlbum,
     TrackUnavailable,
+}
+
+// Decimal IDs compare like track_ids and retained audio keys. Other catalog IDs are opaque.
+fn recording_key(id: &str) -> &str {
+    if id.bytes().all(|b| b.is_ascii_digit()) {
+        id.trim_start_matches('0')
+    } else {
+        id
+    }
+}
+
+fn album_isrc(code: &str) -> Option<String> {
+    crate::catalog::matching::isrc(code.trim())
+}
+
+#[derive(Default)]
+struct AlbumRecordings {
+    codes: BTreeMap<String, String>,
+    conflicts: BTreeSet<String>,
+}
+
+impl AlbumRecordings {
+    fn observe(&mut self, id: &str, code: Option<&str>) {
+        let Some(code) = code.and_then(album_isrc) else {
+            return;
+        };
+        let key = recording_key(id);
+        if let Some(prior) = self.codes.get(key) {
+            if prior != &code {
+                self.conflicts.insert(key.to_owned());
+            }
+        } else {
+            self.codes.insert(key.to_owned(), code);
+        }
+    }
 }
 
 pub fn plan(
@@ -251,29 +286,59 @@ pub fn plan(
             let items = page["items"]
                 .as_array()
                 .ok_or(PlanError::AlbumHasNoTracks)?;
-            let total = page["total"]
-                .as_u64()
-                .or_else(|| object["tracks_count"].as_u64())
-                .unwrap_or(items.len() as u64);
-            let discs = items
-                .iter()
-                .filter_map(|track| number(&track["disc_number"]))
-                .chain(number(&object["discs_count"]))
-                .max()
-                .unwrap_or(1);
-            let positioned = |track: &&Value| {
-                number(&track["track_number"]).is_some_and(|number| number > 0)
-                    && (discs == 1 || number(&track["disc_number"]).is_some())
+            let discs = object["discs_count"].as_u64();
+            let single_disc = discs.unwrap_or(1) == 1
+                && items
+                    .iter()
+                    .all(|track| number(&track["disc_number"]).unwrap_or(1) <= 1);
+            let position = |track: &Value| {
+                let disc = if single_disc && track["disc_number"].is_null() {
+                    1
+                } else {
+                    number(&track["disc_number"])?
+                };
+                let slot = number(&track["track_number"])?;
+                (disc > 0 && slot > 0 && discs.is_none_or(|count| u64::from(disc) <= count))
+                    .then_some((disc, slot))
             };
-            let incomplete = total != items.len() as u64
+            let mut positions = BTreeMap::new();
+            let mut seen_discs = BTreeSet::new();
+            let mut recordings = AlbumRecordings::default();
+            for track in items {
+                if let Some(key) = position(track) {
+                    seen_discs.insert(key.0);
+                    *positions.entry(key).or_insert(0) += 1;
+                }
+                if let Some(id) = id(&track["id"]) {
+                    recordings.observe(&id, track["isrc"].as_str());
+                }
+            }
+            let incomplete = positions.len() != items.len()
+                || discs.is_some_and(|count| count != seen_discs.len() as u64)
+                || !recordings.conflicts.is_empty()
                 || page["offset"].as_u64().unwrap_or(0) != 0
-                || !items.iter().all(|track| positioned(&track));
+                || [page["total"].as_u64(), object["tracks_count"].as_u64()]
+                    .into_iter()
+                    .flatten()
+                    .any(|count| count != items.len() as u64);
+            let album_track = |item: &Value| {
+                let mut track = planned(item)?;
+                let key = recording_key(&track.track_id);
+                if recordings.conflicts.contains(key) {
+                    return None;
+                }
+                // Every occurrence must check the same recording, even if only one lists its code.
+                if track.isrc.as_deref().and_then(album_isrc).is_none() {
+                    track.isrc = recordings.codes.get(key).cloned().or(track.isrc);
+                }
+                Some(track)
+            };
             let tracks = if let Some(ids) = track_ids {
                 let mut missing = ids.clone();
                 let selected: Vec<_> = items
                     .iter()
-                    .filter(positioned)
-                    .filter_map(planned)
+                    .filter(|track| position(track).and_then(|key| positions.get(&key)) == Some(&1))
+                    .filter_map(album_track)
                     .filter(|track| {
                         track
                             .track_id
@@ -294,7 +359,7 @@ pub fn plan(
             } else {
                 items
                     .iter()
-                    .map(|track| planned(track).ok_or(PlanError::AlbumTooLarge))
+                    .map(|track| album_track(track).ok_or(PlanError::AlbumTooLarge))
                     .collect::<Result<Vec<_>, _>>()?
             };
             if tracks.is_empty() {
@@ -578,6 +643,34 @@ mod tests {
     }
 
     #[test]
+    fn selecting_every_track_checks_recording_ids_even_when_the_album_and_upc_match() {
+        let mut album = json!({
+            "id": "820001", "upc": "0000000820001", "tracks": {"total": 2, "items": [
+                {"id": 82011, "title": "Signal", "isrc": "ZZSYN2601001", "disc_number": 1, "track_number": 1},
+                {"id": 82012, "title": "Signal", "isrc": "ZZSYN2601002", "disc_number": 2, "track_number": 1}
+            ]}
+        });
+        let selected = |album: &Value, body: &[u8]| {
+            let request = CreateRequest::parse(body).unwrap();
+            plan(request.kind, &request.id, album, request.track_ids.as_ref())
+        };
+        let original = br#"{"type":"album","id":"820001","quality":6,"track_ids":[82011,82012]}"#;
+        assert_eq!(
+            positions(&selected(&album, original).unwrap()),
+            [("82011", 1, 1), ("82012", 2, 1)]
+        );
+
+        album["tracks"]["items"][1]["id"] = json!(82022);
+        album["tracks"]["items"][1]["isrc"] = json!("ZZSYN2602002");
+        assert_eq!(selected(&album, original), Err(PlanError::TrackNotInAlbum));
+        let current = br#"{"type":"album","id":"820001","quality":6,"track_ids":[82011,82022]}"#;
+        let full = br#"{"type":"album","id":"820001","quality":6}"#;
+        let listed = selected(&album, full).unwrap();
+        assert_eq!(listed, selected(&album, current).unwrap());
+        assert_eq!(positions(&listed), [("82011", 1, 1), ("82022", 2, 1)]);
+    }
+
+    #[test]
     fn full_album_requires_a_complete_usable_track_list() {
         let short = crate::catalog::Resource::Entity(Kind::Album)
             .normalize(r#"{"id":"a1","title":"Album","tracks_count":2,"tracks":{"items":[{"id":11,"title":"Track","track_number":1}]}}"#)
@@ -585,6 +678,11 @@ mod tests {
             .unwrap();
         for album in [
             short,
+            json!({"discs_count": 3, "tracks": {"items": [
+                {"id": 11, "disc_number": 1, "track_number": 7},
+                {"id": 12, "disc_number": 3, "track_number": 9}
+            ]}}),
+            json!({"tracks_count": 2, "tracks": {"total": 1, "items": [{"id": 11, "track_number": 1}]}}),
             json!({"tracks": {"offset": 1, "items": [{"id": 11, "track_number": 1}]}}),
             json!({"tracks": {"total": 0, "items": [{"id": 11, "track_number": 1}]}}),
             json!({"tracks": {"total": 2, "items": [{"id": 11, "track_number": 1}, {"id": ""}]}}),
@@ -676,6 +774,68 @@ mod tests {
         );
         let second = plan(JobKind::Album, "7100002", &echo_harbor(2), None).unwrap();
         assert_eq!(positions(&second)[4], ("71025", 2, 2));
+    }
+
+    #[test]
+    fn a_repeated_album_id_cannot_select_between_conflicting_recordings() {
+        let mut album = echo_harbor(2);
+        album["tracks"]["items"][4]["id"] = json!("071022");
+        album["tracks"]["items"][4]["isrc"] = json!(" ZZSYN2600005 ");
+        for _ in 0..2 {
+            let select = |ids: Option<&BTreeSet<u64>>| plan(JobKind::Album, "7100002", &album, ids);
+            assert_eq!(select(None), Err(PlanError::AlbumTooLarge));
+            assert_eq!(
+                select(Some(&BTreeSet::from([71022]))),
+                Err(PlanError::AlbumTooLarge)
+            );
+            let safe = select(Some(&BTreeSet::from([71024]))).unwrap();
+            assert!(safe.album_incomplete);
+            assert_eq!(positions(&safe), [("71024", 2, 1)]);
+            album["tracks"]["items"].as_array_mut().unwrap().reverse();
+        }
+        for code in [json!(" zz-syn-26-00002 "), Value::Null] {
+            album["tracks"]["items"][4]["isrc"] = code;
+            let full = plan(JobKind::Album, "7100002", &album, None).unwrap();
+            assert_eq!(full.tracks.len(), 5);
+            assert!(!full.album_incomplete);
+            assert_eq!(
+                full.tracks[4].isrc.as_deref().and_then(album_isrc),
+                Some("ZZSYN2600002".into())
+            );
+        }
+        album["tracks"]["items"].as_array_mut().unwrap().reverse();
+        let selection = plan(
+            JobKind::Album,
+            "7100002",
+            &album,
+            Some(&BTreeSet::from([71022])),
+        )
+        .unwrap();
+        assert_eq!(selection.tracks[0].isrc.as_deref(), Some("ZZSYN2600002"));
+    }
+
+    #[test]
+    fn only_unambiguous_positions_can_be_selected_from_a_colliding_album() {
+        let mut album = echo_harbor(2);
+        album["tracks"]["items"][4]["disc_number"] = json!(1);
+        let select = |id| {
+            plan(
+                JobKind::Album,
+                "7100002",
+                &album,
+                Some(&BTreeSet::from([id])),
+            )
+        };
+        assert_eq!(
+            plan(JobKind::Album, "7100002", &album, None),
+            Err(PlanError::AlbumTooLarge)
+        );
+        for id in [71022, 71025] {
+            assert_eq!(select(id), Err(PlanError::AlbumTooLarge));
+        }
+        let subset = select(71024).unwrap();
+        assert!(subset.album_incomplete);
+        assert_eq!(positions(&subset), [("71024", 2, 1)]);
     }
 
     #[test]

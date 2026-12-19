@@ -1,3 +1,4 @@
+pub use catalog_core::catalog::matching::isrc;
 use catalog_core::catalog::{me::Me, meta::Meta, Resource};
 use catalog_core::resolve::Kind;
 
@@ -163,21 +164,6 @@ pub fn search_term(query: &Query) -> Result<&str, ApiError> {
         return Err(ApiError::INVALID_SEARCH_QUERY);
     }
     Ok(term)
-}
-
-/// ISO 3901: country (2 letters), registrant (3 alphanumerics), year + designation (7 digits).
-pub fn isrc(term: &str) -> Option<String> {
-    let code: String = term
-        .chars()
-        .filter(|character| *character != '-')
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let bytes = code.as_bytes();
-    (bytes.len() == 12
-        && bytes[..2].iter().all(u8::is_ascii_uppercase)
-        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
-        && bytes[5..].iter().all(u8::is_ascii_digit))
-    .then_some(code)
 }
 
 #[cfg(test)]

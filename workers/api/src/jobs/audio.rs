@@ -5,8 +5,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use catalog_core::jobs::{
-    object_key, single_part_md5, track_cache_key, Job, R2Usage, StoredFile, UploadCheckpoint,
-    SOURCE_ETAG_METADATA,
+    object_key, single_part_md5, Job, R2Usage, StoredFile, UploadCheckpoint, SOURCE_ETAG_METADATA,
 };
 use catalog_core::tagger::{Format, Tags};
 use catalog_core::track_file::FORMATS;
@@ -26,6 +25,7 @@ const TAG_REPAIR_AGE_MS: u64 = 60_000;
 const OPEN_POLL_MS: u64 = 20;
 const TAG_REFRESH_AGE_MS: u64 = 86_400_000;
 const HANDOFF_FRESH_MS: u64 = 300_000;
+const SOURCE_KEY_METADATA: &str = "source-key";
 
 struct CachedTrack {
     object: Object,
@@ -158,7 +158,7 @@ pub(super) async fn retained(
         return None;
     }
     let bucket = env.bucket("DOWNLOADS").ok()?;
-    let key = track_cache_key(&task.track_id, job.quality)?;
+    let key = job.audio_key(index)?;
     let mut cached = read_track(&bucket, &key, job.quality, usage).await.ok()??;
     if cached.refresh_due(now_ms()) {
         cached.checked_at = read_checked(&bucket, &key, usage).await;
@@ -185,6 +185,9 @@ pub(super) async fn store_track(
 ) -> Result<Stored, SourceError> {
     let task = &job.tracks[index];
     let token = lease.token();
+    let key = job
+        .audio_key(index)
+        .ok_or_else(|| SourceError::fatal("invalid_identifier"))?;
     let bucket = env
         .bucket("DOWNLOADS")
         .map_err(|_| SourceError::retryable("storage_unavailable"))?;
@@ -196,11 +199,12 @@ pub(super) async fn store_track(
             .map_err(|_| SourceError::retryable("storage_error"))?;
         if object.is_some_and(|object| {
             let metadata = object.custom_metadata().unwrap_or_default();
-            upload.matches_object(
-                object.size(),
-                &object.etag(),
-                metadata.get(SOURCE_ETAG_METADATA).map(String::as_str),
-            )
+            metadata.get(SOURCE_KEY_METADATA) == Some(&key)
+                && upload.matches_object(
+                    object.size(),
+                    &object.etag(),
+                    metadata.get(SOURCE_ETAG_METADATA).map(String::as_str),
+                )
         }) {
             return Ok(Stored::File(upload.file.clone(), true));
         }
@@ -208,11 +212,12 @@ pub(super) async fn store_track(
     if recover_only {
         return Err(SourceError::fatal("retry_budget_exhausted"));
     }
-    let key = track_cache_key(&task.track_id, job.quality)
-        .ok_or_else(|| SourceError::fatal("invalid_identifier"))?;
     let copy_only = matches!(lease, Lease::Copy(..));
     let mut cached = match lease {
         Lease::Copy(_, Retained(cached)) => {
+            if cached.object.key() != key {
+                return Err(SourceError::retryable("source_changed"));
+            }
             if !handed_off {
                 crate::cost::cache(true);
             }
@@ -262,7 +267,7 @@ pub(super) async fn store_track(
                     )
                     .await;
                     usage.add(tag_usage);
-                    let ((_, tags, complete), original) = match result {
+                    let ((source, tags, complete), original) = match result {
                         Ok(both) => both,
                         Err((error, original)) => {
                             if let Some(key) = original
@@ -280,6 +285,9 @@ pub(super) async fn store_track(
                         "file_fetch_failed"
                     };
                     let result = async {
+                        if !task.matches_source(&source.id.to_string(), source.isrc.as_deref()) {
+                            return Err(SourceError::fatal("source_changed"));
+                        }
                         let track = cost::timed(
                             Phase::TagStart,
                             TaggedTrack::tag(
@@ -327,7 +335,10 @@ pub(super) async fn store_track(
             ),
         )
         .await;
-        if let Ok((_, tags, true)) = tags {
+        if let Ok((source, tags, true)) = tags {
+            if !task.matches_source(&source.id.to_string(), source.isrc.as_deref()) {
+                return Err(SourceError::fatal("source_changed"));
+            }
             let skipped = cached.has_tags(&tags.fingerprint());
             worker::console_log!(
                 "{}",
@@ -471,6 +482,7 @@ async fn copy_track(
 ) -> Result<(), SourceError> {
     let storage_error = || SourceError::retryable("storage_error");
     let bytes = source.size();
+    let source_key = source.key();
     let Ok(ResponseBody::Stream(body)) = source.body().ok_or_else(storage_error)?.response_body()
     else {
         return Err(storage_error());
@@ -485,10 +497,10 @@ async fn copy_track(
             content_type: Some(content_type.to_owned()),
             ..HttpMetadata::default()
         })
-        .custom_metadata(HashMap::from([(
-            SOURCE_ETAG_METADATA.to_owned(),
-            source_etag,
-        )]));
+        .custom_metadata(HashMap::from([
+            (SOURCE_ETAG_METADATA.to_owned(), source_etag),
+            (SOURCE_KEY_METADATA.to_owned(), source_key),
+        ]));
     if let Some(md5) = md5 {
         put = put.md5(md5);
     }
@@ -707,12 +719,25 @@ mod tests {
         assert!(discards_original(None));
     }
 
+    fn album_job(job_id: &str, id: &str, quality: u8, code: Option<&str>) -> Job {
+        use catalog_core::jobs::{plan, CreateRequest};
+        use serde_json::json;
+
+        let mut request = CreateRequest::parse(br#"{"type":"album","id":"10"}"#).unwrap();
+        request.quality = quality;
+        let album = json!({"tracks":{"items":[{"id":id,"track_number":1,"isrc":code}]}});
+        let plan = plan(request.kind, &request.id, &album, None).unwrap();
+        Job::new(job_id.into(), "owner".into(), &request, plan, 0)
+    }
+
     #[test]
     fn jobs_reuse_complete_audio_by_track_and_requested_quality() {
         let tracks = RefCell::new(HashMap::new());
         let fills = Cell::new(0);
         for (id, quality, expected) in [("42", 6, 1), ("0042", 6, 1), ("42", 27, 2), ("43", 6, 3)] {
-            let key = track_cache_key(id, quality).unwrap();
+            let key = album_job("test", id, quality, Some("ZZSYN2600001"))
+                .audio_key(0)
+                .unwrap();
             let result = get_or_fill(
                 &mut R2Usage::default(),
                 async |_| Ok(tracks.borrow().get(&key).copied()),
@@ -727,6 +752,37 @@ mod tests {
             assert_eq!(result, Ok(expected));
             assert_eq!(fills.get(), expected);
         }
+    }
+
+    #[test]
+    fn retained_bytes_follow_the_recording_across_jobs_and_retries() {
+        let tracks = RefCell::new(HashMap::from([(
+            "audio/v1/42/6".to_owned(),
+            b"legacy".as_slice(),
+        )]));
+        let fetch = |id: &str, code: Option<&str>, source: &'static [u8]| {
+            let key = album_job(id, "42", 6, code).audio_key(0).unwrap();
+            drive(get_or_fill(
+                &mut R2Usage::default(),
+                async |_| Ok(tracks.borrow().get(&key).copied()),
+                async |_| {
+                    tracks.borrow_mut().insert(key.clone(), source);
+                    Ok(())
+                },
+            ))
+            .unwrap()
+        };
+        assert_eq!(fetch("a", Some("ZZSYN2600001"), b"original"), b"original");
+        assert_eq!(
+            fetch("b", Some(" zz-syn-26-00001 "), b"unused"),
+            b"original"
+        );
+        assert_eq!(fetch("c", Some("ZZSYN2600002"), b"remaster"), b"remaster");
+        assert_eq!(fetch("d", None, b"unknown"), b"unknown");
+        assert_eq!(fetch("d", None, b"retry"), b"unknown");
+        assert_eq!(fetch("e", Some("invalid"), b"fresh"), b"fresh");
+        assert_eq!(fetch("f", Some("ZZSYN2600001"), b"unused"), b"original");
+        assert_eq!(tracks.borrow()["audio/v1/42/6"], b"legacy");
     }
 
     #[test]

@@ -71,6 +71,18 @@ impl Match {
     }
 }
 
+/// ISO 3901: country (2 letters), registrant (3 alphanumerics), year + designation (7 digits).
+pub fn isrc(term: &str) -> Option<String> {
+    let mut code = term.replace('-', "");
+    code.make_ascii_uppercase();
+    let bytes = code.as_bytes();
+    (bytes.len() == 12
+        && bytes[..2].iter().all(u8::is_ascii_uppercase)
+        && bytes[2..5].iter().all(u8::is_ascii_alphanumeric)
+        && bytes[5..].iter().all(u8::is_ascii_digit))
+    .then_some(code)
+}
+
 /// Normalise a UPC/EAN/GTIN to the 13-digit form the store uses.
 pub fn upc(input: &str) -> Option<String> {
     let digits = input.trim();

@@ -1,7 +1,4 @@
-use catalog_core::{
-    catalog::matching::same_upc,
-    jobs::{hex, object_key, Job, JobKind, JobStatus, R2Usage},
-};
+use catalog_core::jobs::{hex, object_key, Job, JobKind, JobStatus, R2Usage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -143,28 +140,7 @@ fn same_media(left: &Job, right: &Job) -> bool {
     let same_id = left.catalog_id == right.catalog_id;
     match left.kind() {
         JobKind::Track => same_id || isrc(left).zip(isrc(right)).is_some_and(|(a, b)| a == b),
-        JobKind::Album if same_id => {
-            let selected: HashSet<_> = left.tracks.iter().map(|track| &track.track_id).collect();
-            selected == right.tracks.iter().map(|track| &track.track_id).collect()
-        }
-        JobKind::Album => {
-            let same_code = left
-                .upc
-                .as_deref()
-                .zip(right.upc.as_deref())
-                .is_some_and(|(a, b)| a.bytes().any(|byte| byte != b'0') && same_upc(a, b));
-            let positions = |job: &Job| {
-                job.tracks
-                    .iter()
-                    .map(|track| (track.disc, track.number))
-                    .collect::<HashSet<_>>()
-            };
-            if !same_code || left.tracks.len() != right.tracks.len() {
-                return false;
-            }
-            let selected = positions(left);
-            selected.len() == left.tracks.len() && selected == positions(right)
-        }
+        JobKind::Album => left.same_album_selection(right),
         JobKind::Playlist => false,
     }
 }
@@ -317,6 +293,45 @@ mod tests {
             &album("10", "0123456789012", &[1, 3])
         ));
         assert!(!same_media(&original, &album("10", "0123456789012", &[1])));
+    }
+
+    #[test]
+    fn album_reuse_checks_recordings_at_each_position() {
+        let mut original = album("10", "0123456789012", &[1, 2]);
+        original.tracks[0].isrc = Some("ZZSYN2603101".into());
+        original.tracks[1].isrc = Some("ZZSYN2603102".into());
+        for id in ["10", "20"] {
+            let mut other = album(id, "123456789012", &[2, 1]);
+            other.tracks[0].isrc = Some(" zz-syn-26-03102 ".into());
+            other.tracks[1].isrc = Some("ZZSYN2603101".into());
+            assert!(same_media(&original, &other));
+            for code in ["ZZSYN2603202", " zz-syn-26-03202 "] {
+                other.tracks[0].isrc = Some(code.into());
+                assert!(!same_media(&original, &other));
+                assert!(!same_media(&other, &original));
+            }
+        }
+        let original = album("10", "0123456789012", &[1, 2]);
+        let mut swapped = original.clone();
+        swapped.tracks[0].number = 2;
+        swapped.tracks[1].number = 1;
+        assert!(!same_media(&original, &swapped));
+        swapped.catalog_id = "20".into();
+        assert!(!same_media(&original, &swapped));
+    }
+
+    #[test]
+    fn reuse_checks_codes_across_repeated_occurrences_of_an_id() {
+        let mut first = album("10", "0123456789012", &[1, 2]);
+        first.tracks[1].track_id = first.tracks[0].track_id.clone();
+        let mut second = first.clone();
+        first.tracks[0].isrc = Some("ZZSYN2603101".into());
+        assert!(same_media(&first, &second));
+        assert!(!same_media(&second, &first));
+        second.tracks[1].isrc = Some(" zz-syn-26-03101 ".into());
+        assert!(same_media(&second, &first));
+        second.tracks[1].isrc = Some("ZZSYN2603201".into());
+        assert!(!same_media(&first, &second));
     }
 
     #[test]
