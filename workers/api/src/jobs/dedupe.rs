@@ -200,8 +200,8 @@ mod tests {
             id,
             6,
             json!({
-                "upc": upc, "tracks": { "items": selected.iter().map(|number| {
-                    json!({"id": format!("{id}{number}"), "disc_number": 1, "track_number": number})
+                "title": "Album", "upc": upc, "tracks": { "items": selected.iter().map(|number| {
+                    json!({"id": format!("{id}{number}"), "title": "Track", "disc_number": 1, "track_number": number})
                 }).collect::<Vec<_>>() }
             }),
         )
@@ -318,6 +318,53 @@ mod tests {
         assert!(!same_media(&original, &swapped));
         swapped.catalog_id = "20".into();
         assert!(!same_media(&original, &swapped));
+    }
+
+    #[test]
+    fn a_shared_barcode_reuses_only_the_release_with_the_same_printed_titles() {
+        // Every edition here shares its barcode, recording codes and layout.
+        let edition = |id: u32, change: &dyn Fn(&mut Value)| {
+            let mut album = json!({
+                "title": "Harbour Rooms", "version": null, "upc": "0600123000118",
+                "tracks": {"items": [
+                    {"id": id + 1, "title": "First Light", "isrc": "ZZSYN2604001", "disc_number": 1, "track_number": 1},
+                    {"id": id + 2, "title": "Afterglow", "isrc": "ZZSYN2604002", "disc_number": 2, "track_number": 1}
+                ]}
+            });
+            change(&mut album);
+            planned_job(JobKind::Album, &id.to_string(), 6, album)
+        };
+        let original = edition(830_100, &|_| {});
+        assert!(same_media(&original, &edition(830_200, &|_| {})));
+        for (path, printed) in [
+            ("/title", json!("Harbour Rooms (Deluxe)")),
+            ("/title", Value::Null),
+            ("/version", json!("Deluxe Edition")),
+            ("/tracks/items/1/title", json!("Quarry Hymn")),
+            ("/tracks/items/1/title", Value::Null),
+            ("/tracks/items/1/version", json!("Live")),
+        ] {
+            let change = |album: &mut Value| {
+                let (parent, field) = path.rsplit_once('/').unwrap();
+                album.pointer_mut(parent).unwrap()[field] = printed.clone();
+            };
+            let other = edition(830_200, &change);
+            assert!(!same_media(&original, &other), "{path} {printed}");
+            assert!(!same_media(&other, &original), "{path} {printed}");
+            // One catalog ID stays one release when the store corrects a title.
+            let corrected = edition(830_100, &change);
+            assert!(same_media(&original, &corrected), "{path} {printed}");
+        }
+
+        // A job stored before printed titles were recorded proves only its own catalog ID.
+        let mut stored = serde_json::to_value(&original).unwrap();
+        stored.as_object_mut().unwrap().remove("printed");
+        for track in stored["tracks"].as_array_mut().unwrap() {
+            track.as_object_mut().unwrap().remove("printed");
+        }
+        let stored: Job = serde_json::from_value(stored).unwrap();
+        assert!(same_media(&stored, &original));
+        assert!(!same_media(&stored, &edition(830_200, &|_| {})));
     }
 
     #[test]
