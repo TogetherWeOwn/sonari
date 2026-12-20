@@ -94,6 +94,8 @@ pub struct TrackTask {
     pub disc: u32,
     pub number: u32,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    printed: Option<String>,
     pub isrc: Option<String>,
     pub stem: String,
     pub state: TaskState,
@@ -273,6 +275,9 @@ pub struct Job {
     pub catalog_id: String,
     pub quality: u8,
     pub title: Option<String>,
+    // Absent on older jobs, which then prove only their own catalog ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    printed: Option<String>,
     pub upc: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     album_incomplete: bool,
@@ -331,6 +336,7 @@ impl Job {
                     disc: track.disc,
                     number: track.number,
                     title: track.title,
+                    printed: track.printed,
                     isrc: track.isrc,
                     stem,
                     state: TaskState::Queued,
@@ -383,6 +389,7 @@ impl Job {
             catalog_id: request.id.clone(),
             quality: request.quality,
             title: plan.title,
+            printed: plan.printed,
             upc: plan.upc,
             album_incomplete: plan.album_incomplete,
             position_scoped_audio: request.kind == JobKind::Album,
@@ -504,7 +511,10 @@ impl Job {
             Some(expected) => release_code(self.upc.as_deref()) == Some(expected),
             None => same_id,
         };
-        if !same_release {
+        // Editions can share a barcode. Another catalog ID must also print the same titles.
+        let same_print =
+            |a: &Option<String>, b: &Option<String>| same_id || (a.is_some() && a == b);
+        if !same_release || !same_print(&self.printed, &other.printed) {
             return false;
         }
 
@@ -544,6 +554,7 @@ impl Job {
             let right = recording_key(&track.track_id);
             if (same_id && prior.track_id != track.track_id)
                 || (left != right && ids.contains(right))
+                || !same_print(&prior.printed, &track.printed)
             {
                 return false;
             }
@@ -1942,6 +1953,7 @@ mod tests {
         };
         let plan = Plan {
             title: Some("Synthetic".into()),
+            printed: Some("Synthetic".into()),
             upc: Some("0035100000000".into()),
             tracks: (1..=tracks)
                 .map(|number| PlannedTrack {
@@ -1949,6 +1961,7 @@ mod tests {
                     disc: 1,
                     number,
                     title: None,
+                    printed: Some("Track".into()),
                     isrc: None,
                 })
                 .collect(),
@@ -3265,10 +3278,12 @@ mod tests {
             disc: 1,
             number,
             title: None,
+            printed: None,
             isrc: None,
         };
         let plan = Plan {
             title: None,
+            printed: None,
             upc: None,
             tracks: vec![track(1), track(1), track(0)],
             assets: vec![

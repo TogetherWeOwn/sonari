@@ -190,12 +190,14 @@ pub struct PlannedTrack {
     pub disc: u32,
     pub number: u32,
     pub title: Option<String>,
+    pub printed: Option<String>,
     pub isrc: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Plan {
     pub title: Option<String>,
+    pub printed: Option<String>,
     pub upc: Option<String>,
     pub tracks: Vec<PlannedTrack>,
     pub assets: Vec<(AssetKind, String)>,
@@ -222,6 +224,15 @@ fn recording_key(id: &str) -> &str {
     } else {
         id
     }
+}
+
+/// The title as the release prints it. The store keeps wording such as "Deluxe Edition" apart.
+fn printed_title(object: &Value) -> Option<String> {
+    let title = object["title"].as_str().filter(|title| !title.is_empty())?;
+    Some(match object["version"].as_str() {
+        Some(version) if !version.is_empty() => format!("{title} ({version})"),
+        _ => title.to_owned(),
+    })
 }
 
 fn album_isrc(code: &str) -> Option<String> {
@@ -269,6 +280,7 @@ pub fn plan(
             disc: number(&track["disc_number"]).unwrap_or(1),
             number: number(&track["track_number"]).unwrap_or(0),
             title: text(&track["title"]),
+            printed: printed_title(track),
             isrc: text(&track["isrc"]),
         })
     };
@@ -405,6 +417,7 @@ pub fn plan(
     }
     Ok(Plan {
         title: text(&object["title"]),
+        printed: printed_title(object),
         upc: text(&object["upc"]).or_else(|| text(&album["upc"])),
         tracks,
         assets,
