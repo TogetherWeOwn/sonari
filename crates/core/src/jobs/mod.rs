@@ -190,14 +190,14 @@ pub struct PlannedTrack {
     pub disc: u32,
     pub number: u32,
     pub title: Option<String>,
-    pub printed: Option<String>,
+    pub printed: Option<Printed>,
     pub isrc: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Plan {
     pub title: Option<String>,
-    pub printed: Option<String>,
+    pub printed: Option<Printed>,
     pub upc: Option<String>,
     pub tracks: Vec<PlannedTrack>,
     pub assets: Vec<(AssetKind, String)>,
@@ -226,12 +226,23 @@ fn recording_key(id: &str) -> &str {
     }
 }
 
-/// The title as the release prints it. The store keeps wording such as "Deluxe Edition" apart.
-fn printed_title(object: &Value) -> Option<String> {
-    let title = object["title"].as_str().filter(|title| !title.is_empty())?;
-    Some(match object["version"].as_str() {
-        Some(version) if !version.is_empty() => format!("{title} ({version})"),
-        _ => title.to_owned(),
+/// The title delivered tags show. A version the title already names stays apart, because
+/// "Alive" from a live edition and "Alive" from a studio edition tag the same.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Printed {
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hidden: Option<String>,
+}
+
+fn printed_title(object: &Value) -> Option<Printed> {
+    let title = object["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())?;
+    let (title, hidden) = crate::catalog::tags::shown_title(title, object["version"].as_str());
+    Some(Printed {
+        title,
+        hidden: hidden.map(str::to_owned),
     })
 }
 

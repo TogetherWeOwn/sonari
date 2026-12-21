@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{CreateRequest, JobKind, Plan, Priority, LIVE_JOBS_IN_FLIGHT_LIMIT};
+use super::{CreateRequest, JobKind, Plan, Printed, Priority, LIVE_JOBS_IN_FLIGHT_LIMIT};
 use crate::catalog::matching::release_code;
 
 pub const LEASE_MS: u64 = 20 * 60 * 1_000;
@@ -95,7 +95,7 @@ pub struct TrackTask {
     pub number: u32,
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    printed: Option<String>,
+    printed: Option<Printed>,
     pub isrc: Option<String>,
     pub stem: String,
     pub state: TaskState,
@@ -277,7 +277,7 @@ pub struct Job {
     pub title: Option<String>,
     // Absent on older jobs, which then prove only their own catalog ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    printed: Option<String>,
+    printed: Option<Printed>,
     pub upc: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     album_incomplete: bool,
@@ -513,7 +513,7 @@ impl Job {
         };
         // Editions can share a barcode. Another catalog ID must also print the same titles.
         let same_print =
-            |a: &Option<String>, b: &Option<String>| same_id || (a.is_some() && a == b);
+            |a: &Option<Printed>, b: &Option<Printed>| same_id || (a.is_some() && a == b);
         if !same_release || !same_print(&self.printed, &other.printed) {
             return false;
         }
@@ -1953,7 +1953,10 @@ mod tests {
         };
         let plan = Plan {
             title: Some("Synthetic".into()),
-            printed: Some("Synthetic".into()),
+            printed: Some(Printed {
+                title: "Synthetic".into(),
+                hidden: None,
+            }),
             upc: Some("0035100000000".into()),
             tracks: (1..=tracks)
                 .map(|number| PlannedTrack {
@@ -1961,7 +1964,10 @@ mod tests {
                     disc: 1,
                     number,
                     title: None,
-                    printed: Some("Track".into()),
+                    printed: Some(Printed {
+                        title: "Track".into(),
+                        hidden: None,
+                    }),
                     isrc: None,
                 })
                 .collect(),
