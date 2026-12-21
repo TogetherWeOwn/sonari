@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{CreateRequest, JobKind, Plan, Priority, LIVE_JOBS_IN_FLIGHT_LIMIT};
+use super::{CreateRequest, JobKind, Plan, Printed, Priority, LIVE_JOBS_IN_FLIGHT_LIMIT};
 use crate::catalog::matching::release_code;
 
 pub const LEASE_MS: u64 = 20 * 60 * 1_000;
@@ -94,6 +94,8 @@ pub struct TrackTask {
     pub disc: u32,
     pub number: u32,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    printed: Option<Printed>,
     pub isrc: Option<String>,
     pub stem: String,
     pub state: TaskState,
@@ -273,6 +275,9 @@ pub struct Job {
     pub catalog_id: String,
     pub quality: u8,
     pub title: Option<String>,
+    // Absent on older jobs, which then prove only their own catalog ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    printed: Option<Printed>,
     pub upc: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     album_incomplete: bool,
@@ -331,6 +336,7 @@ impl Job {
                     disc: track.disc,
                     number: track.number,
                     title: track.title,
+                    printed: track.printed,
                     isrc: track.isrc,
                     stem,
                     state: TaskState::Queued,
@@ -383,6 +389,7 @@ impl Job {
             catalog_id: request.id.clone(),
             quality: request.quality,
             title: plan.title,
+            printed: plan.printed,
             upc: plan.upc,
             album_incomplete: plan.album_incomplete,
             position_scoped_audio: request.kind == JobKind::Album,
@@ -504,7 +511,10 @@ impl Job {
             Some(expected) => release_code(self.upc.as_deref()) == Some(expected),
             None => same_id,
         };
-        if !same_release {
+        // Editions can share a barcode. Another catalog ID must also print the same titles.
+        let same_print =
+            |a: &Option<Printed>, b: &Option<Printed>| same_id || (a.is_some() && a == b);
+        if !same_release || !same_print(&self.printed, &other.printed) {
             return false;
         }
 
@@ -544,6 +554,7 @@ impl Job {
             let right = recording_key(&track.track_id);
             if (same_id && prior.track_id != track.track_id)
                 || (left != right && ids.contains(right))
+                || !same_print(&prior.printed, &track.printed)
             {
                 return false;
             }
@@ -1942,6 +1953,10 @@ mod tests {
         };
         let plan = Plan {
             title: Some("Synthetic".into()),
+            printed: Some(Printed {
+                title: "Synthetic".into(),
+                hidden: None,
+            }),
             upc: Some("0035100000000".into()),
             tracks: (1..=tracks)
                 .map(|number| PlannedTrack {
@@ -1949,6 +1964,10 @@ mod tests {
                     disc: 1,
                     number,
                     title: None,
+                    printed: Some(Printed {
+                        title: "Track".into(),
+                        hidden: None,
+                    }),
                     isrc: None,
                 })
                 .collect(),
@@ -2350,6 +2369,102 @@ mod tests {
         assert!(album
             .delivery_tags(0, &source, track_tags(&source, None))
             .is_none());
+    }
+
+    #[test]
+    fn a_barcode_alias_needs_the_same_delivered_titles_and_versions() {
+        use crate::catalog::{tags::track_tags, upstream::Track};
+
+        // Editions share a barcode and recording and differ only in the album's or track's
+        // title and version. Returns the job and the title its delivered file shows.
+        let edition = |id: u32, album: bool, title: Option<&str>, version: Option<&str>| {
+            let mut release =
+                json!({"id": id.to_string(), "title": "Album", "upc": "0600123000118"});
+            let mut track =
+                json!({"id": id + 1, "title": "Song", "isrc": "ZZSYN2604001", "track_number": 1});
+            let named = if album { &mut release } else { &mut track };
+            named["title"] = json!(title);
+            named["version"] = json!(version);
+            track["album"] = release.clone();
+            release["tracks"] = json!({"items": [track]});
+            let request = CreateRequest {
+                kind: JobKind::Album,
+                priority: Priority::Normal,
+                id: id.to_string(),
+                quality: 6,
+                callback_url: None,
+                max_retries: None,
+                track_ids: None,
+            };
+            let plan = super::super::plan(request.kind, &request.id, &release, None).unwrap();
+            let job = Job::new(id.to_string(), "owner".into(), &request, plan, 0);
+            let shown = serde_json::from_value::<Track>(track)
+                .ok()
+                .and_then(|source| {
+                    let tags = job.delivery_tags(0, &source, track_tags(&source, None))?;
+                    if album {
+                        tags.album
+                    } else {
+                        tags.title
+                    }
+                });
+            (job, shown)
+        };
+
+        let live = Some("Live");
+        let song = Some("Song");
+        let aliases = [
+            ((song, None), (song, None)),
+            ((song, live), (Some("Song (Live)"), None)),
+            ((song, Some(" Live ")), (Some("Song (Live)"), None)),
+            ((song, Some(" ")), (song, None)),
+        ];
+        let different_tags = [
+            ((song, None), (Some("Other"), None)),
+            ((Some("Alive"), live), (Some("Alive (Live)"), None)),
+            (
+                (Some("Live Forever"), live),
+                (Some("Live Forever (Live)"), None),
+            ),
+            ((song, live), (song, Some("LIVE"))),
+            ((Some("song"), None), (song, None)),
+            ((Some("Song "), None), (song, None)),
+        ];
+        // The title already names the version, so the tags hide which edition this is.
+        let hidden_version = [
+            ((Some("Alive"), live), (Some("Alive"), None)),
+            ((Some("Song (Live)"), live), (Some("Song (Live)"), None)),
+        ];
+        for album in [true, false] {
+            for (pairs, same_tags, reuse) in [
+                (&aliases[..], true, true),
+                (&different_tags[..], false, false),
+                (&hidden_version[..], true, false),
+            ] {
+                for &(left, right) in pairs {
+                    let case = format!("album={album} {left:?} {right:?}");
+                    let (first, shown) = edition(830_100, album, left.0, left.1);
+                    let (second, other) = edition(830_200, album, right.0, right.1);
+                    assert!(shown.is_some(), "{case}");
+                    assert_eq!(shown == other, same_tags, "{case}");
+                    assert_eq!(first.same_album_selection(&second), reuse, "{case}");
+                    assert_eq!(second.same_album_selection(&first), reuse, "{case}");
+                    assert!(second.same_album_selection(&second), "{case}");
+                }
+            }
+            for title in [None, Some(" ")] {
+                let (first, _) = edition(830_100, album, title, None);
+                let (second, _) = edition(830_200, album, title, None);
+                assert!(
+                    !first.same_album_selection(&second),
+                    "album={album} {title:?}"
+                );
+                assert!(
+                    second.same_album_selection(&second),
+                    "album={album} {title:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3265,10 +3380,12 @@ mod tests {
             disc: 1,
             number,
             title: None,
+            printed: None,
             isrc: None,
         };
         let plan = Plan {
             title: None,
+            printed: None,
             upc: None,
             tracks: vec![track(1), track(1), track(0)],
             assets: vec![

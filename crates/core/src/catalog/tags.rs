@@ -159,11 +159,16 @@ fn disc_number(track: &Track) -> Option<u64> {
 }
 
 fn with_version(title: &str, version: Option<&str>) -> String {
+    shown_title(title, version).0
+}
+
+/// The title a tag shows, and the version it leaves out because the title already names it.
+pub(crate) fn shown_title<'a>(title: &str, version: Option<&'a str>) -> (String, Option<&'a str>) {
     match version.map(str::trim).filter(|version| !version.is_empty()) {
         Some(version) if !title.to_lowercase().contains(&version.to_lowercase()) => {
-            format!("{title} ({version})")
+            (format!("{title} ({version})"), None)
         }
-        _ => title.to_owned(),
+        hidden => (title.to_owned(), hidden),
     }
 }
 

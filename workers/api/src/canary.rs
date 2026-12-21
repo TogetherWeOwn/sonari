@@ -307,12 +307,14 @@ pub(super) fn fixture_job(now: u64) -> Job {
     };
     let plan = Plan {
         title: Some("Canary fixture".into()),
+        printed: None,
         upc: None,
         tracks: vec![PlannedTrack {
             track_id: request.id.clone(),
             disc: 1,
             number: 1,
             title: Some("Canary fixture".into()),
+            printed: None,
             isrc: None,
         }],
         assets: vec![],
