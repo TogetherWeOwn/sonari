@@ -14,6 +14,18 @@ To try a change on Cloudflare before merging, label the pull request `preview`. 
 
 A merge deploys immediately, so a state change must work for the code before and after it. Expand first (add a nullable column or a column with a default, a new table, a new Durable Object class), stop using the old shape in a later release, and only then contract. The `Migrations` job in `Check` rejects the destructive lines that `.github/scripts/migration_check.py` lists. A reviewed contract step carries a `rollback-safe: <why nothing reads it any more>` comment on the line or the line above.
 
+## Oldest safe rollback for ended jobs
+
+A `job-ended:<job id>` row in the job ledger means that a caller was told the job never runs again, and may have given its slot to other work. The ledger refuses to retry a job that has this row. No release writes the row yet.
+
+Once a release that writes these rows has deployed, never roll back past the commit that added the check:
+
+```sh
+git log --reverse --format='%h %s' -S'job-ended:' -- workers/api/src/jobs/ledger.rs | head -1
+```
+
+An older build ignores the rows and `POST /v1/jobs/{id}/retry` reopens those jobs. Revert the release that writes the rows and keep this check. The check leaves the rows in place, so they still apply after a roll forward. Before any release writes a row, you can revert the check like any other change.
+
 ## Releases
 
 `.github/workflows/release.yml` deploys nothing.

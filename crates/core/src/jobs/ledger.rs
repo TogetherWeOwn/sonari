@@ -1028,10 +1028,14 @@ impl Meta {
     pub fn retry(
         &mut self,
         job: &mut Job,
+        ended_for_good: bool,
         max_jobs_in_flight: u32,
         output_id: String,
         now: u64,
     ) -> Retry {
+        if ended_for_good {
+            return Retry::NotRetryable;
+        }
         if job.finished_at.is_none() {
             return if job.retry_started_at.is_some() {
                 Retry::InProgress
@@ -1749,7 +1753,7 @@ mod tests {
 
         let now = STALE_JOB_MS + 2;
         assert_eq!(
-            meta.retry(&mut job, 1, "unused".into(), now),
+            meta.retry(&mut job, false, 1, "unused".into(), now),
             Retry::Started(vec![0])
         );
         assert!(job.detail()["tracks"][0]["restriction"].is_null());
@@ -1763,7 +1767,7 @@ mod tests {
         let mut meta = Meta::default();
         assert_eq!(meta.admit(&job, 1, 0), Admission::Admitted);
         assert_eq!(
-            meta.retry(&mut job, 1, "unused".into(), 1),
+            meta.retry(&mut job, false, 1, "unused".into(), 1),
             Retry::NotRetryable
         );
         let token = go(&mut meta, &mut job, 0, 0);
@@ -1779,15 +1783,18 @@ mod tests {
         other.id = "other".into();
         assert_eq!(meta.admit(&other, 1, 2_002), Admission::Admitted);
         let before = job.clone();
-        assert_eq!(meta.retry(&mut job, 1, "unused".into(), 2_002), Retry::Busy);
+        assert_eq!(
+            meta.retry(&mut job, false, 1, "unused".into(), 2_002),
+            Retry::Busy
+        );
         assert_eq!(job, before);
         let now = STALE_JOB_MS + 2_002;
         assert_eq!(
-            meta.retry(&mut job, 1, "unused".into(), now),
+            meta.retry(&mut job, false, 1, "unused".into(), now),
             Retry::Started(vec![1])
         );
         assert_eq!(
-            meta.retry(&mut job, 1, "unused".into(), now),
+            meta.retry(&mut job, false, 1, "unused".into(), now),
             Retry::InProgress
         );
         assert_eq!(meta.jobs_in_flight(&job.key, now), 1);
@@ -1812,9 +1819,41 @@ mod tests {
         assert_eq!(job.status(), JobStatus::Done);
         assert_eq!(job.files().count(), 3);
         assert_eq!(
-            meta.retry(&mut job, 1, "unused".into(), now + 2),
+            meta.retry(&mut job, false, 1, "unused".into(), now + 2),
             Retry::NotRetryable
         );
+    }
+
+    #[test]
+    fn a_job_that_ended_for_good_is_never_reopened() {
+        let mut failed = job("failed", 1, false);
+        let mut meta = Meta::default();
+        assert_eq!(meta.admit(&failed, 2, 0), Admission::Admitted);
+        let token = go(&mut meta, &mut failed, 0, 0);
+        meta.complete(&mut failed, 0, token, failure(false), 1);
+        meta.complete_assets(&mut failed, cover(), 1);
+        let mut cancelled = job("cancelled", 1, true);
+        assert_eq!(meta.admit(&cancelled, 2, 1), Admission::Admitted);
+        meta.cancel(&mut cancelled, 2);
+
+        for mut job in [failed, cancelled] {
+            let before = (meta.clone(), job.clone());
+            assert_eq!(
+                meta.retry(&mut job, true, 2, "unused".into(), 3),
+                Retry::NotRetryable
+            );
+            assert_eq!((meta.clone(), job.clone()), before);
+            assert!(matches!(
+                meta.retry(&mut job, false, 2, "fresh".into(), 3),
+                Retry::Started(_)
+            ));
+            let reopened = (meta.clone(), job.clone());
+            assert_eq!(
+                meta.retry(&mut job, true, 2, "unused".into(), 4),
+                Retry::NotRetryable
+            );
+            assert_eq!((meta.clone(), job.clone()), reopened);
+        }
     }
 
     #[test]
@@ -1831,7 +1870,7 @@ mod tests {
         assert_eq!(job.files().count(), 0);
 
         assert_eq!(
-            meta.retry(&mut job, 1, "fresh".into(), 2_002),
+            meta.retry(&mut job, false, 1, "fresh".into(), 2_002),
             Retry::Started(vec![0, 1])
         );
         assert_eq!(job.output_id(), "fresh");
