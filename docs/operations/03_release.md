@@ -42,13 +42,11 @@ A 404 never frees a slot, however long you wait. Sonari checks the label when a 
 Reconcile the callers in this order:
 
 1. Stop every caller that starts downloads, so that it sends nothing new. This does not stop a request that Sonari has already accepted. Such a request can still start or retry a job after the caller is gone.
-2. For each caller that limits how many downloads it runs, list every start that holds a slot and every start that was closed since the restore point. For each start, save the ID and the label that its key had when it was opened. Every start on this list holds a slot until step 7 frees it.
-
-   The list is complete only if it covers every job that the caller requested or retried since the restore point, and every job that was unfinished at that point. A job from `POST /v1/jobs` has no start, so the list cannot cover it. If the list is incomplete, keep every slot of that caller, whatever step 7 answers.
-3. Block the callers' keys, so that Sonari accepts no new request from them. In `KEY_POLICIES`, replace the `key_sha256` of each saved label with the hash of a new reconciliation key and deploy it ([key rotation](./08_key-rotation.md)). Use the saved label even if it was renamed since, and leave the old key in no other entry. Sonari gives download rights to one service key at a time. If the list has several labels, deploy one reconciliation key at a time and do steps 6 and 7 for its label. If the owner key opened starts, rotate it and revoke the previous key.
-4. Restore the storage of the `ledger` object only. The `credential-registry` object holds the key revocations, and restoring it makes revoked keys work again. Then check that `GET /v1/keys/self` answers 401 for every key that opened a listed start.
+2. For each caller that limits how many downloads it runs, get its record and [check it](#check-a-callers-record). The check gives you a list of starts and tells you whether that list is complete. Every start on it holds a slot until step 7 frees it. If the list is incomplete, keep every slot of that caller, whatever step 7 answers.
+3. Block the callers' keys, so that Sonari accepts no new request from them. In `KEY_POLICIES`, replace the `key_sha256` of each label in the records with the hash of a new reconciliation key and deploy it ([key rotation](./08_key-rotation.md)). Use the label from the record even if it was renamed since, and leave the old key in no other entry. Sonari gives download rights to one service key at a time. If the list has several labels, deploy one reconciliation key at a time and do steps 6 and 7 for its label. If the owner key opened starts, rotate it and revoke the previous key.
+4. Restore the storage of the `ledger` object only. The `credential-registry` object holds the key revocations, and restoring it makes revoked keys work again. Then check that `GET /v1/keys/self` answers 401 for every old key of these callers.
 5. Wait 20 minutes. Audio that began before the restore can run that long, and the restored ledger may not know about it. The wait covers only this audio and frees no slot.
-6. Send `DELETE /v1/starts/{id}` for every start on the list. Use the reconciliation key of its saved label. That key can close these starts but cannot use them.
+6. Send `DELETE /v1/starts/{id}` for every start on the list. Use the reconciliation key of its saved label. That key can close these starts but cannot use them. Add each request to the caller's record before you send it, and each answer with its time.
 7. Free a slot only when its start is on a complete list and answers `closed`. That answer is final again, because the ledger itself now refuses the start and a retry of its job, also in a request that was accepted earlier. Keep the slot on every other answer:
 
    | Answer | What to do |
@@ -56,15 +54,32 @@ Reconcile the callers in this order:
    | `running`, 429 or 5xx | Ask again later |
    | 401 or 403 | Use the reconciliation key |
    | 404, and `POST /v1/starts` also answers 404 | This build has no start routes. Deploy one that has them, then ask again |
-   | 404, but `POST /v1/starts` answers 201 | Check that the key has the saved label. If it does, the restored ledger has lost the start or its job. Keep the slot for good, see [Slots that never close](#slots-that-never-close) |
+   | 404, but `POST /v1/starts` answers 201 | Check that the key has the saved label. If it does, the restored ledger has lost the start or its job. Keep the slot, see [Slots that never close](#slots-that-never-close) |
 
-8. When every start on a complete list is closed or lost, put the old key back and start the caller again. Its free slots are its limit minus one for each lost start. If the list is incomplete, never put the old key back and start no downloads for that caller. It can use the reconciliation key for other requests. A caller without a limit needs no list and can start again after step 5. A rotated owner key stays replaced. Jobs that were created after the restore point are gone, so request them again with new starts. Callbacks that came due while a key was blocked have failed. Send them again with `POST /v1/jobs/{id}/callback/redeliver`.
+8. When every start on a complete list is closed or lost, give the caller its record, put the old key back and start the caller again. Its free slots are its limit minus one for each lost start. If the list is incomplete, never put the old key back and start no downloads for that caller. It can use the reconciliation key for other requests. A caller without a limit needs no list and can start again after step 5. A rotated owner key stays replaced. Jobs that were created after the restore point are gone, so request them again with new starts. Callbacks that came due while a key was blocked have failed. Send them again with `POST /v1/jobs/{id}/callback/redeliver`.
+
+If you have to restore again before step 8, start again at step 1 with the same records.
+
+### Check a caller's record
+
+Use only the [record that the caller kept](../user/README.md#keep-a-record-of-every-request). The ledger, the job list and the logs do not show a request that is still on its way.
+
+1. Set the cutoff to one hour before the restore point, because the clocks of the caller and Sonari can differ. If a clock can be off by more, or you do not know the exact restore point, use the earliest cutoff that is possible.
+2. Add the restore to the end of the record, for example `{"at":"2026-12-22T13:00:00Z","restore":"2026-12-22T12:00:00Z","cutoff":"2026-12-22T11:00:00Z"}`. The restore can undo every `closed` answer and every job end above this entry that did not arrive before the cutoff. Such an answer never counts again, also not after a later restore. An answer without a certain time does not count either.
+3. List every start in the record that has no `closed` answer left that counts. This includes a start that was never used, one that an earlier recovery closed again, and one that an earlier restore lost. A later restore can make a lost start usable again. For each start, save the ID and the label that its key had when it was opened.
+4. The list is complete only if the record proves all of this:
+   - It goes back to the caller's first job request, also from an earlier program or key. No number is missing, no entries were lost, and it has every earlier restore of the ledger.
+   - It has the opening and the label of every start.
+   - Every request without a start has a definite reply, whatever its age. These are `POST /v1/jobs` and each retry of a job that no start in the record returned. A definite reply is 202, or a 4xx with an `error.code`. A 5xx is not one, because the job can have been saved. A restore does not undo a definite reply, because the request has arrived.
+   - Every job of such a request was over before the cutoff. A `GET /v1/jobs/{id}` that was sent after the last 202 for that job shows it, if its answer still counts.
+
+   If one of these is missing or uncertain, the list is incomplete.
 
 ### Slots that never close
 
 Keep these slots held for good. Nothing in this guide frees them:
 
-- The slot of a start that the restored ledger has lost.
+- The slot of a start that the restored ledger has lost. Only a later restore that brings the start back can end this, once the start answers `closed`.
 - Every slot of a caller whose list is incomplete. A late request can use a start that you missed, or start or retry a job without one.
 
 Only `closed` proves that a slot is free. Sonari checks the key when it accepts a request, and not again when the ledger saves the job. In between, the request can wait inside Sonari. The code sets no limit on that wait and nothing shows it. The job then runs without its caller. So none of these proves anything:
@@ -75,7 +90,19 @@ Only `closed` proves that a slot is free. Sonari checks the key when it accepts 
 - `GET /v1/jobs` lists no open job, or `jobs_in_flight` is 0.
 - `jobs_started` has not changed. It rises only when the job is saved.
 
-The caller loses this capacity for good. Each lost start costs one slot, until none is left. An incomplete list costs all of them. Do not give the caller new slots in their place, because the old ones may still be in use. Getting them back needs a change to Sonari.
+The caller loses this capacity for good:
+
+| What the record shows | Slots that stay held |
+| --- | --- |
+| A start that was opened after the restore point | One each, until none is left. A caller with nothing running loses all of them if it opened that many starts |
+| One request without a start and without a definite reply, however old | All |
+| A job without a start that was not over before the cutoff | All |
+| A missing entry, or a first job request from before the record | All |
+| Another restore | The slots above, and those of the starts opened since its restore point |
+
+Do not give the caller new slots in their place, because the old ones may still be in use. Getting them back needs a change to Sonari.
+
+Held slots do not stop the restore itself. It runs every job again that was unfinished at the restore point. If the list is incomplete, a late request can add a job to these, so the caller can run over its limit until they end. Nobody can cancel them while the old key is blocked. If entries are missing, nobody knows how many late requests there are. Set `max_jobs_in_flight` of each such label to the caller's limit in normal operation. The ledger then refuses a late job on top of that many queued or running ones. The value applies to requests that Sonari accepts after you deploy it.
 
 ## Releases
 
