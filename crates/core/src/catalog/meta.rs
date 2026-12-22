@@ -116,7 +116,7 @@ impl Meta {
                 let totals: BTreeMap<_, _> = value
                     .into_iter()
                     .filter(|(kind, _)| COUNTED.contains(&kind.as_str()))
-                    .map(|(kind, count)| (kind, count.total))
+                    .filter_map(|(kind, count)| Some((kind, count.total?)))
                     .collect();
                 Some(json!(totals))
             }),
@@ -322,7 +322,7 @@ mod tests {
     #[test]
     fn count_returns_totals_per_collection() {
         let result = Meta::Count
-            .normalize(r#"{"albums":{"total":1000},"artists":{"total":189},"playlists":{"total":7},"saved":{"total":3}}"#)
+            .normalize(r#"{"albums":{"total":1000},"tracks":{},"artists":{"total":189},"playlists":{"total":7},"saved":{"total":3}}"#)
             .unwrap()
             .unwrap();
         assert_eq!(result, json!({"albums": 1000, "artists": 189}));
