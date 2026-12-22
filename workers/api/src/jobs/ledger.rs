@@ -5,7 +5,7 @@ use catalog_core::jobs::{
 use std::time::Duration;
 
 use futures_util::lock::Mutex;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::{
@@ -568,8 +568,10 @@ impl DurableObject for JobLedger {
                 let Some(mut job) = job else {
                     return Response::from_json(&Option::<Retried>::None);
                 };
+                let ended = ended_for_good(&storage, &id).await?;
                 let mut meta = meta(&storage).await?;
-                let result = meta.retry(&mut job, max_jobs_in_flight, crate::random_id()?, now);
+                let output_id = crate::random_id()?;
+                let result = meta.retry(&mut job, ended, max_jobs_in_flight, output_id, now);
                 if matches!(result, Retry::Started(_)) {
                     arm(&storage, now).await?;
                     let key = key_usage_key(&utc_day(now), &job.key_sha256);
@@ -1096,6 +1098,12 @@ pub(super) async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
     storage.get(&job_key(id)).await
 }
 
+/// Whether a later release told a caller that this job never runs again. Any value but null says so.
+async fn ended_for_good(storage: &Storage, id: &str) -> Result<bool> {
+    let mark: Option<IgnoredAny> = storage.get(&ended_key(id)).await?;
+    Ok(mark.is_some())
+}
+
 async fn save_transition(
     storage: &Storage,
     job: &Job,
@@ -1235,6 +1243,11 @@ fn job_key(id: &str) -> String {
     format!("{JOB_PREFIX}{id}")
 }
 
+/// Not a field of the job: a release that does not know the field drops it when it saves the job.
+fn ended_key(id: &str) -> String {
+    format!("job-ended:{id}")
+}
+
 const RETAINED_PREFIX: &str = "retained:";
 
 fn retained_key(day: &str) -> String {
@@ -1276,6 +1289,15 @@ mod tests {
         assert!(!needs_alarm(Some(1_000_000 + ALARM_MS as i64), now));
         assert!(needs_alarm(Some(2 * 1_000_000 + ALARM_MS as i64), now));
         assert_eq!(ALARM_DELAY.as_millis(), u128::from(ALARM_MS));
+    }
+
+    #[test]
+    fn the_final_mark_keeps_the_key_that_later_releases_write() {
+        assert_eq!(
+            ended_key("job"),
+            "job-ended:job",
+            "a rollback to this release would reopen jobs that a caller was told are over"
+        );
     }
 
     #[test]
