@@ -22,6 +22,19 @@ curl -H "Authorization: Bearer $KEY" "https://<host>/v1/search?q=nina%20simone"
 
 Keys with the `download` scope can create track, album or playlist jobs with `POST /v1/jobs`, follow them with `GET /v1/jobs/{id}`, and fetch finished files from `GET /v1/jobs/{id}/files`.
 
+### Limit how many downloads you run
+
+If the reply to `POST /v1/jobs` is lost, you cannot tell whether a job runs. An empty job list does not prove that none does, because the request can still arrive. Use a start when you must not run more than a fixed number of jobs:
+
+1. Send `POST /v1/starts`. Save the `id` from the 201 reply together with your slot. If the reply is 404, this server has no starts. Use `POST /v1/jobs` and keep the slot when a reply is lost.
+2. Send the job request to `POST /v1/starts/{id}`. The body and the replies are the same as for `POST /v1/jobs`. You can send the same body again, and you get the same job.
+3. When the job ends or a reply is lost, send `DELETE /v1/starts/{id}`. This request refuses every later attempt to use the ID. It does not cancel a job.
+4. Free the slot only on `{"state":"closed"}`. The job has ended, takes no more audio, and cannot be retried. On `{"state":"running"}`, ask again later. A job that was cancelled or retried can stay `running` for up to 20 minutes after that.
+
+Keep the slot on every other reply. A 404 means that Sonari does not know the ID, and it proves nothing about the job. A 503 means that you must ask again.
+
+Only the key that opened a start can create its job. After you replace a key, the new key can close the old key's starts if it has the same label. To download the same album again, open a new start.
+
 ### Download the recordings you chose
 
 An album ID alone cannot identify a previous track list. A recording can change while the album ID, UPC and track title stay the same.

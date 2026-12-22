@@ -11,6 +11,7 @@ mod playlist;
 mod source;
 mod start;
 mod storage;
+pub(crate) mod tickets;
 mod transfer;
 
 use catalog_core::jobs::{
@@ -102,10 +103,18 @@ pub(crate) async fn create(
     env: &Env,
     caller: &Caller,
     log: &mut crate::RequestLog,
+    ticket: Option<&str>,
 ) -> Result<Response, ApiError> {
+    if !ticket.is_none_or(valid_job_id) {
+        return Err(ApiError::NOT_FOUND);
+    }
     let body = bounded_body(req, MAX_BODY_BYTES).await?;
     let key_sha256 = caller.key_sha256();
-    let replay = dedupe::ReplayKey::from_request(req, &key_sha256, &body)?;
+    let start = ticket.map(|ticket| tickets::Start::new(ticket, &body));
+    let replay = match start {
+        Some(_) => None,
+        None => dedupe::ReplayKey::from_request(req, &key_sha256, &body)?,
+    };
     if let Some(key) = &replay {
         let existing: Option<Created> = ledger::call(
             env,
@@ -156,17 +165,23 @@ pub(crate) async fn create(
     job.key_sha256 = key_sha256;
     let tracks = job.tracks.len();
     let has_assets = !job.assets.is_empty();
-    let keyed = replay.is_some();
+    let keyed = replay.is_some() || start.is_some();
     let live = request.priority == Priority::Live;
-    let created = ledger::call(
-        env,
-        &Command::Create {
-            job: Box::new(job),
-            max_jobs_in_flight: policy.max_jobs_in_flight,
+    let job = Box::new(job);
+    let max_jobs_in_flight = policy.max_jobs_in_flight;
+    let command = match start {
+        Some(start) => Command::CreateWithTicket {
+            job,
+            max_jobs_in_flight,
+            start,
+        },
+        None => Command::Create {
+            job,
+            max_jobs_in_flight,
             replay,
         },
-    )
-    .await?;
+    };
+    let created = ledger::call(env, &command).await?;
     if let Created::Promoted(promoted) = created {
         let tasks: Vec<Task> = (0..promoted.tracks.len())
             .filter(|&track| !promoted.tracks[track].state.terminal())
@@ -231,6 +246,8 @@ fn existing_creation(
             accepted(&job)
         }
         Created::Conflict => Err(ApiError::IDEMPOTENCY_CONFLICT),
+        Created::Closed => Err(ApiError::START_CLOSED),
+        Created::NoTicket => Err(ApiError::NOT_FOUND),
         Created::Busy if live => Err(ApiError::LIVE_JOBS_IN_FLIGHT_LIMIT),
         Created::Busy => Err(ApiError::JOBS_IN_FLIGHT_LIMIT),
         Created::New | Created::Promoted(_) => Err(ApiError::INTERNAL),

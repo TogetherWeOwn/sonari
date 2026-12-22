@@ -116,7 +116,12 @@ pub(super) struct Retained(CachedTrack);
 pub(super) use lease::{Lease, TransferToken};
 
 mod lease {
+    use catalog_core::jobs::LEASE_MS;
+
     use super::Retained;
+
+    /// How far the clocks of this invocation and the ledger may disagree.
+    const CLOCK_MARGIN_MS: u64 = 60_000;
 
     pub(in crate::jobs) enum Lease {
         Copy(u64, Retained),
@@ -124,26 +129,38 @@ mod lease {
     }
 
     impl Lease {
-        pub(in crate::jobs) fn new(token: u64, retained: Option<Retained>) -> Self {
+        /// `asked_at` is a time before the ledger granted the lease.
+        pub(in crate::jobs) fn new(token: u64, asked_at: u64, retained: Option<Retained>) -> Self {
             match retained {
                 Some(retained) => Self::Copy(token, retained),
-                None => Self::Transfer(TransferToken(token)),
+                None => Self::Transfer(TransferToken {
+                    token,
+                    audio_until: asked_at + LEASE_MS - CLOCK_MARGIN_MS,
+                }),
             }
         }
 
         pub(in crate::jobs) fn token(&self) -> u64 {
             match self {
-                Self::Copy(token, _) | Self::Transfer(TransferToken(token)) => *token,
+                Self::Copy(token, _) | Self::Transfer(TransferToken { token, .. }) => *token,
             }
         }
     }
 
     #[derive(Clone, Copy)]
-    pub(in crate::jobs) struct TransferToken(u64);
+    pub(in crate::jobs) struct TransferToken {
+        token: u64,
+        audio_until: u64,
+    }
 
     impl TransferToken {
         pub(in crate::jobs) fn get(self) -> u64 {
-            self.0
+            self.token
+        }
+
+        /// The ledger calls the track idle once the lease expires, so its audio stops before that.
+        pub(in crate::jobs) fn audio_until(self) -> u64 {
+            self.audio_until
         }
     }
 }

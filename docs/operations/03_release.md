@@ -16,15 +16,35 @@ A merge deploys immediately, so a state change must work for the code before and
 
 ## Oldest safe rollback for ended jobs
 
-A `job-ended:<job id>` row in the job ledger means that a caller was told the job never runs again, and may have given its slot to other work. The ledger refuses to retry a job that has this row. No release writes the row yet.
+A `job-ended:<job id>` row in the job ledger means that a caller was told the job never runs again, and may have given its slot to other work. `DELETE /v1/starts/{id}` writes the row when it answers `closed`. The ledger refuses to retry a job that has this row.
 
-Once a release that writes these rows has deployed, never roll back past the commit that added the check:
+Never roll back past the commit that added the check:
 
 ```sh
 git log --reverse --format='%h %s' -S'job-ended:' -- workers/api/src/jobs/ledger.rs | head -1
 ```
 
-An older build ignores the rows and `POST /v1/jobs/{id}/retry` reopens those jobs. Revert the release that writes the rows and keep this check. The check leaves the rows in place, so they still apply after a roll forward. Before any release writes a row, you can revert the check like any other change.
+An older build ignores the rows and `POST /v1/jobs/{id}/retry` reopens those jobs. To remove the start routes, revert the commit that added them and keep the check. The rows stay in place, so they still apply after a roll forward.
+
+While the routes are gone, `/v1/starts` answers 404. A caller that waits for `closed` keeps its slot until you roll forward.
+
+## Restore the job ledger's storage
+
+Sonari has no route that restores storage. Treat a restore as an incident, because the ledger then forgets every answer it gave after the restore point:
+
+- A start that was closed can be open again, so a late copy of its request would create a job.
+- A start whose job is still downloading can be open again without that job, so `closed` is wrong.
+- A start that was opened after the restore point answers 404.
+
+Reconcile the callers in this order:
+
+1. Stop every caller that starts downloads. Each caller keeps every slot that it holds.
+2. Save the ID of every start that holds a slot, and of every start that was closed since the restore point.
+3. Restore the storage.
+4. Wait 20 minutes. Audio that began before the restore can run that long, and the restored ledger may not know about it.
+5. Send `DELETE /v1/starts/{id}` for every saved ID, including the IDs that were already closed. Repeat this until no answer is `running`. From here on, a `closed` answer is final again.
+6. Free the slot of each ID that answers 404 by hand. The wait in step 4 makes this safe, not the 404. The restored ledger has no job for the ID, and a late copy of its request also gets 404.
+7. Start the callers again. Jobs that were created after the restore point are gone, so request them again with new starts.
 
 ## Releases
 

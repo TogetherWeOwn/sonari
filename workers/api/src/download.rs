@@ -83,7 +83,7 @@ async fn tagged(
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
     let (track, tags, _) = prepare_tags(env, &track_id.to_string(), query, None).await?;
     let file = track_file::resolve(env, track_id, quality, Some(request_id)).await?;
-    let (response, guard) = fetch_file(env, file.url.expose(), None)
+    let (response, guard) = fetch_file(env, file.url.expose(), None, u64::MAX)
         .await
         .map_err(|error| {
             if error.code() == ApiError::UPSTREAM_TIMEOUT.code() {
@@ -170,6 +170,7 @@ async fn fetch_file(
     env: &Env,
     url: &str,
     offset: Option<u64>,
+    until: u64,
 ) -> Result<(Response, AbortFile), ApiError> {
     let url = Url::parse(url).map_err(|_| ApiError::UPSTREAM)?;
     let headers = Headers::new();
@@ -186,10 +187,11 @@ async fn fetch_file(
     init.with_headers(headers);
     let request = Request::new_with_init(url.as_str(), &init).map_err(|_| ApiError::UPSTREAM)?;
     upstream::permit(env).await?;
+    let timeout = file_timeout(until, now_ms()).ok_or(ApiError::UPSTREAM_TIMEOUT)?;
     let controller = AbortController::default();
     let signals = worker::js_sys::Array::new();
     signals.push(&*controller.signal());
-    signals.push(&web_sys::AbortSignal::timeout_with_u32(FILE_TIMEOUT_MS));
+    signals.push(&web_sys::AbortSignal::timeout_with_u32(timeout));
     let signal = AbortSignal::from(web_sys::AbortSignal::any(&signals));
     let guard = AbortFile(Some(controller));
     crate::cost::upstream();
@@ -207,6 +209,11 @@ async fn fetch_file(
         return Err(error);
     }
     Ok((response, guard))
+}
+
+fn file_timeout(until: u64, now: u64) -> Option<u32> {
+    let left = until.saturating_sub(now).min(FILE_TIMEOUT_MS.into());
+    u32::try_from(left).ok().filter(|&left| left > 0)
 }
 
 fn guarded_body(
@@ -259,6 +266,7 @@ pub(crate) async fn open_job_file(
     quality: u8,
     offset: u64,
     previous: Option<&SourceVersion>,
+    until: u64,
 ) -> Result<JobFile, SourceError> {
     let quality = previous.map_or(quality, |source| source.format_id);
     let open = async || {
@@ -269,7 +277,7 @@ pub(crate) async fn open_job_file(
         .await?;
         let (response, guard) = cost::timed(
             Phase::SourceConnect,
-            fetch_file(env, file.url.expose(), Some(offset)),
+            fetch_file(env, file.url.expose(), Some(offset), until),
         )
         .await?;
         Ok::<_, ApiError>((file.format_id, response, guard))
@@ -691,6 +699,15 @@ mod tests {
             Route::from_path("/v1/tracks/123/download").name(),
             "/v1/tracks/:id/download"
         );
+    }
+
+    #[test]
+    fn a_file_opened_late_never_streams_past_its_lease() {
+        let until = LEASE_MS;
+        assert_eq!(file_timeout(until, 0), Some(FILE_TIMEOUT_MS));
+        assert_eq!(file_timeout(until, until - 5_000), Some(5_000));
+        assert_eq!(file_timeout(until, until), None);
+        assert_eq!(file_timeout(until, until + 1), None);
     }
 
     #[test]

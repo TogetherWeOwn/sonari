@@ -1,8 +1,8 @@
 use catalog_core::catalog::matching::{rank, Identity, Match, Preferences};
 use catalog_core::catalog::Resource;
 use catalog_core::jobs::{
-    plan, CallbackState, CreateRequest, Job, JobKind, JobStatus, Meta, SourceVersion, StoredFile,
-    TaskState, TransferCheckpoint, UploadCheckpoint, PART_BYTES,
+    plan, CallbackState, CreateRequest, Job, JobKind, JobStatus, Meta, Settled, SourceVersion,
+    StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint, PART_BYTES,
 };
 use catalog_core::resolve::Kind;
 use serde_json::{json, Value};
@@ -357,4 +357,15 @@ fn jobs_and_file_links_match_the_spec() {
         files["files"].as_array().unwrap().len(),
         states[2].files().count()
     );
+}
+
+#[test]
+fn starts_match_the_spec() {
+    let id = "00000000-0000-4000-8000-000000000001";
+    assert_response("post", "/v1/starts", 201, &json!({ "id": id }));
+    assert_response("post", "/v1/starts/{id}", 202, &job(false).detail());
+    for settled in [Settled::Running, Settled::Closed] {
+        let body = crate::jobs::tickets::closing(settled);
+        assert_response("delete", "/v1/starts/{id}", 200, &body);
+    }
 }
