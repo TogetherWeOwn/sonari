@@ -679,11 +679,11 @@ async fn serve_job_file(
         let mut get = bucket.get(&key);
         let mut selection = FileResponse::Full;
         if head || range.is_some() || if_none_match.is_some() {
+            usage.class_b += 1;
             let metadata = bucket
                 .head(&key)
                 .await
                 .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-            usage.class_b += 1;
             let metadata = metadata.ok_or(ApiError::FILES_EXPIRED)?;
             let if_range = header("If-Range")?;
             selection = file_range::select(
@@ -718,11 +718,11 @@ async fn serve_job_file(
                 ..Conditional::default()
             });
         }
+        usage.class_b += 1;
         let object = get
             .execute()
             .await
             .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
-        usage.class_b += 1;
         stored_file_response(
             object.ok_or(ApiError::FILES_EXPIRED)?,
             selection,

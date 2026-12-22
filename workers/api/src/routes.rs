@@ -63,7 +63,6 @@ macro_rules! routes {
                 }
             }
 
-            #[cfg(test)]
             pub fn templates() -> &'static [&'static str] {
                 &["/health", $(concat!("/v1", $("/", routes!(@segment $segment)),+)),+]
             }
