@@ -140,13 +140,20 @@ jobs:
         with:
           node-version: "24"
 
+      - name: Cache worker-build
+        if: needs.changes.outputs.build != 'false'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/worker-build
+          key: worker-build-${{ runner.os }}-${{ runner.arch }}-0.9.0
+
       - name: Compare every response with openapi.json
         if: needs.changes.outputs.build != 'false'
         env:
           NODE_PATH: ${{ runner.temp }}/simulator/node_modules
         run: |
-          cargo install worker-build --version 0.9.0 --locked
-          (cd workers/api && worker-build --release . -- --locked)
+          cargo install worker-build --version 0.9.0 --locked --root "$RUNNER_TEMP/worker-build"
+          (cd workers/api && "$RUNNER_TEMP/worker-build/bin/worker-build" --release . -- --locked)
           npm install --prefix "$RUNNER_TEMP/simulator" --ignore-scripts --no-audit --no-fund \
             wrangler@4.170.0 ajv@8.20.0 ajv-formats@3.0.1
           node --test workers/api/response-contract.mjs
