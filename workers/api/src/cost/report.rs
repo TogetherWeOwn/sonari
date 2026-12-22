@@ -273,21 +273,10 @@ impl Observability {
             }
             "unmatched" | CREDENTIAL_REFRESH => return None,
             route => {
-                let path = route.replace(":id", "[^/]+").replace(":name", "[^/]+");
-                filters.push(filter(
-                    "url.path",
-                    "string",
-                    "regex",
-                    &format!("^{path}/?$"),
-                ));
-                if route == "/v1/playlists/:id" {
-                    for path in [
-                        "/v1/playlists/featured",
-                        "/v1/playlists/featured/",
-                        "/v1/playlists/tags",
-                        "/v1/playlists/tags/",
-                    ] {
-                        filters.push(filter("url.path", "string", "neq", path));
+                filters.push(filter("url.path", "string", "regex", &path_pattern(route)));
+                for sibling in literal_siblings(route) {
+                    for path in [sibling.to_owned(), format!("{sibling}/")] {
+                        filters.push(filter("url.path", "string", "neq", &path));
                     }
                 }
             }
@@ -331,6 +320,28 @@ impl Observability {
         let result: QueryResponse = response.json().await.ok()?;
         result.success.then_some(result.result.calculations)
     }
+}
+
+fn path_pattern(route: &str) -> String {
+    let path = route
+        .replace('.', r"\.")
+        .replace(":id", "[^/]+")
+        .replace(":name", "[^/]+");
+    format!("^{path}/?$")
+}
+
+/// The fixed paths a route's pattern also matches, such as `/v1/keys/self` for `/v1/keys/:id`. They
+/// are routes of their own.
+fn literal_siblings(route: &str) -> impl Iterator<Item = &'static str> + '_ {
+    Route::templates().iter().copied().filter(move |path| {
+        !path.contains('{')
+            && *path != route
+            && path.split('/').count() == route.split('/').count()
+            && path
+                .split('/')
+                .zip(route.split('/'))
+                .all(|(fixed, segment)| segment.starts_with(':') || segment == fixed)
+    })
 }
 
 fn filter(key: &str, kind: &str, operation: &str, value: &str) -> Value {
@@ -459,6 +470,27 @@ mod tests {
             canonical_route("/v1/jobs/private-id/files/private-name"),
             None
         );
+    }
+
+    #[test]
+    fn a_parameterized_route_leaves_out_the_fixed_routes_its_pattern_matches() {
+        let siblings = |route| literal_siblings(route).collect::<Vec<_>>();
+        assert_eq!(
+            siblings("/v1/keys/:id"),
+            ["/v1/keys/self", "/v1/keys/usage", "/v1/keys/rotate"]
+        );
+        assert_eq!(
+            siblings("/v1/playlists/:id"),
+            ["/v1/playlists/featured", "/v1/playlists/tags"]
+        );
+        for route in ["/v1/keys/self", "/v1/jobs/:id", "/v1/jobs/:id/files"] {
+            assert!(siblings(route).is_empty(), "{route}");
+        }
+        assert_eq!(
+            path_pattern("/v1/jobs/:id/files/:name"),
+            "^/v1/jobs/[^/]+/files/[^/]+/?$"
+        );
+        assert_eq!(path_pattern("/v1/openapi.json"), r"^/v1/openapi\.json/?$");
     }
 
     #[test]

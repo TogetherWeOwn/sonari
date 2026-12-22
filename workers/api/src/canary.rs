@@ -1,8 +1,8 @@
 use std::future::Future;
 
 use catalog_core::jobs::{
-    link_signature, valid_job_id, CreateRequest, Job, JobKind, Plan, PlannedTrack, StoredFile,
-    TaskState, LINK_TTL_SECONDS,
+    link_signature, valid_job_id, CreateRequest, Job, JobKind, Plan, PlannedTrack, R2Usage,
+    StoredFile, TaskState, LINK_TTL_SECONDS,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -59,6 +59,18 @@ pub(super) async fn prepare(env: &Env) -> Result<Response, ApiError> {
     Response::from_json(&report).map_err(|_| ApiError::INTERNAL)
 }
 
+async fn record_usage(env: &Env, usage: R2Usage) {
+    crate::cost::r2(usage);
+    let _: Result<Value, _> = jobs::ledger::call(
+        env,
+        &Command::Usage {
+            usage,
+            key_traffic: None,
+        },
+    )
+    .await;
+}
+
 async fn prepare_key(env: &Env) -> Result<String, ApiError> {
     let kv = env
         .kv("CREDENTIALS")
@@ -76,8 +88,16 @@ async fn prepare_key(env: &Env) -> Result<String, ApiError> {
         random_id().map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?,
         random_id().map_err(|_| ApiError::CANARY_KEY_UNAVAILABLE)?,
     );
-    env.bucket("DOWNLOADS")
-        .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?
+    let bucket = env
+        .bucket("DOWNLOADS")
+        .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?;
+    let usage = R2Usage {
+        class_a: 1,
+        bytes_written: CONTENT.len() as u64,
+        ..R2Usage::default()
+    };
+    record_usage(env, usage).await;
+    bucket
         .put(OBJECT, CONTENT.to_owned())
         .http_metadata(worker::HttpMetadata {
             content_type: Some("text/plain".into()),
@@ -281,9 +301,15 @@ async fn probe_object(env: &Env, caller: &Caller) -> Result<(), ApiError> {
         FILE,
         caller,
     )?;
-    let object = env
+    let bucket = env
         .bucket("DOWNLOADS")
-        .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?
+        .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?;
+    let usage = R2Usage {
+        class_b: 1,
+        ..R2Usage::default()
+    };
+    record_usage(env, usage).await;
+    let object = bucket
         .head(OBJECT)
         .await
         .map_err(|_| ApiError::CANARY_STORAGE_UNAVAILABLE)?

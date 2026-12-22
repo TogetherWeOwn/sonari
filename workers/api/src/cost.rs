@@ -161,7 +161,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_r2_list_counts_a_class_a_operation() {
+    fn every_r2_list_and_head_counts_its_operation() {
         let is_fn = |line: &str| {
             let mut rest = line.trim_start();
             for prefix in ["pub(crate) ", "pub(super) ", "pub ", "async "] {
@@ -173,7 +173,11 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/src"
         ))];
-        let mut lists = 0;
+        let calls = [
+            (concat!(".list", "()"), "class_a"),
+            (concat!(".head", "("), "class_b"),
+        ];
+        let mut found = [0; 2];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -182,33 +186,35 @@ mod tests {
                     continue;
                 }
                 let source = std::fs::read_to_string(&path).unwrap();
-                for (at, _) in source.match_indices(concat!(".list", "()")) {
-                    lists += 1;
-                    let start = source[..at]
-                        .match_indices('\n')
-                        .map(|(line, _)| line + 1)
-                        .rev()
-                        .find(|&line| is_fn(&source[line..]))
-                        .unwrap_or_else(|| {
-                            panic!("{}: an R2 list outside a function", path.display())
-                        });
-                    let header = source[start..].lines().next().unwrap_or_default();
-                    let indent = &header[..header.len() - header.trim_start().len()];
-                    let end = source[start..]
-                        .find(&format!("\n{indent}}}"))
-                        .map_or(source.len(), |end| start + end);
-                    assert!(
-                        source[start..end].contains("class_a"),
-                        "{}: `{}` lists R2 without counting the Class A operation, so the daily cost report misses it",
-                        path.display(),
-                        header.trim()
-                    );
+                for ((call, class), found) in calls.iter().zip(&mut found) {
+                    for (at, _) in source.match_indices(call) {
+                        *found += 1;
+                        let start = source[..at]
+                            .match_indices('\n')
+                            .map(|(line, _)| line + 1)
+                            .rev()
+                            .find(|&line| is_fn(&source[line..]))
+                            .unwrap_or_else(|| {
+                                panic!("{}: `{call}` outside a function", path.display())
+                            });
+                        let header = source[start..].lines().next().unwrap_or_default();
+                        let indent = &header[..header.len() - header.trim_start().len()];
+                        let end = source[start..]
+                            .find(&format!("\n{indent}}}"))
+                            .map_or(source.len(), |end| start + end);
+                        assert!(
+                            source[start..end].contains(class),
+                            "{}: `{}` calls `{call}` on R2 without counting it as {class}, so the daily cost report misses it",
+                            path.display(),
+                            header.trim()
+                        );
+                    }
                 }
             }
         }
         assert!(
-            lists >= 3,
-            "found only {lists} R2 lists; the scan is broken"
+            found[0] >= 3 && found[1] >= 3,
+            "found {found:?} R2 lists and heads; the scan is broken"
         );
     }
 
