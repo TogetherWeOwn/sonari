@@ -1038,9 +1038,6 @@ impl JobLedger {
         let mut counts = key_counts(storage, &usage_key).await?;
         counts.jobs_today += 1;
         let record = replay.as_ref().map(|key| key.record(&mut job, now));
-        if claimed.is_some() {
-            job.keep_until(now + RETENTION_MS);
-        }
         let batch = job_batch(&job)?;
         batch_entry(&batch, META, &meta)?;
         batch_entry(&batch, &usage_key, &counts)?;
