@@ -817,8 +817,8 @@
             "headers": {
               "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
               "Accept-Ranges": {"$ref": "#/components/headers/JobFileAcceptRanges"},
-              "ETag": {"$ref": "#/components/headers/JobFileETag"},
-              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified"},
+              "ETag": {"$ref": "#/components/headers/JobFileETag", "description": "The quoted job ID when the track is served from its transfer, or the strong entity tag of the finished file when it is served from that file."},
+              "Last-Modified": {"$ref": "#/components/headers/JobFileLastModified", "description": "The job's creation time when the track is served from its transfer, or the upload time of the finished file when it is served from that file. An HTTP-date with second precision."},
               "Content-Range": {"$ref": "#/components/headers/JobFileRange"}
             },
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
