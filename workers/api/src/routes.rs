@@ -490,6 +490,18 @@ impl Call {
         Ok(url)
     }
 
+    /// The key of the store's own answer, for endpoints whose answer serves more than one view.
+    pub fn answer_key(&self, url: &Url, caller_hash: &[u8; 32]) -> Option<String> {
+        matches!(
+            self.path,
+            "catalog/search" | "track/search" | "album/search" | "album/get"
+        )
+        .then(|| {
+            let path = format!("answer/{}", self.path);
+            cache_key(url, caller_hash, &path, &self.args)
+        })
+    }
+
     fn cache_key(&self, url: &Url, caller_hash: &[u8; 32]) -> String {
         let mut args = self.args.clone();
         if let Resource::Search(kind) = self.resource {
@@ -621,6 +633,37 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn views_of_one_store_answer_share_it_within_one_api_key() {
+        let answer = |path: &str, caller_hash: &[u8; 32]| {
+            let url = Url::parse(&format!("https://example.test{path}")).unwrap();
+            match Route::from_path(url.path()).catalog_request(&url) {
+                Ok(CatalogRequest::Upstream(call, _)) => call.answer_key(&url, caller_hash),
+                _ => panic!("{path}"),
+            }
+        };
+        let albums = answer("/v1/search?q=music&type=album", &CALLER);
+        assert!(albums.is_some());
+        for kind in ["track", "artist", "playlist", "story"] {
+            let path = format!("/v1/search?q=music&type={kind}");
+            assert_eq!(answer(&path, &CALLER), albums, "{kind}");
+        }
+        for path in [
+            "/v1/search?q=other&type=album",
+            "/v1/search?q=music&type=album&offset=25",
+            "/v1/search?q=music&type=album&limit=5",
+            "/v1/search?q=music&type=popular",
+        ] {
+            assert_ne!(answer(path, &CALLER), albums, "{path}");
+        }
+        assert_ne!(answer("/v1/search?q=music&type=album", &[2; 32]), albums);
+        assert_eq!(
+            answer("/v1/search?q=music&type=popular&offset=5", &CALLER),
+            answer("/v1/search?q=music&type=popular&limit=5", &CALLER)
+        );
+        assert_eq!(answer("/v1/tracks/1", &CALLER), None);
     }
 
     #[test]

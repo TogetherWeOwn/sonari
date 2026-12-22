@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use catalog_core::session::SessionError;
 use serde_json::Value;
-use worker::{AbortSignal, Delay, Env, Request};
+use worker::{AbortSignal, Context, Delay, Env, Request, Url};
 
 use crate::routes::Call;
+use crate::store_answers::{self, Asking};
 use crate::{cost, now_ms, session, upstream, ApiError, CatalogResponse};
 
 const ATTEMPTS: u32 = 3;
@@ -20,16 +21,30 @@ thread_local! {
 
 pub(crate) struct Client<'a> {
     env: &'a Env,
-    request_id: &'a str,
+    pub(crate) request_id: &'a str,
+    url: &'a Url,
+    caller_hash: &'a [u8; 32],
+    ctx: Option<&'a Context>,
     degraded: Cell<bool>,
+    oldest_answer: Cell<u64>,
 }
 
 impl<'a> Client<'a> {
-    pub(crate) fn new(env: &'a Env, request_id: &'a str) -> Self {
+    pub(crate) fn new(
+        env: &'a Env,
+        request_id: &'a str,
+        url: &'a Url,
+        caller_hash: &'a [u8; 32],
+        ctx: Option<&'a Context>,
+    ) -> Self {
         Self {
             env,
             request_id,
+            url,
+            caller_hash,
+            ctx,
             degraded: Cell::new(false),
+            oldest_answer: Cell::new(u64::MAX),
         }
     }
 
@@ -37,8 +52,54 @@ impl<'a> Client<'a> {
         !self.degraded.get()
     }
 
+    /// A view is never fresher than the oldest store answer it was built from.
+    pub(crate) fn fresh_until(&self, ttl: u32) -> u64 {
+        store_answers::fresh_until(self.oldest_answer.get(), ttl)
+    }
+
+    fn used(&self, answered_at: u64) {
+        self.oldest_answer
+            .set(self.oldest_answer.get().min(answered_at));
+    }
+
     pub(crate) async fn get(&self, call: &Call) -> Result<Value, ApiError> {
-        let result = async {
+        let result = self.view(call).await;
+        if result.as_ref().is_err_and(|error| error.status() >= 500) {
+            self.degraded.set(true);
+        }
+        result
+    }
+
+    async fn view(&self, call: &Call) -> Result<Value, ApiError> {
+        let Some(key) = call.answer_key(self.url, self.caller_hash) else {
+            let body = self.ask(call).await?;
+            self.used(now_ms());
+            return crate::normalize_catalog(call, &body);
+        };
+        let asking = Asking::claim(&key).await?;
+        if let Some((body, answered_at)) = store_answers::read(&key, call.ttl).await {
+            if let Ok(value) = crate::normalize_catalog(call, &body) {
+                self.used(answered_at);
+                return Ok(value);
+            }
+        }
+        let body = match &asking {
+            Some(asking) => asking.run(self.ask(call)).await?,
+            None => self.ask(call).await?,
+        };
+        let answered_at = now_ms();
+        self.used(answered_at);
+        let value = crate::normalize_catalog(call, &body)?;
+        let keep = store_answers::keep(asking, key, body, answered_at, call.ttl);
+        match self.ctx {
+            Some(ctx) => ctx.wait_until(keep),
+            None => keep.await,
+        }
+        Ok(value)
+    }
+
+    async fn ask(&self, call: &Call) -> Result<String, ApiError> {
+        async {
             let (token, generation) = session::catalog_token(self.env).map_err(session_error)?;
             let mut outcome = crate::catalog_with_app(
                 self.env,
@@ -64,7 +125,7 @@ impl<'a> Client<'a> {
                     return Err(ApiError::CREDENTIALS);
                 }
             }
-            crate::normalize_catalog(call, &outcome.body()?)
+            outcome.body()
         }
         .await
         .map_err(|error| {
@@ -73,11 +134,7 @@ impl<'a> Client<'a> {
             } else {
                 error
             }
-        });
-        if result.as_ref().is_err_and(|error| error.status() >= 500) {
-            self.degraded.set(true);
-        }
-        result
+        })
     }
 }
 

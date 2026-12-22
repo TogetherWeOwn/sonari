@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use catalog_core::catalog::{meta::Meta, Resource};
 use catalog_core::resolve::{CatalogRef, Kind};
 use serde_json::{json, Value};
-use worker::{console_log, Cache, Context, Env, Response, ResponseBody};
+use worker::{console_log, Cache, Context, Env, Response, ResponseBody, Url};
 
 use crate::live_catalog::Client;
 use crate::matching::{self, Lookup};
@@ -41,9 +41,12 @@ pub(crate) async fn respond(
     env: &Env,
     route: &'static str,
     request: CatalogRequest,
-    key: String,
-    ttl: u32,
+    url: &Url,
+    caller_hash: &[u8; 32],
 ) -> Result<Response, ApiError> {
+    let (key, ttl) = request
+        .cache_entry(url, caller_hash)
+        .ok_or(ApiError::INTERNAL)?;
     let cache = Cache::default();
     let stale_seconds = stale_window(&request);
     let reference = match &request {
@@ -63,8 +66,11 @@ pub(crate) async fn respond(
                 if let Some(refresh) = Refresh::claim(&key) {
                     let env = env.clone();
                     let request_id = log.request_id.clone();
+                    let url = url.clone();
+                    let caller_hash = *caller_hash;
                     ctx.wait_until(async move {
-                        revalidate(cache, refresh, request, &env, &request_id, route, ttl).await;
+                        let client = Client::new(&env, &request_id, &url, &caller_hash, None);
+                        revalidate(cache, refresh, request, &env, &client, route, ttl).await;
                     });
                 }
             }
@@ -73,7 +79,7 @@ pub(crate) async fn respond(
     }
 
     let started = now_ms();
-    let client = Client::new(env, &log.request_id);
+    let client = Client::new(env, &log.request_id, url, caller_hash, Some(ctx));
     let result = load(&request, &client, env, &key, ttl).await;
     log.upstream_ms = now_ms().saturating_sub(started);
     let (value, fresh_until, cache_hit) = result?;
@@ -87,7 +93,7 @@ pub(crate) async fn respond(
 pub(crate) async fn load_batch_item(
     ctx: &Context,
     env: &Env,
-    request_id: &str,
+    client: &Client<'_>,
     key: String,
     lookup: &Lookup,
 ) -> Result<Value, ApiError> {
@@ -101,8 +107,7 @@ pub(crate) async fn load_batch_item(
         }
     }
 
-    let client = Client::new(env, request_id);
-    let (entry, _) = matching::load(lookup, &key, env, &client).await?;
+    let (entry, _) = matching::load(lookup, &key, env, client).await?;
     if client.cacheable() {
         store_entry(
             ctx,
@@ -191,7 +196,7 @@ async fn load(
         CatalogRequest::Upstream(call, _) => {
             cost::cache(false);
             let value = client.get(call).await?;
-            Ok((value, now_ms() + u64::from(ttl) * 1_000, false))
+            Ok((value, client.fresh_until(ttl), false))
         }
         CatalogRequest::Match(lookup) => {
             let (entry, hit) = matching::load(lookup, key, env, client).await?;
@@ -205,13 +210,12 @@ async fn revalidate(
     refresh: Refresh,
     request: CatalogRequest,
     env: &Env,
-    request_id: &str,
+    client: &Client<'_>,
     route: &str,
     ttl: u32,
 ) {
     let (result, activity) = cost::measure(async {
-        let client = Client::new(env, request_id);
-        match load(&request, &client, env, &refresh.0, ttl).await {
+        match load(&request, client, env, &refresh.0, ttl).await {
             Ok((value, fresh_until, _)) if client.cacheable() => {
                 if let Some(entry) = cache_entry(&value, fresh_until, stale_window(&request)) {
                     if cache.put(&refresh.0, entry).await.is_ok() {
@@ -234,7 +238,7 @@ async fn revalidate(
         json!({
             "event": REVALIDATE_EVENT,
             "route": route,
-            "request_id": request_id,
+            "request_id": client.request_id,
             "result": result,
             "upstream_calls": activity.traffic.upstream_calls,
         })

@@ -213,7 +213,7 @@ pub(crate) async fn load(
     let value = lookup.find(client).await?;
     let entry = CachedMatch {
         value,
-        fresh_until: now_ms() + u64::from(SEARCH_TTL) * 1_000,
+        fresh_until: client.fresh_until(SEARCH_TTL),
     };
     if let Some(kv) = kv.filter(|_| client.cacheable()) {
         if let Ok(put) = kv.put(&key, &entry) {
@@ -270,7 +270,7 @@ fn items(value: Value) -> Vec<Value> {
 }
 
 async fn tracks(client: &Client<'_>, term: &str, limit: u32) -> Result<Vec<Value>, ApiError> {
-    let mut call = Call::new("track/search", Resource::Match(Match::Tracks), 0);
+    let mut call = Call::new("track/search", Resource::Match(Match::Tracks), SEARCH_TTL);
     call.arg("query", term);
     call.arg("limit", limit.to_string());
     Ok(items(client.get(&call).await?))
@@ -278,7 +278,7 @@ async fn tracks(client: &Client<'_>, term: &str, limit: u32) -> Result<Vec<Value
 
 /// The store's album IDs are not always the UPC, so find the album by UPC first.
 async fn album_tracks(client: &Client<'_>, code: &str) -> Result<Vec<Value>, ApiError> {
-    let mut search = Call::new("album/search", Resource::Search(Kind::Album), 0);
+    let mut search = Call::new("album/search", Resource::Search(Kind::Album), SEARCH_TTL);
     search.arg("query", code);
     search.arg("limit", "10");
     let album_id = items(client.get(&search).await?)
@@ -292,7 +292,7 @@ async fn album_tracks(client: &Client<'_>, code: &str) -> Result<Vec<Value>, Api
     let Some(album_id) = album_id else {
         return Ok(Vec::new());
     };
-    let mut album = Call::new("album/get", Resource::Match(Match::Album), 0);
+    let mut album = Call::new("album/get", Resource::Match(Match::Album), SEARCH_TTL);
     album.id(Kind::Album, &album_id)?;
     match client.get(&album).await {
         Ok(value) => Ok(items(value)),

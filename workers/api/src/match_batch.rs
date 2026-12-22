@@ -5,6 +5,7 @@ use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
 use worker::{Context, Env, Request, Response, Url};
 
+use crate::live_catalog::Client;
 use crate::matching::Lookup;
 use crate::{catalog_cache, now_ms, upstream, ApiError, RequestLog};
 
@@ -117,7 +118,8 @@ pub(crate) async fn respond(
             upstream::max_concurrency(env) as usize,
             request_id,
             |key, lookup| async move {
-                catalog_cache::load_batch_item(ctx, env, request_id, key, &lookup).await
+                let client = Client::new(env, request_id, url, caller_hash, Some(ctx));
+                catalog_cache::load_batch_item(ctx, env, &client, key, &lookup).await
             },
         )
         .await;

@@ -17,6 +17,7 @@ mod release_types;
 mod routes;
 mod session;
 mod session_rejection;
+mod store_answers;
 mod track_file;
 mod upstream;
 
@@ -298,10 +299,7 @@ async fn handle(
     }
 
     let caller = caller.ok_or(ApiError::INTERNAL)?;
-    let (key, ttl) = request
-        .cache_entry(&url, &caller.hash)
-        .ok_or(ApiError::INTERNAL)?;
-    catalog_cache::respond(ctx, log, env, route.name(), request, key, ttl).await
+    catalog_cache::respond(ctx, log, env, route.name(), request, &url, &caller.hash).await
 }
 
 fn health(env: &Env, version: Option<&str>) -> std::result::Result<Response, ApiError> {

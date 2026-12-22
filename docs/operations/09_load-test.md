@@ -20,6 +20,14 @@ MINIFLARE_MODULE="$fixture_deps/node_modules/miniflare/dist/src/index.js" \
   node --test workers/api/refresh-contract.mjs
 ```
 
+## Shared store answers contract
+
+With the same build and packages, `node --test workers/api/answers-contract.mjs`
+counts calls to a synthetic store. One answer must serve every section of a
+search and every option of a match. Requests that overlap must share one call
+and its failure. A second API key must ask the store itself, and a failure must
+not be kept.
+
 ## Cloudflare load test
 
 Dispatch the [Fixture load test](../../.github/workflows/load-test.yml) workflow on
