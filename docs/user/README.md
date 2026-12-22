@@ -33,7 +33,7 @@ If the reply to `POST /v1/jobs` is lost, you cannot tell whether a job runs. An 
 
 Keep the slot on every other reply. A 404 means that Sonari does not know the ID, and it proves nothing about the job. A 503 means that you must ask again.
 
-Only the key that opened a start can create its job. After you replace a key, the new key can close the old key's starts if it has the same label. To download the same album again, open a new start.
+Only the key that opened a start can create its job. After you replace a key, the new key can close the old key's starts if it has the same label. If the label of a key changes, closing its earlier starts answers 404, but the key can still use them. Keep those slots until the key has its old label again and the starts answer `closed`. To download the same album again, open a new start.
 
 ### Download the recordings you chose
 

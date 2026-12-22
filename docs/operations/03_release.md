@@ -33,18 +33,39 @@ While the routes are gone, `/v1/starts` answers 404. A caller that waits for `cl
 Sonari has no route that restores storage. Treat a restore as an incident, because the ledger then forgets every answer it gave after the restore point:
 
 - A start that was closed can be open again, so a late copy of its request would create a job.
-- A start whose job is still downloading can be open again without that job, so `closed` is wrong.
-- A start that was opened after the restore point answers 404.
+- A job that had ended for good can run again or accept a late retry.
+- A start whose job is still downloading can be open again without that job, so `closed` is wrong until that download ends.
+- A start that was opened after the restore point answers 404, and a job that it joined can still run.
+
+A 404 never frees a slot, however long you wait. Sonari checks the label when a key closes a start, but it checks the key itself when a start is used. A key whose label changed gets 404 for its own start and can still use that start.
 
 Reconcile the callers in this order:
 
-1. Stop every caller that starts downloads. Each caller keeps every slot that it holds.
-2. Save the ID of every start that holds a slot, and of every start that was closed since the restore point.
-3. Restore the storage.
-4. Wait 20 minutes. Audio that began before the restore can run that long, and the restored ledger may not know about it.
-5. Send `DELETE /v1/starts/{id}` for every saved ID, including the IDs that were already closed. Repeat this until no answer is `running`. From here on, a `closed` answer is final again.
-6. Free the slot of each ID that answers 404 by hand. The wait in step 4 makes this safe, not the 404. The restored ledger has no job for the ID, and a late copy of its request also gets 404.
-7. Start the callers again. Jobs that were created after the restore point are gone, so request them again with new starts.
+1. Stop every caller that starts downloads. This also drops requests that are still being sent.
+2. List every start that holds a slot and every start that was closed since the restore point. For each one, save the ID and the label that its key had when it was opened. Every start on this list holds a slot until step 7 frees it.
+3. Block the callers' keys, so that no late request can start or retry a job. In `KEY_POLICIES`, replace the `key_sha256` of each saved label with the hash of a new reconciliation key and deploy it ([key rotation](./08_key-rotation.md)). Use the saved label even if it was renamed since, and leave the old key in no other entry. If the owner key opened starts, rotate it and revoke the previous key.
+4. Restore the storage of the `ledger` object only. The `credential-registry` object holds the key revocations, and restoring it makes revoked keys work again. Then check that `GET /v1/keys/self` answers 401 for every key that opened a listed start.
+5. Wait 20 minutes. Audio that began before the restore can run that long, and the restored ledger may not know about it.
+6. Send `DELETE /v1/starts/{id}` for every start on the list. Use the reconciliation key of its saved label. That key can close these starts but cannot use them.
+7. Free a slot only when its start answers `closed`. That answer is final again. Keep the slot on every other answer:
+
+   | Answer | What to do |
+   | --- | --- |
+   | `running`, 429 or 5xx | Ask again later |
+   | 401 or 403 | Use the reconciliation key |
+   | 404, and `POST /v1/starts` also answers 404 | This build has no start routes. Deploy one that has them, then ask again |
+   | 404, but `POST /v1/starts` answers 201 | Check that the key has the saved label. If it does, the restored ledger has lost the start or its job. Follow [Slots that never close](#slots-that-never-close) |
+
+8. If every start on a complete list is closed, put the old keys back and start the callers again. A rotated owner key stays replaced. Jobs that were created after the restore point are gone, so request them again with new starts. Callbacks that came due while a key was blocked have failed. Send them again with `POST /v1/jobs/{id}/callback/redeliver`.
+
+### Slots that never close
+
+No answer can free the slot of a start that the restored ledger has lost. The same applies if you cannot list every start that was closed since the restore point, because a late request can still use a start that you missed. Retire the key instead:
+
+1. Never put the old key back. Give the caller the reconciliation key as its new key. The new key cannot read the old key's jobs.
+2. Start the caller again with the slots that are free. If its list is incomplete, keep it stopped until step 4.
+3. Wait 14 hours after the block or the restore, whichever came later. The hourly check ends a job that is 12 hours old, and its last audio can take another 20 minutes. If the Worker logged `job_sweep_failed` in the last two hours, wait longer. `jobs_in_flight` is no substitute, because it stops counting a job at 12 hours.
+4. Check that the old key still gets 401. Then free the slots.
 
 ## Releases
 
