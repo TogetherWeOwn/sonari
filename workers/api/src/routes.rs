@@ -497,7 +497,7 @@ impl Call {
             "catalog/search" | "track/search" | "album/search" | "album/get"
         )
         .then(|| {
-            let path = format!("answer/{}", self.path);
+            let path = format!("{}/answer", self.path);
             cache_key(url, caller_hash, &path, &self.args)
         })
     }
