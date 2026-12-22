@@ -94,9 +94,9 @@ export interface JobWriteOperations {
     responses: {
       202: Job
       400: JobApiError
-      422: JobApiError<'track_not_in_album' | 'album_has_no_tracks' | 'album_too_large' |
+      422: JobApiError<'live_track_only' | 'track_not_in_album' | 'album_has_no_tracks' | 'album_too_large' |
         'playlist_has_no_tracks' | 'playlist_too_large' | 'playlist_track_unavailable' | 'track_unavailable'>
-      429: JobApiError<'jobs_in_flight_limit' | 'rate_limit_exceeded'>
+      429: JobApiError<'jobs_in_flight_limit' | 'live_jobs_in_flight_limit' | 'rate_limit_exceeded'>
     }
   }
   '/v1/jobs/{id}/retry': {
@@ -107,7 +107,7 @@ export interface JobWriteOperations {
       403: JobApiError<'forbidden'>
       404: JobApiError<'not_found'>
       409: JobApiError<'job_not_retryable'>
-      429: JobApiError<'jobs_in_flight_limit' | 'rate_limit_exceeded'>
+      429: JobApiError<'jobs_in_flight_limit' | 'live_jobs_in_flight_limit' | 'rate_limit_exceeded'>
     }
   }
 }

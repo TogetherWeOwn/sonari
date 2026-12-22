@@ -66,6 +66,24 @@ mod tests {
                 methods,
                 "{template}"
             );
+            if matches!(route, Route::Entity(..)) {
+                let url = worker::Url::parse(&format!("https://example.test{path}")).unwrap();
+                let (call, _) = route
+                    .call(&url)
+                    .unwrap_or_else(|error| panic!("{template}: {}", error.code()));
+                let paged = call.args.contains_key("extra");
+                let parameters = operations["get"]["parameters"].as_array().unwrap();
+                for name in ["limit", "offset"] {
+                    let published = parameters
+                        .iter()
+                        .map(|parameter| contract::resolve(&spec, parameter))
+                        .any(|parameter| parameter["in"] == "query" && parameter["name"] == name);
+                    assert_eq!(
+                        published, paged,
+                        "openapi.json must list {name} on {template} exactly when it requests an embedded list"
+                    );
+                }
+            }
             let (access, denial) = match route.access() {
                 Access::Public => ("public", "405"),
                 Access::AnyKey => ("any-key", "401"),
@@ -241,6 +259,42 @@ mod tests {
                 assert_eq!(
                     union, published,
                     "job-contract.ts {name} and openapi.json {pointer} must change together"
+                );
+            }
+        }
+
+        for path in ["/v1/jobs", "/v1/jobs/{id}/retry"] {
+            let (_, operation) = typescript
+                .split_once(&format!("'{path}': {{"))
+                .unwrap_or_else(|| panic!("job-contract.ts has no {path}"));
+            let operation = operation.split("\n  }\n").next().unwrap();
+            // Job creation and retry can return every code published with these statuses.
+            for status in [422, 429] {
+                let returned = &spec["paths"][path]["post"]["responses"][status.to_string()];
+                let published: BTreeSet<_> = spec["x-error-codes"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, error)| {
+                        !returned.is_null()
+                            && error["statuses"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&status.into())
+                    })
+                    .map(|(code, _)| code.as_str())
+                    .collect();
+                let listed: BTreeSet<_> = operation
+                    .split_once(&format!("{status}: JobApiError<"))
+                    .and_then(|(_, codes)| codes.split('>').next())
+                    .unwrap_or_default()
+                    .split('\'')
+                    .skip(1)
+                    .step_by(2)
+                    .collect();
+                assert_eq!(
+                    listed, published,
+                    "job-contract.ts {path} must list the {status} codes in openapi.json x-error-codes"
                 );
             }
         }
