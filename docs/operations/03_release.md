@@ -41,9 +41,9 @@ A 404 never frees a slot, however long you wait. Sonari checks the label when a 
 
 Reconcile the callers in this order:
 
-1. Stop every caller that starts downloads. This also drops requests that are still being sent.
+1. Stop every caller that starts downloads. On each of its hosts, check that no process of it runs and no connection to Sonari is open. Blocking a key does not stop a request that Sonari has already let in, but closing its connection does.
 2. List every start that holds a slot and every start that was closed since the restore point. For each one, save the ID and the label that its key had when it was opened. Every start on this list holds a slot until step 7 frees it.
-3. Block the callers' keys, so that no late request can start or retry a job. In `KEY_POLICIES`, replace the `key_sha256` of each saved label with the hash of a new reconciliation key and deploy it ([key rotation](./08_key-rotation.md)). Use the saved label even if it was renamed since, and leave the old key in no other entry. If the owner key opened starts, rotate it and revoke the previous key.
+3. Block the callers' keys, so that no late request can start or retry a job. In `KEY_POLICIES`, replace the `key_sha256` of each saved label with the hash of a new reconciliation key and deploy it ([key rotation](./08_key-rotation.md)). Use the saved label even if it was renamed since, and leave the old key in no other entry. Sonari gives download rights to one service key at a time. If the list has several labels, deploy one reconciliation key at a time and do steps 6 and 7 for its label. If the owner key opened starts, rotate it and revoke the previous key.
 4. Restore the storage of the `ledger` object only. The `credential-registry` object holds the key revocations, and restoring it makes revoked keys work again. Then check that `GET /v1/keys/self` answers 401 for every key that opened a listed start.
 5. Wait 20 minutes. Audio that began before the restore can run that long, and the restored ledger may not know about it.
 6. Send `DELETE /v1/starts/{id}` for every start on the list. Use the reconciliation key of its saved label. That key can close these starts but cannot use them.
@@ -60,12 +60,30 @@ Reconcile the callers in this order:
 
 ### Slots that never close
 
-No answer can free the slot of a start that the restored ledger has lost. The same applies if you cannot list every start that was closed since the restore point, because a late request can still use a start that you missed. Retire the key instead:
+No answer can free the slot of a start that the restored ledger has lost. The same applies if you cannot list every start that was closed since the restore point, because a late request can still use a start that you missed. If the list is incomplete, every slot of that caller stays held.
 
-1. Never put the old key back. Give the caller the reconciliation key as its new key. The new key cannot read the old key's jobs.
-2. Start the caller again with the slots that are free. If its list is incomplete, keep it stopped until step 4.
-3. Wait 14 hours after the block or the restore, whichever came later. The hourly check ends a job that is 12 hours old, and its last audio can take another 20 minutes. If the Worker logged `job_sweep_failed` in the last two hours, wait longer. `jobs_in_flight` is no substitute, because it stops counting a job at 12 hours.
-4. Check that the old key still gets 401. Then free the slots.
+Free such a slot only when you have read that every job of the old key has ended, and that no job was admitted after that reading. Nothing else proves it:
+
+- Waiting is no proof. Only a scheduled check ends a job that is stuck. A check that never ran logs nothing, and a job that still waits can start a download at any age.
+- A 401 for the old key is no proof. It says nothing about jobs and requests that Sonari let in before.
+- `jobs_in_flight` is no proof. It leaves out live jobs and jobs older than 12 hours.
+- An empty job list of another key is no proof. A key sees only its own jobs.
+
+First free every start that does answer `closed`. Then do this for each old key while the callers are still stopped:
+
+1. Repeat the check in step 1 above. No caller may have a process or a connection to Sonari.
+2. Put the old key back in place of the reconciliation key and deploy it.
+3. With the old key, read these in this order:
+   1. `GET /v1/usage?from=<today>`, with today's UTC date. Save the date and `jobs_started`.
+   2. `GET /v1/jobs?limit=100`. Follow `next_cursor` to the last page. Do not filter by status. A job can go from `running` back to `queued` between two filtered lists, and then neither shows it.
+
+   If a job is `queued` or `running`, cancel it with `DELETE /v1/jobs/{id}` and read all of this again. Go on when no job on any page has one of these states.
+4. Revoke the old key at once with `DELETE /v1/keys/{id}`, and leave its entry in `KEY_POLICIES`. Check that it gets 401. It must never come back.
+5. Wait 20 minutes. A job that has ended can still take audio until its lease runs out.
+6. With the owner key, read `GET /v1/usage?key=<label>&from=<saved date>` and add up `jobs_started` of all days. If the sum is the number that you saved, free the slots. If it is higher, a late request started another job, and you can no longer read whether that job has ended. Keep the slots.
+7. Replace the old key with the reconciliation key and deploy it. The caller goes on with it as its new key. It cannot read the old key's jobs.
+
+If you cannot complete a step, keep the slots. This is always the case for an owner key that was rotated, because it cannot come back and no other key can list its jobs.
 
 ## Releases
 
