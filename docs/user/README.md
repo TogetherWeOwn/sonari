@@ -37,7 +37,7 @@ Close every start within 30 days after you opened it or started its job. After t
 
 Only the key that opened a start can create its job. After you replace a key, the new key can close the old key's starts if it has the same label. If the label of a key changes, closing its earlier starts answers 404, but the key can still use them. Keep those slots until the key has its old label again and the starts answer `closed`. To download the same album again, open a new start.
 
-Ask the owner to set `max_jobs_in_flight` of your key to your limit. `GET /v1/keys/self` shows the value. Sonari then refuses a new job or retry while that many of your jobs are queued or running, also when the request arrives late. This does not replace the slots. It does not count a job that was cancelled or failed while its audio still downloads, a job that has been open for more than 12 hours, or a live job.
+Before you send your first job request, ask the owner to set `max_jobs_in_flight` of your key to your limit, and check the value with `GET /v1/keys/self`. Sonari then refuses a new job or retry while that many of your jobs are queued or running, also when the request arrives late. Each request keeps the value that was deployed when Sonari accepted it, so a later change does not apply to a request that is already waiting inside Sonari. This does not replace the slots. It does not count a job that was cancelled or failed while its audio still downloads, a job that has been open for more than 12 hours, or a live job.
 
 ### Keep a record of every request
 
@@ -58,7 +58,7 @@ Keep one record for all programs that share your limit:
 | `POST /v1/starts/{id}` or `POST /v1/jobs` | The body | `id` of the job |
 | `POST /v1/jobs/{id}/retry` | | `id` of the job |
 | `DELETE /v1/starts/{id}` | | `state` |
-| `GET /v1/jobs/{id}`, once a job from `POST /v1/jobs` is over | | `status` of the job |
+| `GET /v1/jobs/{id}`, once a job from `POST /v1/jobs` is over, and again after each later 202 for that job | | `status` of the job |
 
 In this example the reply to entry 2 was lost, and the `closed` answer to entry 3 settles it:
 
@@ -71,9 +71,11 @@ In this example the reply to entry 2 was lost, and the `closed` answer to entry 
 {"n":3,"at":"2026-12-22T10:30:01Z","status":200,"state":"closed"}
 ```
 
-A job request has a definite reply only if it is 202, or a 4xx with an `error.code`. After a 5xx the job can have been saved, so treat it like a missing reply. Nothing can settle a `POST /v1/jobs` request without a definite reply, or such a retry of its job. After a restore, one of them keeps all your slots held, however old it is. A start can always be asked again.
+A start can return a job that an earlier `POST /v1/jobs` request created. Its 202 counts as a later 202 for that job, so read the job again once it is over.
 
-When Sonari's storage is restored, stop and give your record to the operator. The operator adds the restore and every request and answer of the recovery, also each new `closed`. Continue with that record only. An older copy would miss what the restore undid, and the next restore could then free a slot too early.
+A job request has a definite reply only if it is 202, or a 4xx with an `error.code`. After a 5xx the job can have been saved, so treat it like a missing reply. If Sonari's storage is restored after you send a request and before its reply arrives, the reply is not definite either, whatever it says. A `closed` reply then does not free a slot. Save the reply all the same. Nothing can settle a `POST /v1/jobs` request without a definite reply, or such a retry of its job. After a restore, one of them keeps all your slots held, however old it is. A start can always be asked again.
+
+When Sonari's storage is restored, stop and give your record to the operator. The operator adds the restore and every request and answer of the recovery, also each new `closed` and each start that the operator opens. A start without a `closed` answer that counts keeps its slot. Continue with that record only. An older copy would miss what the restore undid, and the next restore could then free a slot too early.
 
 ### Download the recordings you chose
 
