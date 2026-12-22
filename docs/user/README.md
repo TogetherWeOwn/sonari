@@ -24,7 +24,7 @@ Keys with the `download` scope can create track, album or playlist jobs with `PO
 
 ### Limit how many downloads you run
 
-If the reply to `POST /v1/jobs` is lost, you cannot tell whether a job runs. An empty job list does not prove that none does, because the request can still arrive. Use a start when you must not run more than a fixed number of jobs:
+If the reply to `POST /v1/jobs` is lost, you cannot tell whether a job runs. An empty job list does not prove that none does, because the request can still arrive or wait inside Sonari. Closing the connection does not stop a request that Sonari has accepted. Use a start when you must not run more than a fixed number of jobs:
 
 1. Send `POST /v1/starts`. Save the `id` from the 201 reply together with your slot. If the reply is 404, this server has no starts. Use `POST /v1/jobs` and keep the slot when a reply is lost.
 2. Send the job request to `POST /v1/starts/{id}`. The body and the replies are the same as for `POST /v1/jobs`. You can send the same body again, and you get the same job.
@@ -32,6 +32,8 @@ If the reply to `POST /v1/jobs` is lost, you cannot tell whether a job runs. An 
 4. Free the slot only on `{"state":"closed"}`. The job has ended, takes no more audio, and cannot be retried. On `{"state":"running"}`, ask again later. A job that was cancelled or retried can stay `running` for up to 20 minutes after that.
 
 Keep the slot on every other reply. A 404 means that Sonari does not know the ID, and it proves nothing about the job. A 503 means that you must ask again.
+
+Close every start within 30 days after you opened it or started its job. After that Sonari deletes it, and it answers 404 for good. A restore of Sonari's storage can lose a start too. The slot of a lost start stays held. No waiting time, new key or empty job list frees it.
 
 Only the key that opened a start can create its job. After you replace a key, the new key can close the old key's starts if it has the same label. If the label of a key changes, closing its earlier starts answers 404, but the key can still use them. Keep those slots until the key has its old label again and the starts answer `closed`. To download the same album again, open a new start.
 
