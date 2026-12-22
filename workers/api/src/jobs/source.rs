@@ -1,4 +1,5 @@
-use catalog_core::tagger::{Format, Tags};
+use catalog_core::jobs::DeliveryTags;
+use catalog_core::tagger::Format;
 use futures_util::stream::LocalBoxStream;
 use futures_util::StreamExt;
 use worker::Url;
@@ -62,14 +63,14 @@ impl TaggedTrack {
     pub(super) async fn tag(
         body: Chunks,
         format_id: u8,
-        tags: Tags,
+        tags: DeliveryTags,
         tags_complete: bool,
         stream_error: &'static str,
     ) -> Result<Self, SourceError> {
         let tags_fingerprint = tags.fingerprint();
         let source = body
             .map(|chunk| chunk.map_err(|_| worker::Error::RustError("audio read failed".into())));
-        let (format, body) = download::start(source, tags)
+        let (format, body) = download::start(source, tags.into_tags())
             .await
             .map_err(SourceError::from_upstream)?;
         let body = body

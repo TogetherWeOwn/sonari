@@ -318,6 +318,21 @@ pub enum JobStatus {
     Cancelled,
 }
 
+/// Tags checked against the job's recording, release and position. Only [`Job::delivery_tags`]
+/// makes them, so retained audio cannot take the tags of an unchecked catalog lookup.
+#[derive(Debug)]
+pub struct DeliveryTags(crate::tagger::Tags);
+
+impl DeliveryTags {
+    pub fn fingerprint(&self) -> String {
+        self.0.fingerprint()
+    }
+
+    pub fn into_tags(self) -> crate::tagger::Tags {
+        self.0
+    }
+}
+
 impl Job {
     pub fn new(id: String, key: String, request: &CreateRequest, plan: Plan, now: u64) -> Self {
         let mut stems = Vec::with_capacity(plan.tracks.len());
@@ -451,13 +466,13 @@ impl Job {
         index: usize,
         source: &crate::catalog::upstream::Track,
         mut tags: crate::tagger::Tags,
-    ) -> Option<crate::tagger::Tags> {
+    ) -> Option<DeliveryTags> {
         let task = self.tracks.get(index)?;
         if !task.matches_source(&source.id.to_string(), source.isrc.as_deref()) {
             return None;
         }
         if self.kind() != JobKind::Album {
-            return Some(tags);
+            return Some(DeliveryTags(tags));
         }
 
         let album = source.album.as_deref();
@@ -492,7 +507,7 @@ impl Job {
         tags.track_total = tags.track_total.filter(|&total| total >= task.number);
         tags.disc_number = Some(task.disc);
         tags.track_number = Some(task.number);
-        Some(tags)
+        Some(DeliveryTags(tags))
     }
 
     /// Can this candidate satisfy the requested selection and its known recording codes?
@@ -2398,9 +2413,11 @@ mod tests {
         .unwrap();
         let tags = album
             .delivery_tags(0, &source, track_tags(&source, None))
-            .unwrap();
+            .unwrap()
+            .into_tags();
         assert_eq!((tags.disc_number, tags.track_number), (Some(2), Some(3)));
         assert_eq!((tags.disc_total, tags.track_total), (None, None));
+        assert_eq!(tags.upc, album.upc);
         let mut conflict = track_tags(&source, None);
         conflict.upc = Some("35100000001".into());
         assert!(album.delivery_tags(0, &source, conflict).is_none());
@@ -2440,7 +2457,9 @@ mod tests {
             let shown = serde_json::from_value::<Track>(track)
                 .ok()
                 .and_then(|source| {
-                    let tags = job.delivery_tags(0, &source, track_tags(&source, None))?;
+                    let tags = job
+                        .delivery_tags(0, &source, track_tags(&source, None))?
+                        .into_tags();
                     if album {
                         tags.album
                     } else {
