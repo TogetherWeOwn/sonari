@@ -150,7 +150,7 @@ async fn run_copy(env: &Env, id: &str, index: usize, attempts: u32, live: bool) 
     if live {
         return run_track(env, id, index, attempts, None, usage, true).await;
     }
-    crate::cost::r2(usage);
+    record_lookup(env, usage).await;
     let task = Task::Track {
         job: id.to_owned(),
         track: index,
@@ -181,17 +181,15 @@ const LIVE_START_WAIT_MAX_S: u32 = 2;
 const LIVE_START_POLL_MS: u64 = 250;
 const LIVE_START_WAIT_MS: u64 = 2_500;
 
-async fn run_track(
+async fn lease(
     env: &Env,
     id: &str,
     index: usize,
     attempts: u32,
-    retained: Option<audio::Retained>,
-    mut usage: R2Usage,
+    copy: bool,
     live: bool,
-) -> Next {
-    let delivery_started = now_ms();
-    let copy = retained.is_some();
+) -> Result<(Acquired, u64, Job), Next> {
+    let deadline = now_ms() + LIVE_START_WAIT_MS;
     let acquire = || async {
         let acquired: Result<Acquired, _> = ledger::call(
             env,
@@ -206,10 +204,9 @@ async fn run_track(
         acquired
     };
     let Ok(mut acquired) = acquire().await else {
-        return Next::Retry(30);
+        return Err(Next::Retry(30));
     };
     if live && !copy {
-        let deadline = delivery_started + LIVE_START_WAIT_MS;
         while !acquired.skip
             && acquired
                 .retry_after
@@ -218,7 +215,7 @@ async fn run_track(
         {
             Delay::from(Duration::from_millis(LIVE_START_POLL_MS)).await;
             let Ok(next) = acquire().await else {
-                return Next::Retry(30);
+                return Err(Next::Retry(30));
             };
             acquired = next;
         }
@@ -227,7 +224,7 @@ async fn run_track(
         enqueue_callback(env, id).await;
     }
     if acquired.skip {
-        return Next::Ack;
+        return Err(Next::Ack);
     }
     if let Some(delay) = acquired.retry_after {
         #[cfg(feature = "load-fixtures")]
@@ -235,15 +232,37 @@ async fn run_track(
             "{}",
             json!({"event": "load_queue_backpressure", "retry_after_s": delay})
         );
-        return Next::Retry(delay);
+        return Err(Next::Retry(delay));
     }
-    let (Some(token), Some(job)) = (acquired.token, acquired.job) else {
+    let (Some(token), Some(job)) = (acquired.token, acquired.job.take()) else {
         let backoff = if live && attempts <= LIVE_FAST_RETRIES {
             1
         } else {
             attempts.saturating_mul(2).clamp(2, 60)
         };
-        return Next::Retry(backoff);
+        return Err(Next::Retry(backoff));
+    };
+    Ok((acquired, token, job))
+}
+
+async fn run_track(
+    env: &Env,
+    id: &str,
+    index: usize,
+    attempts: u32,
+    retained: Option<audio::Retained>,
+    mut usage: R2Usage,
+    live: bool,
+) -> Next {
+    let delivery_started = now_ms();
+    let copy = retained.is_some();
+    let (acquired, token, job) = match lease(env, id, index, attempts, copy, live).await {
+        Ok(leased) => leased,
+        Err(next) => {
+            // The lookup for retained audio already read R2, and a waiting track repeats it.
+            record_lookup(env, usage).await;
+            return next;
+        }
     };
     let Some(task) = job.tracks.get(index) else {
         return Next::Ack;
@@ -322,6 +341,13 @@ async fn run_track(
     };
     cost::write_track_phases(env, outcome, wall_ms, bytes, &phases);
     next
+}
+
+async fn record_lookup(env: &Env, usage: R2Usage) {
+    if !usage.is_empty() {
+        cost::r2(usage);
+        record_usage(env, usage, None).await;
+    }
 }
 
 async fn record_usage(env: &Env, usage: R2Usage, key_traffic: Option<KeyTraffic>) -> Next {
