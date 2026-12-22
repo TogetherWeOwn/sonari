@@ -7,7 +7,10 @@ use catalog_core::jobs::{
 use futures_util::future::{select, Either, FutureExt, LocalBoxFuture};
 use futures_util::stream::{self, FuturesOrdered, StreamExt};
 use serde_json::json;
-use worker::{console_log, Bucket, Context, Delay, Env, Range, Request, Response};
+use worker::{
+    console_log, worker_sys, Bucket, Context, Delay, Env, FixedLengthStream, Range, Request,
+    Response,
+};
 
 use super::file_range::FileRange;
 use super::ledger::{self, Command};
@@ -415,7 +418,9 @@ pub(crate) async fn serve(
             }
         },
     );
-    let mut response = Response::from_stream(body).map_err(|_| ApiError::INTERNAL)?;
+    // Cloudflare drops a Content-Length set by hand on a stream of unknown length.
+    let body = worker_sys::FixedLengthStream::from(FixedLengthStream::wrap(body, length));
+    let mut response = Response::builder().stream(body.readable());
     if partial {
         response = response.with_status(206);
     }
@@ -423,7 +428,6 @@ pub(crate) async fn serve(
     let set = |name, value: &str| headers.set(name, value).map_err(|_| ApiError::INTERNAL);
     set("Accept-Ranges", "bytes")?;
     set("Content-Type", &manifest.content_type)?;
-    set("Content-Length", &length.to_string())?;
     if partial {
         set(
             "Content-Range",
