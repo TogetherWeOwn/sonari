@@ -10,7 +10,7 @@ static COMPONENTS: LazyLock<Value> = LazyLock::new(|| {
     spec
 });
 
-fn resolve<'a>(spec: &'a Value, schema: &'a Value) -> &'a Value {
+pub(super) fn resolve<'a>(spec: &'a Value, schema: &'a Value) -> &'a Value {
     match schema["$ref"].as_str() {
         Some(reference) => resolve(
             spec,
