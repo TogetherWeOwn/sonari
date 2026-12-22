@@ -1915,7 +1915,7 @@
           "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
           "Allow": {
             "description": "HTTP methods supported by this path.",
-            "schema": {"type": "string", "enum": ["GET", "GET, HEAD", "GET, POST", "GET, DELETE", "POST", "DELETE"]}
+            "schema": {"type": "string", "enum": ["GET", "GET, HEAD", "GET, POST", "GET, DELETE", "POST", "POST, DELETE", "DELETE"]}
           }
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
