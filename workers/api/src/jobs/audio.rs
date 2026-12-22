@@ -5,9 +5,10 @@ use std::pin::pin;
 use std::time::Duration;
 
 use catalog_core::jobs::{
-    object_key, single_part_md5, Job, R2Usage, StoredFile, UploadCheckpoint, SOURCE_ETAG_METADATA,
+    object_key, single_part_md5, DeliveryTags, Job, R2Usage, StoredFile, UploadCheckpoint,
+    SOURCE_ETAG_METADATA,
 };
-use catalog_core::tagger::{Format, Tags};
+use catalog_core::tagger::Format;
 use catalog_core::track_file::FORMATS;
 use futures_util::future::{select, Either};
 use futures_util::StreamExt;
@@ -540,7 +541,7 @@ async fn store_audio(
     Ok(())
 }
 
-async fn retag(track: TaggedTrack, tags: Tags) -> Result<TaggedTrack, SourceError> {
+async fn retag(track: TaggedTrack, tags: DeliveryTags) -> Result<TaggedTrack, SourceError> {
     let updated = TaggedTrack::tag(track.body, track.format_id, tags, true, "storage_error")
         .await
         .map_err(|_| SourceError::retryable("storage_error"))?;
@@ -610,6 +611,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
 
+    use catalog_core::tagger::Tags;
     use futures_util::{stream, FutureExt, TryStreamExt};
 
     use super::*;
@@ -791,6 +793,18 @@ mod tests {
         assert_eq!(fetch("d", None, b"retry"), b"unknown");
         assert_eq!(fetch("e", Some("invalid"), b"fresh"), b"fresh");
         assert_eq!(fetch("f", Some("ZZSYN2600001"), b"unused"), b"original");
+
+        let track_job = |id: &str| {
+            use catalog_core::jobs::{plan, CreateRequest};
+
+            let request = CreateRequest::parse(br#"{"type":"track","id":"42"}"#).unwrap();
+            let track = serde_json::json!({"id": 42});
+            let plan = plan(request.kind, &request.id, &track, None).unwrap();
+            Job::new(id.into(), "owner".into(), &request, plan, 0)
+        };
+        assert_eq!(store(&track_job("g"), b"no code"), b"no code");
+        assert_eq!(store(&track_job("g"), b"retry"), b"no code");
+        assert_eq!(store(&track_job("h"), b"another job"), b"another job");
     }
 
     #[test]
@@ -901,10 +915,15 @@ mod tests {
                     tags_complete: false,
                     tags_fingerprint: String::new(),
                 };
+                let source =
+                    serde_json::from_value(serde_json::json!({"id": 42, "title": title})).unwrap();
                 let tags = Tags {
                     title: Some(title.to_owned()),
                     ..Tags::default()
                 };
+                let tags = album_job("test", "42", 6, None)
+                    .delivery_tags(0, &source, tags)
+                    .unwrap();
                 async move {
                     let repaired = retag(cached, tags).await.unwrap();
                     assert_eq!(repaired.format, format);

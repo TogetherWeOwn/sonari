@@ -717,6 +717,10 @@ mod tests {
             assert_eq!(selected.tracks[0].track_id, "11");
             assert_eq!(album_incomplete(&album, &[11]), true, "{album}");
         }
+        let unusable = json!({"tracks": {"items": [
+            {"id": 11, "track_number": 1}, {"id": "", "track_number": 2}
+        ]}});
+        assert_eq!(plan_error(&unusable), PlanError::AlbumTooLarge);
         let tracks = |count: u64| json!({"tracks": {"total": count, "items": (1..=count).map(|id| json!({"id": id, "track_number": id})).collect::<Vec<_>>()}});
         assert_eq!(
             plan(JobKind::Album, "a1", &tracks(MAX_TRACKS as u64), None)
