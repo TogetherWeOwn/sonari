@@ -45,6 +45,8 @@ when reverting to code that reads the policy for signing.
    on the first request after deletion and `200` with the owner key. The registry
    applies the revocation to subsequent authentication across locations before any
    redeploy. Pending callbacks check the creating credential again before sending.
+   A download request that was accepted before the deletion can still start or retry
+   a job, so a revoked key or a `401` frees no download slot.
 2. Update the protected `KEY_POLICIES` candidate for the service label. Set
    `"revoked": true` to retain the entry and its revoked status in usage readback,
    or remove the entry to remove it from usage readback. Preserve unrelated
@@ -84,7 +86,9 @@ when reverting to code that reads the policy for signing.
    caller's secret stores.
 
 For replacement, generate a fresh random bearer and assign its SHA-256 to
-`key_sha256` under the same label. Set `revoked` to `false` for the new entry.
+`key_sha256` under the same label. A start can only be closed under the label it was
+opened with, so do not rename a label while its starts hold slots.
+Set `revoked` to `false` for the new entry.
 Registry revocation is tied to the old credential ID. Preserve the intended scopes
 and job cap, confirm the callback signing settings with the receiver, and repeat
 the policy pin, deploy and readback. Verify the replacement returns `200`

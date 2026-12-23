@@ -47,6 +47,8 @@ pub enum Route<'a> {
     JobFiles(&'a str),
     JobFile(&'a str, &'a str),
     JobLive(&'a str),
+    Starts,
+    Start(&'a str),
     Unknown,
 }
 
@@ -104,6 +106,8 @@ routes! {
     ["jobs", id, "files"] => Self::JobFiles(id),
     ["jobs", id, "files", name] => Self::JobFile(id, name),
     ["jobs", id, "live"] => Self::JobLive(id),
+    ["starts"] => Self::Starts,
+    ["starts", id] => Self::Start(id),
     ["discover"] => Self::Meta(Endpoint::Discover),
     ["discover", "featured"] => Self::Meta(Endpoint::DiscoverFeatured),
     ["labels"] => Self::Meta(Endpoint::Labels),
@@ -159,6 +163,8 @@ impl<'a> Route<'a> {
             Self::JobFiles(_) => "/v1/jobs/:id/files",
             Self::JobFile(..) => "/v1/jobs/:id/files/:name",
             Self::JobLive(_) => "/v1/jobs/:id/live",
+            Self::Starts => "/v1/starts",
+            Self::Start(_) => "/v1/starts/:id",
         }
     }
 
@@ -182,7 +188,9 @@ impl<'a> Route<'a> {
             | Self::JobRedeliver(_)
             | Self::JobFiles(_)
             | Self::JobFile(..)
-            | Self::JobLive(_) => Access::Download,
+            | Self::JobLive(_)
+            | Self::Starts
+            | Self::Start(_) => Access::Download,
             Self::Health => Access::Public,
             Self::Search
             | Self::Entity(..)
@@ -204,9 +212,11 @@ impl<'a> Route<'a> {
             | Self::Canary
             | Self::KeyRotate
             | Self::CallbackRotate
+            | Self::Starts
             | Self::MatchBatch => &["POST"],
             Self::KeyRevoke(_) => &["DELETE"],
             Self::Job(_) => &["GET", "DELETE"],
+            Self::Start(_) => &["POST", "DELETE"],
             Self::JobFile(..) => &["GET", "HEAD"],
             _ => &["GET"],
         }
@@ -330,6 +340,8 @@ impl<'a> Route<'a> {
             | Self::JobFiles(_)
             | Self::JobFile(..)
             | Self::JobLive(_)
+            | Self::Starts
+            | Self::Start(_)
             | Self::Unknown => return Err(ApiError::NOT_FOUND),
         };
         Ok((call, resolved))

@@ -16,15 +16,95 @@ A merge deploys immediately, so a state change must work for the code before and
 
 ## Oldest safe rollback for ended jobs
 
-A `job-ended:<job id>` row in the job ledger means that a caller was told the job never runs again, and may have given its slot to other work. The ledger refuses to retry a job that has this row. No release writes the row yet.
+A `job-ended:<job id>` row in the job ledger means that a caller was told the job never runs again, and may have given its slot to other work. `DELETE /v1/starts/{id}` writes the row when it answers `closed`. The ledger refuses to retry a job that has this row.
 
-Once a release that writes these rows has deployed, never roll back past the commit that added the check:
+Never roll back past the commit that added the check:
 
 ```sh
 git log --reverse --format='%h %s' -S'job-ended:' -- workers/api/src/jobs/ledger.rs | head -1
 ```
 
-An older build ignores the rows and `POST /v1/jobs/{id}/retry` reopens those jobs. Revert the release that writes the rows and keep this check. The check leaves the rows in place, so they still apply after a roll forward. Before any release writes a row, you can revert the check like any other change.
+An older build ignores the rows and `POST /v1/jobs/{id}/retry` reopens those jobs. To remove the start routes, revert the commit that added them and keep the check. The rows stay in place, so they still apply after a roll forward.
+
+While the routes are gone, `/v1/starts` answers 404. A caller that waits for `closed` keeps its slot until you roll forward. Do that before the start is 30 days old. After that the cleanup deletes it, and the slot stays held for good.
+
+## Restore the job ledger's storage
+
+Sonari has no route that restores storage. Treat a restore as an incident, because the ledger then forgets every answer it gave after the restore point:
+
+- A start that was closed can be open again, so a late copy of its request would create a job.
+- A job that had ended for good can run again or accept a late retry.
+- A start whose job is still downloading can be open again without that job, so `closed` is wrong until that download ends.
+- A start that was opened after the restore point answers 404 for good, and a job that it joined can still run. Restore to the latest point that you can, because each of these starts costs its caller a slot.
+
+A 404 never frees a slot, however long you wait. Sonari checks the label when a key closes a start, but it checks the key itself when a start is used. A key whose label changed gets 404 for its own start and can still use that start.
+
+Reconcile the callers in this order:
+
+1. Stop every caller that starts downloads, so that it sends nothing new. This does not stop a request that Sonari has already accepted. Such a request can still start or retry a job after the caller is gone.
+2. For each caller that limits how many downloads it runs, get its record and [check it](#check-a-callers-record). The check gives you a list of starts and tells you whether that list is complete. Every start on it holds a slot until step 7 frees it. If the list is incomplete, keep every slot of that caller, whatever step 7 answers.
+3. Block the callers' keys, so that Sonari accepts no new request from them. In `KEY_POLICIES`, replace the `key_sha256` of each label in the records with the hash of a new reconciliation key and deploy it ([key rotation](./08_key-rotation.md)). Use the label from the record even if it was renamed since, and leave the old key in no other entry. Sonari gives download rights to one service key at a time. If the list has several labels, deploy one reconciliation key at a time and do steps 6 and 7 for its label. If the owner key opened starts, rotate it and revoke the previous key.
+4. Restore the storage of the `ledger` object only. The `credential-registry` object holds the key revocations, and restoring it makes revoked keys work again. Then check that `GET /v1/keys/self` answers 401 for every old key of these callers.
+5. Wait 20 minutes. Audio that began before the restore can run that long, and the restored ledger may not know about it. The wait covers only this audio and frees no slot.
+6. Send `DELETE /v1/starts/{id}` for every start on the list. Use the reconciliation key of its saved label. That key can close these starts but cannot use them. Add each request to the caller's record before you send it, and each answer with its time.
+7. Free a slot only when its start is on a complete list and answers `closed`. That answer is final again, because the ledger itself now refuses the start and a retry of its job, also in a request that was accepted earlier. Keep the slot on every other answer:
+
+   | Answer | What to do |
+   | --- | --- |
+   | `running`, 429 or 5xx | Ask again later |
+   | 401 or 403 | Use the reconciliation key |
+   | 404, and `POST /v1/starts` also answers 404 | This build has no start routes. Deploy one that has them, then ask again |
+   | 404, but `POST /v1/starts` answers 201 | Check that the key has the saved label. If it does, the restored ledger has lost the start or its job. Keep the slot, see [Slots that never close](#slots-that-never-close) |
+
+   With an answer of 201, that check has opened a start of its own. Add its request and answer to the caller's record, and send `DELETE /v1/starts/{id}` for it with the same key. This start holds a slot too until it answers `closed`. One check is enough until you deploy another build.
+
+8. When every start on a complete list is closed or lost, give the caller its record, put the old key back and start the caller again. Its free slots are its limit minus one for each start in the record that has no `closed` answer that counts. These are the lost starts, and each start from a check in step 7 that is not closed yet. If the list is incomplete, never put the old key back and start no downloads for that caller. It can use the reconciliation key for other requests. A caller without a limit needs no list and can start again after step 5. A rotated owner key stays replaced. Jobs that were created after the restore point are gone, so request them again with new starts. Callbacks that came due while a key was blocked have failed. Send them again with `POST /v1/jobs/{id}/callback/redeliver`.
+
+If you have to restore again before step 8, start again at step 1 with the same records.
+
+### Check a caller's record
+
+Use only the [record that the caller kept](../user/README.md#keep-a-record-of-every-request). The ledger, the job list and the logs do not show a request that is still on its way.
+
+1. Set the cutoff to one hour before the restore point, because the clocks of the caller and Sonari can differ. If a clock can be off by more, or you do not know the exact restore point, use the earliest cutoff that is possible.
+2. Add the restore to the end of the record, for example `{"at":"2026-12-22T13:00:00Z","restore":"2026-12-22T12:00:00Z","cutoff":"2026-12-22T11:00:00Z"}`. The restore can undo every `closed` answer and every job end above this entry that did not arrive before the cutoff. Such an answer never counts again, also not after a later restore. A `closed` answer or job end below this entry does not count either if its request is above it, because the restore can have undone it before it arrived. The same goes for an answer without a certain time.
+3. List every start in the record that has no `closed` answer left that counts. This includes a start that was never used, one that an earlier recovery closed again, one that a check in step 7 opened, and one that an earlier restore lost. A later restore can make a lost start usable again. For each start, save the ID and the label that its key had when it was opened.
+4. The list is complete only if the record proves all of this:
+   - It goes back to the caller's first job request, also from an earlier program or key. No number is missing, no entries were lost, and it has every earlier restore of the ledger.
+   - It has the opening and the label of every start.
+   - Every request without a start has a definite reply, whatever its age. These are `POST /v1/jobs` and each retry of a job that no start in the record returned. A definite reply is 202, or a 4xx with an `error.code`. A 5xx is not one, because the job can have been saved. No reply is definite if the record has a restore between the request and the reply, not even a 202 or a 404. Sonari can save the job, lose it in the restore and then answer 404, and a later restore can bring the job back. A restore that comes after a definite reply does not undo it, because the request has arrived.
+   - Every job of such a request was over before the cutoff. A `GET /v1/jobs/{id}` shows it if it was sent after the last 202 for that job and its answer still counts. The last 202 can also be the reply to a retry or to `POST /v1/starts/{id}`, because a start can return a job that already exists.
+
+   If one of these is missing or uncertain, the list is incomplete.
+
+### Slots that never close
+
+Keep these slots held for good. Nothing in this guide frees them:
+
+- The slot of a start that the restored ledger has lost. Only a later restore that brings the start back can end this, once the start answers `closed`.
+- Every slot of a caller whose list is incomplete. A late request can use a start that you missed, or start or retry a job without one.
+
+Only `closed` proves that a slot is free. Sonari checks the key when it accepts a request, and not again when the ledger saves the job. In between, the request can wait inside Sonari. The code sets no limit on that wait and nothing shows it. The job then runs without its caller. So none of these proves anything:
+
+- The caller is stopped and its connections are closed.
+- Its key is revoked or answers 401.
+- Time has passed, with or without errors in the log.
+- `GET /v1/jobs` lists no open job, or `jobs_in_flight` is 0.
+- `jobs_started` has not changed. It rises only when the job is saved.
+
+The caller loses this capacity for good:
+
+| What the record shows | Slots that stay held |
+| --- | --- |
+| A start that was opened after the restore point | One each, until none is left. A caller with nothing running loses all of them if it opened that many starts |
+| One request without a start and without a definite reply, however old | All |
+| A job without a start that was not over before the cutoff, or was not read again after its last 202 | All |
+| A missing entry, or a first job request from before the record | All |
+| Another restore | The slots above, and those of the starts opened since its restore point |
+
+Do not give the caller new slots in their place, because the old ones may still be in use. Getting them back needs a change to Sonari.
+
+Held slots do not stop the restore itself. It runs every job again that was unfinished at the restore point. If the list is incomplete, a late request can add a job to these, so the caller can run over its limit until they end. Nobody can cancel them while the old key is blocked. If entries are missing, nobody knows how many late requests there are. Set `max_jobs_in_flight` of each such label to the caller's limit and deploy it before the caller sends its first job request. The ledger then refuses a late job on top of that many queued or running ones. Each request keeps the value that was deployed when Sonari accepted it. A value that you deploy later, for example during the recovery, does not stop a request that is already waiting.
 
 ## Releases
 

@@ -74,7 +74,15 @@ impl Transfer<'_> {
             version,
             format_id,
             size,
-        } = download::open_job_file(self.env, track_id, self.job.quality, 0, None).await?;
+        } = download::open_job_file(
+            self.env,
+            track_id,
+            self.job.quality,
+            0,
+            None,
+            self.token.audio_until(),
+        )
+        .await?;
         self.opened.set(true);
         let body = self.live_body(body, size, format_id, 0).await;
         let Some(source) = version.filter(|version| version.bytes > PART_BYTES as u64) else {
@@ -133,6 +141,7 @@ impl Transfer<'_> {
             self.job.quality,
             offset,
             Some(&checkpoint.source),
+            self.token.audio_until(),
         )
         .await?;
         console_log!(
