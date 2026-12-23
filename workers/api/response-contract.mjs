@@ -784,6 +784,13 @@ async function sessions(rig) {
   await rig.send("GET /v1/match", "invalid_match_query", {});
   await rig.send("GET /v1/match", "invalid_match_query", { query: { isrc: ISRC, upc: "035100000004" } });
   await rig.send("GET /v1/match", 200, { query: { isrc: "QZABC9999999" } });
+  for (const [limit, served, matches] of [["3", "0035100000011", 0], ["4", "0000000000000", 2]]) {
+    const { json } = await rig.send("GET /v1/match", 200, {
+      query: { upc: "035100000004", limit },
+      up: [[/album\/get/, { body: { ...album("alb1"), upc: served } }]],
+    });
+    assert.equal(json.items.length, matches);
+  }
   await rig.send("GET /v1/usage", "not_found", { key: OWNER, query: { key: "nobody" } });
   await rig.send("GET /v1/usage", "forbidden", { query: { all: "true" } });
   await rig.send("GET /v1/usage", "job_ledger_unavailable", { set: { faults: ["key_history"] } });
@@ -806,6 +813,9 @@ async function trackFiles(rig) {
     await rig.send(id, "session_conflict", signed({ ...conflict, headers: { "Retry-After": "11" } }));
     await rig.send(id, "job_ledger_unavailable", { params, set: { faults: ["slot"] } });
   }
+  await rig.send(download, "upstream_error", {
+    params, advance: 30_000, up: [[/track\/get$/, { body: track(22) }]],
+  });
   const file = (reply) => ({ params, advance: 30_000, up: [[/^audio\.example/, reply]] });
   await rig.send(download, "file_unavailable", file({ status: 404 }));
   await rig.send(download, "file_unavailable", file("drop"));
@@ -889,6 +899,7 @@ async function jobRequests(rig) {
   }));
   await make("track_unavailable", one, answer(/track\/get/, { ...track(100), id: "bad id" }));
   await make("upstream_error", { type: "album", id: "a200" }, answer(/album\/get/, album("a300")));
+  await make("upstream_error", { type: "track", id: "200" }, answer(/track\/get/, track(300)));
   await make("upstream_rejected_query", whole, { up: [[/album\/get/, { status: 400 }]] });
   await make("upstream_authentication_required", whole, { up: [[/album\/get/, { status: 401 }]] });
   await make("upstream_rate_limited", whole, { up: [[/album\/get/, { status: 429 }]] });
@@ -915,6 +926,7 @@ async function playlistJobs(rig) {
   await make("playlist_has_no_tracks", wrapped({ offset: 0, total: 0, items: null }));
   await make("playlist_too_large", wrapped({ ...page(track(301)), total: 201 }));
   await make("playlist_pagination_invalid", wrapped({ ...page(track(301)), offset: 7 }));
+  await make("upstream_error", { up: [[/playlist\/get/, { body: playlist(43) }]] });
   await make("playlist_track_unavailable", wrapped(page({ ...track(301), id: "bad id" })));
   await make("not_found", { up: [[/playlist\/get/, { status: 404 }]] });
   await make("session_expired", {

@@ -272,6 +272,15 @@ impl AlbumRecordings {
     }
 }
 
+fn other_item(kind: JobKind, requested: &str, served: &str) -> bool {
+    match kind {
+        JobKind::Album => served != requested,
+        JobKind::Track | JobKind::Playlist => {
+            valid_id(served) && recording_key(served) != recording_key(requested)
+        }
+    }
+}
+
 pub fn plan(
     kind: JobKind,
     requested: &str,
@@ -295,6 +304,9 @@ pub fn plan(
             isrc: text(&track["isrc"]),
         })
     };
+    if id(&object["id"]).is_some_and(|served| other_item(kind, requested, &served)) {
+        return Err(PlanError::OtherRelease);
+    }
     let (tracks, album, album_incomplete) = match kind {
         JobKind::Track => (
             vec![planned(object).ok_or(PlanError::TrackUnavailable)?],
@@ -302,9 +314,6 @@ pub fn plan(
             false,
         ),
         JobKind::Album => {
-            if id(&object["id"]).is_some_and(|served| served != requested) {
-                return Err(PlanError::OtherRelease);
-            }
             let page = &object["tracks"];
             let items = page["items"]
                 .as_array()
@@ -802,6 +811,27 @@ mod tests {
         );
         let second = plan(JobKind::Album, "7100002", &echo_harbor(2), None).unwrap();
         assert_eq!(positions(&second)[4], ("71025", 2, 2));
+    }
+
+    #[test]
+    fn track_and_playlist_plans_refuse_a_reply_for_another_item() {
+        for kind in [JobKind::Track, JobKind::Playlist] {
+            let served = |requested: &str, id: Value| {
+                let reply =
+                    json!({"id": id, "title": "Undertow", "tracks": {"items": [{"id": 71011}]}});
+                plan(kind, requested, &reply, None).map(|plan| plan.tracks.len())
+            };
+            for other in [json!(71025), json!("71025")] {
+                assert_eq!(
+                    served("71013", other),
+                    Err(PlanError::OtherRelease),
+                    "{kind:?}"
+                );
+            }
+            for (requested, same) in [("71013", json!("071013")), ("071013", json!(71013))] {
+                assert_eq!(served(requested, same), Ok(1), "{kind:?}");
+            }
+        }
     }
 
     #[test]

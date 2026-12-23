@@ -1,31 +1,29 @@
 #!/usr/bin/env python3
-import argparse, datetime as dt, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, datetime as dt, json, os, re, sys, time, urllib.parse, uuid
+from contextlib import closing
+from http.client import HTTPSConnection
 from pathlib import Path
 import tomllib
 
 CF = "https://api.cloudflare.com/client/v4"
+MAX_RESPONSE_BYTES = 16 << 20
 PROPAGATION_DELAYS = (2, 4, 8, 16, 30, 30)
 WRANGLER_CONFIG = Path(__file__).resolve().parents[2] / "workers/api/wrangler.toml"
 
 def http(method, url, token, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", f"Bearer {token}")
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "sonari-test-site-sweep/1.0"}
     if data is not None:
-        req.add_header("Content-Type", ctype)
+        headers["Content-Type"] = ctype
+    _, host, *target = urllib.parse.urlsplit(url)
+    with closing(HTTPSConnection(host, timeout=60)) as connection:
+        connection.request(method, urllib.parse.urlunsplit(("", "", *target)), body=data, headers=headers)
+        response = connection.getresponse()
+        raw = response.read(MAX_RESPONSE_BYTES)
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            raw = r.read()
-            try:
-                return r.status, (json.loads(raw) if raw else {})
-            except ValueError:
-                return r.status, {"raw": raw[:300].decode(errors="replace")}
-    except urllib.error.HTTPError as e:
-        raw = e.read()
-        try:
-            return e.code, json.loads(raw)
-        except Exception:
-            return e.code, {"raw": raw[:300].decode(errors="replace")}
+        return response.status, (json.loads(raw) if raw else {})
+    except ValueError:
+        return response.status, {"raw": raw[:300].decode(errors="replace")}
 
 def ts(s):
     if not s:
