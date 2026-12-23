@@ -91,6 +91,10 @@ class TestSiteDeploy(unittest.TestCase):
         }})
         with self.assertRaisesRegex(SystemExit, "error=canary_response_mismatch, request_id=canary-ray"):
             deploy.smoke_canary("https://example.test", "owner", "a" * 40)
+        for unusable in ("text from the server", ["canary-ray"]):
+            request.return_value = 503, {"error": {"code": unusable, "request_id": unusable}}
+            with self.assertRaisesRegex(SystemExit, "error=unknown, request_id=missing"):
+                deploy.smoke_canary("https://example.test", "owner", "a" * 40)
 
     @patch.object(deploy.subprocess, "run")
     def test_pqc_report_warns_but_never_fails_a_live_deploy(self, run):
