@@ -106,7 +106,7 @@ fn canonical_upc(value: &str) -> String {
 }
 
 /// A catalog barcode may have lost leading zeros. Empty and all-zero codes prove nothing.
-pub(crate) fn release_code(upc: Option<&str>) -> Option<&str> {
+pub fn release_code(upc: Option<&str>) -> Option<&str> {
     upc.map(|s| s.trim().trim_start_matches('0'))
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }

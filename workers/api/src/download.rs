@@ -82,6 +82,9 @@ async fn tagged(
     request_id: &str,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
     let (track, tags, _) = prepare_tags(env, &track_id.to_string(), query, None).await?;
+    if track.id.to_string().parse() != Ok(track_id) {
+        return Err(ApiError::UPSTREAM);
+    }
     let file = track_file::resolve(env, track_id, quality, Some(request_id)).await?;
     let (response, guard) = fetch_file(env, file.url.expose(), None)
         .await

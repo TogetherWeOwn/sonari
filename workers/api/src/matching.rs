@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
-use catalog_core::catalog::matching::{rank, same_upc, upc, Credit, Identity, Match, Preferences};
+use catalog_core::catalog::matching::{
+    rank, release_code, same_upc, upc, Credit, Identity, Match, Preferences,
+};
 use catalog_core::catalog::Resource;
 use catalog_core::resolve::Kind;
 use serde::{Deserialize, Serialize};
@@ -128,6 +130,9 @@ impl Lookup {
             }
             Mode::Upc(code) => {
                 let mut items = album_tracks(client, code).await?;
+                items.retain(|item| {
+                    release_code(item["upc"].as_str()).is_none_or(|served| same_upc(served, code))
+                });
                 rank(&mut items, Identity::Upc, self.preferences);
                 items
             }
