@@ -1,12 +1,16 @@
-from pathlib import Path
 import tomllib
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
+from committed import ROOT, committed_files
 
 
 def toml(path):
     return tomllib.loads((ROOT / path).read_text())
+
+
+def scripts():
+    paths = [path for path in committed_files() if path.endswith(".py") and "/tests/" not in path]
+    return [(path, (ROOT / path).read_text()) for path in paths]
 
 
 class WorkspacePolicyTest(unittest.TestCase):
@@ -26,6 +30,15 @@ class WorkspacePolicyTest(unittest.TestCase):
         for entry in exceptions:
             with self.subTest(entry=entry):
                 self.assertTrue(isinstance(entry, dict) and str(entry.get("reason", "")).strip())
+
+    def test_no_script_lets_a_token_follow_a_redirect(self):
+        for path, text in scripts():
+            if "Authorization" in text:
+                with self.subTest(script=path):
+                    self.assertFalse("urlopen(" in text, (
+                        "urlopen resends Authorization to the host a redirect names. "
+                        "Use http.client.HTTPSConnection, which follows no redirect."
+                    ))
 
 
 if __name__ == "__main__":
