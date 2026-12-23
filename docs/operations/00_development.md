@@ -17,6 +17,12 @@ CI runs the checks in `.github/workflows/ci.yml`. Its `run:` steps work locally 
 
 Do not use `--all-features`: the `load-fixtures` feature swaps the Worker's outbound calls for fixtures and exists only for the [fixture load test](./09_load-test.md).
 
+## Sharing a target directory
+
+Cargo decides whether a crate changed from the modification times of its files. `.cargo/config.toml` therefore gives each checkout path its own intermediate build files under `target/cache`. Checkouts that share `CARGO_TARGET_DIR` or link `target` to one directory do not reuse each other's results. The last build still overwrites the finished files in a shared target directory, so build again before you use one.
+
+Two source archives extracted over the same path still share intermediate files. Extract with `tar -xm`, which sets each file's modification time to now. Without `-m`, Cargo can report the previous source's result.
+
 ## Running the Worker locally
 
 Put local settings in `workers/api/.dev.vars` (ignored by git; see `.env.example` for the names), then `cd workers/api && npx --yes wrangler@4.170.0 dev`. Package the release build with `worker-build --release . -- --locked` in `workers/api`; `deploy-production.yml` packages and deploys it on every merge to `main`.
