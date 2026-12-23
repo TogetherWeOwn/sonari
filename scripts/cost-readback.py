@@ -12,6 +12,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
+MAX_RESPONSE_BYTES = 16 << 20
 CONFIG = Path(__file__).resolve().parents[1] / "workers/api/wrangler.toml"
 ROUTE_FIELDS = (
     "invocations", "upstream_calls", "cache_lookups", "cache_hits",
@@ -59,7 +60,7 @@ def query(dataset, start, end):
     )
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
-            return json.load(response)["data"]
+            return json.loads(response.read(MAX_RESPONSE_BYTES))["data"]
     except urllib.error.HTTPError as error:
         error.close()
         raise SystemExit(f"Analytics Engine read failed (HTTP {error.code})") from None

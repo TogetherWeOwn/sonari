@@ -16,6 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 API = "https://api.cloudflare.com/client/v4"
+MAX_RESPONSE_BYTES = 16 << 20
 WINDOW_MINUTES = 15
 INGEST_DELAY_MINUTES = 2
 THRESHOLDS = {
@@ -76,7 +77,7 @@ def client(credentials):
         }
         data = None if body is None else json.dumps(body).encode()
         with opener.open(Request(API + path, data=data, headers=headers), timeout=12) as response:
-            payload = json.load(response)
+            payload = json.loads(response.read(MAX_RESPONSE_BYTES))
         if not isinstance(payload, dict) or payload.get("errors") or payload.get("success") is False:
             raise Unavailable("api_rejected")
         return payload

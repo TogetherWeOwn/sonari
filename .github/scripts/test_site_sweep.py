@@ -6,6 +6,7 @@ from pathlib import Path
 import tomllib
 
 CF = "https://api.cloudflare.com/client/v4"
+MAX_RESPONSE_BYTES = 16 << 20
 PROPAGATION_DELAYS = (2, 4, 8, 16, 30, 30)
 WRANGLER_CONFIG = Path(__file__).resolve().parents[2] / "workers/api/wrangler.toml"
 
@@ -18,7 +19,7 @@ def http(method, url, token, body=None, ctype="application/json"):
     with closing(HTTPSConnection(host, timeout=60)) as connection:
         connection.request(method, urllib.parse.urlunsplit(("", "", *target)), body=data, headers=headers)
         response = connection.getresponse()
-        raw = response.read()
+        raw = response.read(MAX_RESPONSE_BYTES)
     try:
         return response.status, (json.loads(raw) if raw else {})
     except ValueError:

@@ -40,6 +40,12 @@ class WorkspacePolicyTest(unittest.TestCase):
                         "Use http.client.HTTPSConnection, which follows no redirect."
                     ))
 
+    def test_every_script_limits_the_reply_it_reads(self):
+        for path, text in scripts():
+            for unlimited in (".read()", "json.load("):
+                with self.subTest(script=path):
+                    self.assertFalse(unlimited in text, f"{unlimited} has no limit. Use read(MAX_RESPONSE_BYTES).")
+
 
 if __name__ == "__main__":
     unittest.main()
