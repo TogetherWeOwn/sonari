@@ -13,7 +13,7 @@ Decisions and traps that the code does not explain on its own. Trust boundaries 
 
 ## Direct downloads
 
-- `GET /v1/tracks/{id}/download` and `/file` hold the account's transfer slot while they run. A caller can hang up at any point, and Cloudflare then stops the request without running its cleanup. So each slot has a `waitUntil` task that frees it, and work before the reply stops at the request's abort signal. The 20-minute lease is only for a Worker that dies.
+- `GET /v1/tracks/{id}/download` and `/file` hold the account's transfer slot while they run. A caller can hang up at any point, and Cloudflare then stops the request without running its cleanup. So each slot has a `waitUntil` task that frees it when the request's abort signal fires or the slot is dropped. The 20-minute lease is only for a Worker that dies.
 
 ## Download jobs
 
