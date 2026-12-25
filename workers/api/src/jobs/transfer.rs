@@ -181,7 +181,7 @@ impl Transfer<'_> {
         usage.class_b += 1;
         let manifest = self
             .bucket
-            .head(manifest_key(&self.job.id, self.track))
+            .head(manifest_key(self.job, self.track))
             .await
             .map_err(|_| storage_error())?;
         Ok(manifest.is_some())

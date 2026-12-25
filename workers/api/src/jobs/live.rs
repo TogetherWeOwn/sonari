@@ -38,7 +38,7 @@ pub(super) async fn tee(
     let mut tee = Tee {
         env: env.clone(),
         bucket: bucket.clone(),
-        job: job.id.clone(),
+        job: job.clone(),
         track,
         body,
         buffer: Some(PartBuffer::new(PIECE_BYTES as usize)),
@@ -49,7 +49,7 @@ pub(super) async fn tee(
         writes: FuturesOrdered::new(),
     };
     let manifest = serde_json::to_vec(&manifest).unwrap_or_default();
-    tee.send(manifest_key(&job.id, track), manifest, None);
+    tee.send(manifest_key(job, track), manifest, None);
     stream::unfold(Some(tee), |state| async move {
         let mut tee = state?;
         match tee.next_chunk().await {
@@ -77,7 +77,7 @@ type Write = LocalBoxFuture<'static, (Option<u64>, bool)>;
 struct Tee {
     env: Env,
     bucket: Bucket,
-    job: String,
+    job: Job,
     track: usize,
     body: Chunks,
     buffer: Option<PartBuffer>,
@@ -159,21 +159,21 @@ impl Tee {
                 self.writing = false;
                 console_log!(
                     "{}",
-                    json!({"event": "live_manifest_failed", "job": self.job})
+                    json!({"event": "live_manifest_failed", "job": self.job.id})
                 );
             }
             Some(piece) if !stored => {
                 self.writing = false;
                 console_log!(
                     "{}",
-                    json!({"event": "live_piece_failed", "job": self.job, "piece": piece})
+                    json!({"event": "live_piece_failed", "job": self.job.id, "piece": piece})
                 );
             }
             Some(piece) if self.opened_at != 0 => {
                 console_log!(
                     "{}",
                     json!({
-                        "event": "live_first_piece", "job": self.job, "piece": piece,
+                        "event": "live_first_piece", "job": self.job.id, "piece": piece,
                         "ms": now_ms().saturating_sub(self.opened_at),
                     })
                 );
@@ -264,7 +264,7 @@ impl Reader {
         self.usage.class_b += 1;
         let object = self
             .bucket
-            .get(manifest_key(&self.job.id, 0))
+            .get(manifest_key(&self.job, 0))
             .execute()
             .await
             .map_err(|_| ApiError::STORAGE_UNAVAILABLE)?;
@@ -297,7 +297,7 @@ impl Reader {
     }
 
     async fn piece(&mut self, span: &PieceSpan, since: &mut u64) -> Result<Vec<u8>, ApiError> {
-        let key = piece_key(&self.job.id, 0, span.index);
+        let key = piece_key(&self.job, 0, span.index);
         loop {
             self.usage.class_b += 1;
             let mut get = self.bucket.get(&key);

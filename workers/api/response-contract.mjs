@@ -69,7 +69,9 @@ const { fetch } = globalThis;
 globalThis.fetch = async (...args) => {
   const response = await fetch(...args);
   if (response.headers.has("x-fixture-drop")) throw new TypeError("Network connection lost.");
-  return response;
+  const length = response.headers.get("x-fixture-length");
+  if (!length) return response;
+  return new Response(response.body, { headers: { ...Object.fromEntries(response.headers), "Content-Length": length } });
 };
 
 const over = (target, methods) => new Proxy(target, {
@@ -327,6 +329,8 @@ class Upstream {
   gate = null;
   /** Zero bytes added to the end of each audio file. */
   padding = 0;
+  /** Bytes after which each audio file breaks off, or null to send all of it. */
+  cut = null;
 
   /** Holds audio bodies open after their first `sent` bytes until `release` is called. */
   hold(sent = 1) {
@@ -377,6 +381,11 @@ class Upstream {
     const type = url.pathname.endsWith(".mp3") ? "audio/mpeg" : "audio/flac";
     const bytes = Buffer.concat([audio[type], Buffer.alloc(this.padding)]);
     const headers = { "Content-Type": type, "Content-Length": String(bytes.length) };
+    if (this.cut !== null) {
+      return new Response(bytes.subarray(0, this.cut), {
+        headers: { "Content-Type": type, "x-fixture-length": String(bytes.length) },
+      });
+    }
     if (!this.gate) return new Response(bytes, { headers });
     const { sent, reached, released } = this.gate;
     reached();
@@ -1165,6 +1174,19 @@ async function liveReads(rig) {
   await rig.readsCounted("a retried stream");
   await rig.send(LIVE, "storage_unavailable", { params, set: { faults: ["DOWNLOADS.get"] } });
   await rig.readsCounted("a failed read");
+
+  // The first run breaks off after two parts. Another job then stores the track, and a retry copies it.
+  rig.upstream.cut = 2 * MIB;
+  const one = { type: "track", id: "831" };
+  const broken = await rig.job({ ...one, priority: "live", max_retries: 0 });
+  assert.equal((await rig.settled(broken)).status, "failed");
+  rig.upstream.cut = null;
+  await rig.settled(await rig.job(one));
+  await rig.send("POST /v1/jobs/{id}/retry", 202, { params: { id: broken }, advance: 30_000 });
+  const [stored] = (await rig.settled(broken)).tracks;
+  assert.equal(stored.status, "done");
+  const played = await rig.send(LIVE, 200, { params: { id: broken } });
+  assert.equal(played.bytes.length, stored.bytes, "the retried job plays other bytes than its file");
 }
 
 /** The transfer reports its own reads when it ends, so each case ends it before it compares. */
