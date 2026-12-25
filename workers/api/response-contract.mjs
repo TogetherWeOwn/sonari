@@ -887,6 +887,25 @@ async function trackFiles(rig) {
   await rig.send(download, "transfers_busy", { params });
   release();
   await held;
+
+  // The slot is free again as soon as a caller hangs up. Its lease alone would hold it for 20 minutes.
+  const hangUp = async (id, heard) => {
+    const response = await rig.runtime.dispatchFetch(ORIGIN + operationIds.get(id).path.replace("{id}", "21"), {
+      headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify({ hangUp: heard }) },
+    });
+    assert.deepEqual(await response.json(), { replied: heard > 0 });
+    rig.upstream.standing = [];
+    rig.upstream.gate = null;
+    const { status } = await rig.send(download, 200, { params });
+    assert.equal(status, 200, `a download after a hang-up at byte ${heard} of ${id}`);
+  };
+  for (const id of [link, download]) {
+    rig.upstream.standing = [[/getFileUrl/, "hang"]];
+    await hangUp(id, 0);
+  }
+  rig.upstream.padding = 8 * MIB;
+  rig.upstream.hold(2 * MIB);
+  await hangUp(download, MIB);
 }
 
 async function batches(rig) {

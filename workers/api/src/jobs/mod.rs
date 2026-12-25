@@ -18,9 +18,13 @@ use catalog_core::jobs::{
     Job, JobKind, Policies, Priority, R2Inventory, R2Usage, StoredFile, LINK_TTL_SECONDS, OWNER,
 };
 use catalog_core::resolve::Kind;
+use futures_channel::oneshot;
+use futures_util::future::{select, Either};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::pin::pin;
 use worker::{
     console_log, BatchMessageBuilder, Bucket, Conditional, Context, Delay, Env, MessageBatch,
     MessageBuilder, Object, Range, Request, Response, ResponseBody, Url,
@@ -965,6 +969,7 @@ fn next_cursor(
 pub(crate) struct TransferSlot {
     env: Env,
     token: Option<u64>,
+    dropped: Option<oneshot::Sender<u64>>,
 }
 
 #[derive(Deserialize)]
@@ -974,7 +979,22 @@ struct SlotReply {
 }
 
 impl TransferSlot {
-    pub(crate) async fn acquire(env: &Env) -> Result<Self, ApiError> {
+    /// The caller can hang up at any await, also while the ledger's grant is on its way. A task
+    /// that outlives the request frees the slot, or its lease would refuse every other transfer
+    /// for 20 minutes. Never race this call: a dropped grant is lost.
+    pub(crate) async fn acquire(env: &Env, ctx: &Context) -> Result<Self, ApiError> {
+        let (dropped, token) = oneshot::channel();
+        let ledger = env.clone();
+        ctx.wait_until(async move {
+            if let Ok(token) = token.await {
+                free(&ledger, token).await;
+            }
+        });
+        let mut slot = Self {
+            env: env.clone(),
+            token: None,
+            dropped: Some(dropped),
+        };
         let command = Command::Slot {
             max_concurrency: crate::upstream::max_concurrency(env),
         };
@@ -984,11 +1004,9 @@ impl TransferSlot {
                 Delay::from(std::time::Duration::from_millis(DIRECT_SLOT_WAIT_MS)).await;
             }
             let reply: SlotReply = ledger::call(env, &command).await?;
-            if let Some(token) = reply.token {
-                return Ok(Self {
-                    env: env.clone(),
-                    token: Some(token),
-                });
+            if reply.token.is_some() {
+                slot.token = reply.token;
+                return Ok(slot);
             }
             retry_after = reply.retry_after;
         }
@@ -998,25 +1016,46 @@ impl TransferSlot {
     }
 
     pub(crate) async fn release(mut self) {
-        if let Some(token) = self.token.take() {
-            let _ = ledger::call::<serde_json::Value>(&self.env, &Command::Release { token }).await;
+        if let Some(token) = self.token {
+            free(&self.env, token).await;
+            self.token = None;
         }
     }
 }
 
 impl Drop for TransferSlot {
     fn drop(&mut self) {
-        if let Some(token) = self.token.take() {
-            let env = self.env.clone();
-            worker::wasm_bindgen_futures::spawn_local(async move {
-                let _ = ledger::call::<serde_json::Value>(&env, &Command::Release { token }).await;
-            });
+        if let Some((token, dropped)) = self.token.take().zip(self.dropped.take()) {
+            let _ = dropped.send(token);
         }
+    }
+}
+
+async fn free(env: &Env, token: u64) {
+    let _: Result<Value, _> = ledger::call(env, &Command::Release { token }).await;
+}
+
+/// Drops `work`, and the slot and upstream fetch it holds, when the caller hangs up before the
+/// reply. The signal needs the `enable_request_signal` flag.
+pub(crate) async fn until_hang_up<T>(
+    req: &Request,
+    work: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    let signal = req.signal();
+    let hung_up = async move {
+        while !signal.aborted() {
+            Delay::from(std::time::Duration::from_millis(HANG_UP_POLL_MS)).await;
+        }
+    };
+    match select(pin!(work), pin!(hung_up)).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => Err(ApiError::UPSTREAM),
     }
 }
 
 const DIRECT_SLOT_TRIES: u32 = 5;
 const DIRECT_SLOT_WAIT_MS: u64 = 1_000;
+const HANG_UP_POLL_MS: u64 = 200;
 
 #[cfg(test)]
 mod tests {

@@ -11,6 +11,10 @@ Decisions and traps that the code does not explain on its own. Trust boundaries 
 
 - Dedicated ledger instances serialize bundle and session refreshes across isolates and share their results while KV propagates. KV cannot do this alone: it accepts a burst of writes to one key before it rejects any, so a rejected write never tells concurrent writers to wait.
 
+## Direct downloads
+
+- `GET /v1/tracks/{id}/download` and `/file` hold the account's transfer slot while they run. A caller can hang up at any point, and Cloudflare then stops the request without running its cleanup. So each slot has a `waitUntil` task that frees it, and work before the reply stops at the request's abort signal. The 20-minute lease is only for a Worker that dies.
+
 ## Download jobs
 
 - A new job that fits one copy batch, and the track of a new live job, start from an alarm on a new ledger object instead of waiting for queue delivery. An alarm keeps a queue consumer's time budget. Work left running after a response would be cut off and strand the track's lease. A task that has to wait, or whose start the object refused, goes to its queue.
