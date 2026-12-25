@@ -17,6 +17,7 @@ wasm-opt = ["-Oz", "--strip-debug"]
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 catalog-core = { path = "../../crates/core" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 httpdate = "1"
 serde-wasm-bindgen = "0.6.5"
