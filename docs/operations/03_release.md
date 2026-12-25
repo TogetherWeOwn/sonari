@@ -70,7 +70,7 @@ One engineer runs all of it, and nobody else deploys meanwhile. For the service 
 4. Within 20 minutes, `GET /v1/keys/self` with NNTune's key must say `starts_required: true` without `jobs_without_start`. Only the ledger itself can answer this, so it has read the value. If the count is there, do not restore. Find out why, and begin again with another value.
 5. Restore the `ledger` object only, to a point before step 3, and let it start again. Sonari has no tool for this yet. The tool must run inside the object and refuse a point that is not older than the moment when the ledger first read the value. The restored storage would already know that value.
 6. Ask as in step 4 again, at once. If there is a count, the ledger did not notice the restore, and work that was over may be running. Deploy another unused value immediately.
-7. Add the restore to NNTune's record ([step 2](#check-a-callers-record)). Wait until `jobs_without_start` is back, which takes 20 minutes. It and `jobs_in_flight` must be 0, and NNTune's record must have no open start.
+7. Add the restore to NNTune's record with [this statement](#the-line-for-nntune). Wait until `jobs_without_start` is back, which takes 20 minutes. It and `jobs_in_flight` must be 0, and NNTune's record must have no open start.
 8. Turn fulfilment on and allow merges again. Members who still wait get new starts.
 
 This has only been tried with a simulated restore. Cloudflare's point-in-time recovery does not run in local development. Try the tool on a disposable site first.
@@ -124,7 +124,7 @@ If you have to restore again before step 8, start again at step 1 with the same 
 Use only the [record that the caller kept](../user/README.md#keep-a-record-of-every-request). The ledger, the job list and the logs do not show a request that is still on its way.
 
 1. Set the cutoff to one hour before the restore point, because the clocks of the caller and Sonari can differ. If a clock can be off by more, or you do not know the exact restore point, use the earliest cutoff that is possible.
-2. Add the restore to the end of the record, for example `{"at":"2026-12-22T13:00:00Z","restore":"2026-12-22T12:00:00Z","cutoff":"2026-12-22T11:00:00Z"}`. The restore can undo every `closed` answer and every job end above this entry that did not arrive before the cutoff. Such an answer never counts again, also not after a later restore. A `closed` answer or job end below this entry does not count either if its request is above it, because the restore can have undone it before it arrived. The same goes for an answer without a certain time.
+2. Add the restore to the end of the record, in the record's own time format. NNTune needs [its own line](#the-line-for-nntune). For the record in the caller guide it is `{"at":"2026-12-22T13:00:00Z","restore":"2026-12-22T12:00:00Z","cutoff":"2026-12-22T11:00:00Z"}`. The restore can undo every `closed` answer and every job end above this entry that did not arrive before the cutoff. Such an answer never counts again, also not after a later restore. A `closed` answer or job end below this entry does not count either if its request is above it, because the restore can have undone it before it arrived. The same goes for an answer without a certain time.
 3. List every start in the record that has no `closed` answer left that counts. This includes a start that was never used, one that an earlier recovery closed again, one that a check in step 7 opened, and one that an earlier restore lost. A later restore can make a lost start usable again. For each start, save the ID and the label that its key had when it was opened.
 4. The list is complete only if the record proves all of this:
    - It goes back to the caller's first job request, also from an earlier program or key. No number is missing, no entries were lost, and it has every earlier restore of the ledger.
@@ -134,11 +134,30 @@ Use only the [record that the caller kept](../user/README.md#keep-a-record-of-ev
 
    If one of these is missing or uncertain, the list is incomplete.
 
+### The line for NNTune
+
+NNTune's record holds whole seconds since 1970. One line with a text time makes the whole record unreadable: NNTune then starts and closes nothing, and the record's triggers refuse to change or delete the line. Run this in the database of the record, not in NNTune's own, and change only the restore point:
+
+```sql
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtext('source_requests'));
+INSERT INTO source_requests
+SELECT max(seq) + 1, jsonb_build_object(
+  'at', extract(epoch FROM now())::bigint,
+  'restore', extract(epoch FROM point)::bigint,
+  'cutoff', extract(epoch FROM point - interval '1 hour')::bigint)
+FROM source_requests, (VALUES (timestamptz '2026-12-22T12:00:00Z')) AS ledger (point)
+GROUP BY point;
+COMMIT;
+```
+
+The insert must answer `INSERT 0 1`. The line that it adds has this form: `{"at":1797944400,"restore":1797940800,"cutoff":1797937200}`. `at` is when you add it, `restore` is the restore point, and `cutoff` is one hour earlier. NNTune then asks Sonari again about every start whose `closed` came at the cutoff or later, and opens none for 20 minutes.
+
 ### Slots that never close
 
 Keep these slots held for good. Nothing in this guide frees them:
 
-- The slot of a start that the restored ledger has lost. Only a later restore that brings the start back can end this, once the start answers `closed`.
+- The slot of a start that the restored ledger has lost. A later restore that brings the start back can end this, once the start answers `closed`. For the service in `STARTS_ONLY`, a new `LEDGER_RESTORE` value ends it too, also when you deploy it only after the restore: 20 minutes later every lost start answers `closed`.
 - Every slot of a caller whose list is incomplete. A late request can use a start that you missed, or start or retry a job without one.
 
 Only `closed` proves that a slot is free. Sonari checks the key when it accepts a request, and not again when the ledger saves the job. In between, the request can wait inside Sonari. The code sets no limit on that wait and nothing shows it. The job then runs without its caller. So none of these proves anything:
