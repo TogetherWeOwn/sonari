@@ -37,7 +37,7 @@ Two plain settings in `wrangler.toml` let a restored ledger and its caller agree
 | `STARTS_ONLY` | The label of the one service that needs a start for every job. The service is NNTune here |
 | `LEDGER_RESTORE` | Any text that was never used before. A new value tells the ledger that its storage goes back to an earlier time |
 
-A restore cannot undo a deployed setting. The ledger compares `LEDGER_RESTORE` with the last value in its own storage. When they differ, it [ends the service's earlier work](#what-a-new-restore-value-ends) before it does anything else. Requests, alarms, the cron and queue messages all pass this check.
+A restore cannot undo a deployed setting. The ledger compares `LEDGER_RESTORE` with the last value in its own storage. When they differ, it [ends the service's earlier work](#what-a-new-restore-value-ends) before it does anything else. Requests, alarms, the cron and queue messages all pass this check. Once a ledger has read one of the two settings, it also reads the limit of every service again when it saves a job. A key that was renamed or revoked meanwhile gets none.
 
 To switch it on:
 

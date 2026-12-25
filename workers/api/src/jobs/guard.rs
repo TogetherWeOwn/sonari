@@ -3,7 +3,7 @@
 //! row, so a restore cannot undo them, and the first value announces a restore to before itself.
 //! The ledger reads them and not the Worker, so they also reach what was accepted before.
 
-use catalog_core::jobs::Guard;
+use catalog_core::jobs::{Guard, OWNER};
 use worker::{Env, Result, Storage};
 
 use super::{ledger, list, tickets};
@@ -80,10 +80,13 @@ pub(super) async fn lift(
     Ok(guard)
 }
 
-/// The job limit of the service when its job is saved, and 0 once it may not download. A request can
-/// wait after its key was checked, so the limit and the right that it came with can be old.
-pub(super) fn cap_now(env: &Env, label: &str, asked: u32) -> u32 {
-    let policies = super::policies(env).ok();
-    let limit = policies.and_then(|policies| policies.job_limit(label));
-    limit.unwrap_or_default().min(asked)
+/// The job limit of a service when its job is saved, and `None` once it may not download. A request
+/// can wait after its key was checked, so the limit and the right that it came with can be old. That
+/// also goes for an earlier label of the service. Without the settings, the limit stays as it came.
+pub(super) fn cap_now(env: &Env, guard: &Guard, label: &str, asked: u32) -> Option<u32> {
+    if label == OWNER || !guard.is_known() {
+        return Some(asked);
+    }
+    let limit = super::policies(env).ok()?.job_limit(label)?;
+    Some(limit.min(asked))
 }

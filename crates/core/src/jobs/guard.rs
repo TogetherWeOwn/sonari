@@ -37,9 +37,14 @@ impl Guard {
         restored
     }
 
+    /// Whether this ledger ever read one of the settings.
+    pub fn is_known(&self) -> bool {
+        self.label.is_some() || self.restored_at > 0
+    }
+
     /// Whether it protects anyone.
     pub fn is_on(&self) -> bool {
-        !self.lifted && (self.label.is_some() || self.restored_at > 0)
+        !self.lifted && self.is_known()
     }
 
     pub fn covers(&self, label: &str) -> bool {
@@ -109,6 +114,7 @@ mod tests {
         assert!(named.covers("service") && !named.covers("other"));
         assert!(!guard(Some(OWNER), "", NOW).covers(OWNER));
         assert_eq!(guard(None, "", NOW), Guard::default());
+        assert!(!Guard::default().is_known() && named.is_known());
     }
 
     #[test]
@@ -181,6 +187,7 @@ mod tests {
         lifted.follow(None, "first".into(), NOW);
         lifted.lift(Some(0), NOW + LEASE_MS);
         lifted.lift(Some(0), NOW + 2 * LEASE_MS);
+        assert!(!lifted.is_on() && lifted.is_known());
         assert!(!lifted.covers("service") && lifted.may_have_forgotten("service", NOW - 1));
         assert!(lifted.follow(None, "second".into(), NOW + 3 * LEASE_MS));
         assert!(lifted.covers("service"));

@@ -630,12 +630,10 @@ impl DurableObject for JobLedger {
                     return Response::from_json(&Option::<Retried>::None);
                 };
                 let ended = ended_for_good(&storage, &id).await? || (covered && !job.has_start);
-                let cap = if covered {
-                    guard::cap_now(&self.env, &label, max_jobs_in_flight)
-                } else {
-                    max_jobs_in_flight
-                };
-                let full = covered && (running >= cap || guard.wait(&label, now).is_some());
+                let waits = guard.wait(&label, now).is_some();
+                let cap = guard::cap_now(&self.env, &guard, &label, max_jobs_in_flight);
+                let full = cap.is_none_or(|cap| covered && (waits || running >= cap));
+                let cap = cap.unwrap_or_default();
                 let mut meta = meta(&storage).await?;
                 let output_id = crate::random_id()?;
                 let result = match meta.retry(&mut job, ended, cap, output_id, now) {
@@ -1087,10 +1085,8 @@ impl JobLedger {
                 Created::Existing(Box::new(existing))
             });
         }
-        let cap = if covered {
-            guard::cap_now(&self.env, &job.key, cap)
-        } else {
-            cap
+        let Some(cap) = guard::cap_now(&self.env, guard, &job.key, cap) else {
+            return Ok(Created::Busy);
         };
         if covered && (running >= cap || guard.wait(&job.key, now).is_some()) {
             return Ok(Created::Busy);
