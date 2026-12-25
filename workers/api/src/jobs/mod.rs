@@ -151,6 +151,11 @@ pub(crate) async fn create(
             request.track_ids.as_ref(),
         )?
     };
+    // Nothing is saved yet, so a caller that hung up gets no job. This needs the
+    // `enable_request_signal` flag.
+    if req.signal().aborted() {
+        return Err(ApiError::QUEUE_UNAVAILABLE);
+    }
     let id = crate::random_id().map_err(|_| ApiError::INTERNAL)?;
     let mut job = Job::new(id.clone(), caller.label.clone(), &request, plan, now_ms());
     job.key_sha256 = key_sha256;
