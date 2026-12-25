@@ -39,6 +39,22 @@ Only the key that opened a start can create its job. After you replace a key, th
 
 Before you send your first job request, ask the owner to set `max_jobs_in_flight` of your key to your limit, and check the value with `GET /v1/keys/self`. Sonari then refuses a new job or retry while that many of your jobs are queued or running, also when the request arrives late. Each request keeps the value that was deployed when Sonari accepted it, so a later change does not apply to a request that is already waiting inside Sonari. This does not replace the slots. It does not count a job that was cancelled or failed while its audio still downloads, a job that has been open for more than 12 hours, or a live job.
 
+### If your key needs starts
+
+The owner can require starts for one service. Its `POST /v1/jobs` then answers 409 `start_required`, and a retry of a job without a start answers 409 `job_not_retryable`. Sonari also checks your limit again when it saves a job, so a lower limit reaches requests that are already waiting. Every job of yours that can still run counts, also a live, cancelled or old one. `GET /v1/keys/self` shows where you are:
+
+| Field | Meaning |
+| --- | --- |
+| `starts_required: true` | You need a start for every job |
+| `jobs_without_start` | How many jobs of any account but the owner's were created without a start and can still run |
+| `starts_required: true` without `jobs_without_start` | Sonari waits after a restore of its storage. Ask again after 20 minutes |
+| `starts_ended: true` | You no longer need starts, and everything that needed them is over |
+| None of the three | Nothing is known. Do not read this as an end |
+
+A field that is missing is not a 0 or a no.
+
+A restore that the owner announces ends your unfinished jobs with `failure_reason: "ledger_restored"` and closes your starts. They never run again, and a `closed` that you already have stays true. It also drops every callback that Sonari still has to send you, even for a job that had finished, and you cannot ask for it again. So read `GET /v1/jobs/{id}` of each job that you still wait for. A finished job keeps its status and files. For 20 minutes no start gets a job, which answers 429 `jobs_in_flight_limit`, and every `DELETE /v1/starts/{id}` answers `running`. After that, close your earlier starts and open a new one for each download that you still need. Never send the old request again.
+
 ### Keep a record of every request
 
 A restore of Sonari's storage can undo answers that you already have. After that, only your own record can show which slots are free. Without a complete record, all your slots stay held for good.

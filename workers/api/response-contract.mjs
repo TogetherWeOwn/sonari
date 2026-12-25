@@ -944,6 +944,33 @@ async function starts(rig) {
   assert.equal(await state(unused), "closed");
 }
 
+/** One service needs starts, from the first deploy of its settings until it no longer does. */
+async function startsRequired(rig) {
+  const needed = { env: { STARTS_ONLY: "service", LEDGER_RESTORE: "first" } };
+  const over = { env: { LEDGER_RESTORE: "first" } };
+  const body = { type: "track", id: "100" };
+  const self = async (set, minutes = 0) => {
+    const { json } = await rig.send("GET /v1/keys/self", 200, { set, advance: minutes * 60_000 });
+    return [json.starts_required, json.jobs_without_start, json.starts_ended];
+  };
+
+  // The first value counts as a restore, so the ledger waits for 20 minutes.
+  assert.deepEqual(await self(needed), [true, undefined, undefined]);
+  await rig.send("POST /v1/jobs", "start_required", { body, set: needed });
+  const { id } = (await rig.send("POST /v1/starts", 201, { set: needed })).json;
+  const close = async (set) =>
+    (await rig.send("DELETE /v1/starts/{id}", 200, { params: { id }, set })).json.state;
+  await rig.send("POST /v1/starts/{id}", "jobs_in_flight_limit", { params: { id }, body, set: needed });
+  assert.equal(await close(needed), "running");
+  assert.deepEqual(await self(needed, 21), [true, 0, undefined]);
+
+  assert.deepEqual(await self(over), [true, 0, undefined]);
+  assert.equal(await close(over), "closed");
+  // The 20 minutes begin with the first request that finds everything over.
+  assert.deepEqual(await self(over), [true, 0, undefined]);
+  assert.deepEqual(await self(over, 21), [undefined, undefined, true]);
+}
+
 async function playlistJobs(rig) {
   const id = "POST /v1/jobs";
   const wrapped = (tracks) => ({ up: [[/playlist\/get/, { body: { ...playlist(), tracks } }]] });
@@ -1218,6 +1245,7 @@ async function cached(rig) {
 
 const stages = {
   parameters, gates, "provider failures": providerFailures, sessions, "track files": trackFiles, batches,
+  "starts required": startsRequired,
   "job requests": jobRequests, starts, "playlist jobs": playlistJobs, "job states": jobStates,
   "stored files": storedFiles, "live jobs": liveJobs, callbacks, keys, canary, "cached replies": cached,
 };

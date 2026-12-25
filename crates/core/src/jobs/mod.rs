@@ -1,3 +1,4 @@
+mod guard;
 mod ledger;
 mod live;
 mod policy;
@@ -6,6 +7,7 @@ mod ticket;
 mod upload;
 mod usage;
 
+pub use guard::*;
 pub use ledger::*;
 pub use live::*;
 pub use policy::*;

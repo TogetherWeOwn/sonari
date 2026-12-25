@@ -28,6 +28,63 @@ An older build ignores the rows and `POST /v1/jobs/{id}/retry` reopens those job
 
 While the routes are gone, `/v1/starts` answers 404. A caller that waits for `closed` keeps its slot until you roll forward. Do that before the start is 30 days old. After that the cleanup deletes it, and the slot stays held for good.
 
+## Require starts for one service
+
+Two plain settings in `wrangler.toml` let a restored ledger and its caller agree again. Without them nothing changes.
+
+| Setting | Value |
+| --- | --- |
+| `STARTS_ONLY` | The label of the one service that needs a start for every job. The service is NNTune here |
+| `LEDGER_RESTORE` | Any text that was never used before. A new value tells the ledger that its storage goes back to an earlier time |
+
+A restore cannot undo a deployed setting. The ledger compares `LEDGER_RESTORE` with the last value in its own storage. When they differ, it [ends the service's earlier work](#what-a-new-restore-value-ends) before it does anything else. Requests, alarms, the cron and queue messages all pass this check.
+
+To switch it on:
+
+1. Turn fulfilment off in NNTune. Set `max_jobs_in_flight` of its key to NNTune's own limit.
+2. Deploy `STARTS_ONLY` and a first `LEDGER_RESTORE` value together. Without that first value, nothing shows a restore to a time before the settings.
+3. `GET /v1/keys/self` with NNTune's key says `starts_required: true` at once, and `jobs_without_start: 0` after 20 minutes. Turn fulfilment on then.
+
+### What a new restore value ends
+
+Every new value does this, also without a restore, and nothing undoes it:
+
+| | Effect |
+| --- | --- |
+| Unfinished jobs of the service | They end as `ledger_restored` and never run again. What was downloaded of them is lost. Whoever still waits needs a new job |
+| Starts of the service | All are closed |
+| Callbacks to the service that are still to be sent | They are dropped, **also those of finished jobs**, and cannot be sent again. To keep them, wait until no job of the service has a `pending` callback |
+| Finished jobs of the service | Their status and files stay |
+| Audio of the service that is already open | It can go on for up to 20 minutes. The service gets no new job for that time |
+| The owner's jobs, callbacks and downloads | They stay |
+
+A value that arrives before the ledger has ever read `STARTS_ONLY`, like the first one, does this to every key except the owner's.
+
+### Restore the ledger for that service
+
+One engineer runs all of it, and nobody else deploys meanwhile. For the service in `STARTS_ONLY` it takes the place of steps 3 to 8 of the [general procedure](#restore-the-job-ledgers-storage). Every other caller still needs those.
+
+1. Turn fulfilment off in NNTune and leave its cron on, because the cron closes the starts. Check it in NNTune itself: `/healthz` reports the commit of the deploy that turned it off, the log of that deploy says so, and a signed-out `GET /v1/me/track-requests` answers 404. A 401 means that it is still on. Nothing in Sonari shows this.
+2. Stop merges to `main` until step 8, because each one deploys.
+3. Deploy a new `LEDGER_RESTORE` value to all traffic at once, and keep `STARTS_ONLY`. Use a new one for every restore, also for a second try and for undoing one.
+4. Within 20 minutes, `GET /v1/keys/self` with NNTune's key must say `starts_required: true` without `jobs_without_start`. Only the ledger itself can answer this, so it has read the value. If the count is there, do not restore. Find out why, and begin again with another value.
+5. Restore the `ledger` object only, to a point before step 3, and let it start again. Sonari has no tool for this yet. The tool must run inside the object and refuse a point that is not older than the moment when the ledger first read the value. The restored storage would already know that value.
+6. Ask as in step 4 again, at once. If there is a count, the ledger did not notice the restore, and work that was over may be running. Deploy another unused value immediately.
+7. Add the restore to NNTune's record ([step 2](#check-a-callers-record)). Wait until `jobs_without_start` is back, which takes 20 minutes. It and `jobs_in_flight` must be 0, and NNTune's record must have no open start.
+8. Turn fulfilment on and allow merges again. Members who still wait get new starts.
+
+This has only been tried with a simulated restore. Cloudflare's point-in-time recovery does not run in local development. Try the tool on a disposable site first.
+
+### Go back to a build without the settings
+
+An older build ignores both settings. It would run what the ledger has ended or keeps from running, so deploy it only after the ledger says that the protection is over.
+
+1. Turn fulfilment off in NNTune and leave its cron on, as in step 1 above. Keep it off until step 5.
+2. Deploy without `STARTS_ONLY`, but with the same build and the same `LEDGER_RESTORE`.
+3. Wait for two positive answers: `GET /v1/keys/self` with NNTune's key says `starts_ended: true`, and NNTune's record has no open start. This takes 20 minutes after the last job. `jobs_in_flight: 0`, an empty job list or a missing field is no answer. If `starts_required` stays for an hour while nothing runs and the record has no open start, the reply that opened a start was lost and nobody can name it. Deploy an unused `LEDGER_RESTORE` value, which ends everything as above, and wait again.
+4. Deploy the older build. Check that no job of the service starts in the next hour.
+5. To go forward again, switch it on as above with an unused value.
+
 ## Restore the job ledger's storage
 
 Sonari has no route that restores storage. Treat a restore as an incident, because the ledger then forgets every answer it gave after the restore point:

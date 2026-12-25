@@ -459,4 +459,31 @@ mod tests {
         let owner = to_value(KeyUsage::new(&policies, OWNER.into(), false, usage)).unwrap();
         assert_eq!(owner["scopes"], json!(["catalog", "download"]));
     }
+
+    #[test]
+    fn a_key_sees_whether_it_needs_starts() {
+        let policies = Policies::parse(None).unwrap();
+        for state in [
+            json!({"starts_required": true}),
+            json!({"starts_required": true, "jobs_without_start": 0}),
+            json!({"starts_ended": true}),
+            json!({}),
+        ] {
+            let mut counts = json!({"jobs_in_flight": 0, "requests_today": 1, "jobs_today": 0});
+            counts
+                .as_object_mut()
+                .unwrap()
+                .extend(state.as_object().unwrap().clone());
+            let usage = serde_json::from_value(counts).unwrap();
+            let own = to_value(SelfUsage {
+                day: "2026-12-23".into(),
+                key: KeyUsage::new(&policies, "service".into(), false, usage),
+            })
+            .unwrap();
+            for field in ["starts_required", "jobs_without_start", "starts_ended"] {
+                assert_eq!(own.get(field), state.get(field), "{field} in {state}");
+            }
+            crate::openapi::contract::assert_response("get", "/v1/keys/self", 200, &own);
+        }
+    }
 }
