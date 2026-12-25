@@ -326,7 +326,12 @@ impl Reader {
             if now_ms().saturating_sub(*since) >= LIVE_STALL_MS {
                 return Err(stalled());
             }
+            let run = self.job.retry_started_at;
             self.wait().await?;
+            // A retry has its own pieces, of a file that can differ. Asking again plays those.
+            if self.job.retry_started_at != run {
+                return Err(stalled());
+            }
         }
     }
 }
