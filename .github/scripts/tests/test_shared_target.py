@@ -24,6 +24,7 @@ class SharedTargetTest(unittest.TestCase):
         self.work.mkdir()
         self.shared = self.work / "shared"
         self.shared.mkdir()
+        set_build_dir(self.work, self.shared)
         self.good = self.tree("good", "pub fn ok() {}\n")
         self.broken = self.tree("broken", 'compile_error!("broken tree");\n')
 
