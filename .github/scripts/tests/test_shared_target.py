@@ -9,13 +9,22 @@ ROOT = Path(__file__).resolve().parents[3]
 COMMIT_TIME = 1_700_000_000
 
 
+def set_build_dir(directory, value):
+    (directory / ".cargo").mkdir()
+    (directory / ".cargo/config.toml").write_text(f'[build]\nbuild-dir = "{value}"\n')
+
+
 class SharedTargetTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.work = Path(directory.name)
+        host = Path(directory.name)
+        set_build_dir(host, "target/cache/{workspace-path-hash}")
+        self.work = host / "work"
+        self.work.mkdir()
         self.shared = self.work / "shared"
         self.shared.mkdir()
+        set_build_dir(self.work, self.shared)
         self.good = self.tree("good", "pub fn ok() {}\n")
         self.broken = self.tree("broken", 'compile_error!("broken tree");\n')
 
@@ -52,6 +61,12 @@ class SharedTargetTest(unittest.TestCase):
         for tree in (self.good, self.broken):
             (tree / "target").symlink_to(self.shared)
         self.assert_isolated()
+
+    def test_an_inherited_build_dir_does_not_hide_a_missing_repository_config(self):
+        for tree in (self.good, self.broken):
+            shutil.rmtree(tree / ".cargo")
+        with self.assertRaisesRegex(AssertionError, "reused the good tree's build", msg="an inherited setting hid it"):
+            self.assert_isolated(CARGO_TARGET_DIR=str(self.shared))
 
 
 if __name__ == "__main__":
