@@ -12,7 +12,7 @@ another login. It also restarts the coordinator with an older KV bundle and
 verifies that it defers a duplicate refresh and reuses the expired session result.
 
 ```sh
-(cd workers/api && RUSTUP_TOOLCHAIN=stable worker-build --release . -- --locked)
+(cd workers/api && worker-build --release . -- --locked)
 fixture_deps=$(mktemp -d)
 npm install --prefix "$fixture_deps" --no-audit --no-fund miniflare@4.20260730.0 workerd@1.20261201.1
 MINIFLARE_WORKERD_PATH="$fixture_deps/node_modules/.bin/workerd" \
@@ -76,7 +76,7 @@ the account for the retry interval.
 [Qobuz support](https://help.qobuz.com/en/articles/10187-can-duo-family-members-listen-to-music-at-the-same-time)
 
 In `workers/api`, build the artifact with
-`RUSTUP_TOOLCHAIN=stable worker-build --release . -- --features load-fixtures --locked`.
+`worker-build --release . -- --features load-fixtures --locked`.
 Set `TEST_SITE_SHA` to its full commit SHA and use the test-site Cloudflare
 credentials and `WORKERS_DEV_SUBDOMAIN`. From the repository root, run
 `python3 .github/scripts/deploy-worker.py test-site-coexistence coexist1` with

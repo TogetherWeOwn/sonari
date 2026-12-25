@@ -152,7 +152,7 @@ def main():
         assert "Stale" in str(old_tags["TPE1"])
 
         subprocess.run(
-            ["cargo", "+stable", "run", "--locked", "-p", "catalog-core",
+            ["cargo", "run", "--locked", "-p", "catalog-core",
              "--example", "tag_conformance", "--", directory],
             check=True, cwd=ROOT,
         )

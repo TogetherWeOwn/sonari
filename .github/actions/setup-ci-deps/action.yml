@@ -3,11 +3,37 @@ description: Install the Rust toolchain and fetch the workspace dependencies fro
 runs:
   using: composite
   steps:
+    - name: Read toolchain pin
+      id: toolchain
+      shell: bash
+      run: |
+        python3 - <<'PY' >> "$GITHUB_OUTPUT"
+        import re
+        import tomllib
+        from pathlib import Path
+
+        config = tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]
+        channel = config["channel"]
+        if not isinstance(channel, str) or not re.fullmatch(r"\d+\.\d+\.\d+", channel):
+            raise SystemExit(f"rust-toolchain.toml channel must pin X.Y.Z, got {channel!r}")
+        components = config.get("components", [])
+        targets = config.get("targets", [])
+        if not isinstance(components, list) or not isinstance(targets, list):
+            raise SystemExit("rust-toolchain.toml components and targets must be lists")
+        for value in [*components, *targets]:
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", value):
+                raise SystemExit(f"Invalid rust-toolchain.toml entry: {value!r}")
+        print(f"channel={channel}")
+        print(f"components={','.join(components)}")
+        print(f"targets={','.join(targets)}")
+        PY
+
     - name: Install Rust
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
-        toolchain: stable
-        components: rustfmt, clippy
+        toolchain: ${{ steps.toolchain.outputs.channel }}
+        components: ${{ steps.toolchain.outputs.components }}
+        targets: ${{ steps.toolchain.outputs.targets }}
 
     # Keyed by Cargo.lock and the compiler version; only the default branch saves,
     # so a pull request reads the cache without writing a copy only its reruns could use.
