@@ -156,6 +156,8 @@ test("a push that changes only tests deploys nothing, and a manual run always de
     paths-ignore:
       - crates/*/tests/**
       - .github/workflows/deploy-production.yml
+      - .github/scripts/workflow-policy.test.cjs
+      - docs/operations/03_release.md
   workflow_dispatch:`,
   );
 });
