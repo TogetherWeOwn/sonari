@@ -1,4 +1,6 @@
-use catalog_core::jobs::{hex, ticket_id, valid_job_id, Settled, Ticket, TicketState};
+use catalog_core::jobs::{
+    hex, ticket_id, ticket_time, valid_job_id, Guard, Settled, Ticket, TicketState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -131,26 +133,41 @@ pub(super) async fn store(storage: &Storage, id: &str, ticket: &Ticket) -> Resul
 
 /// Refuses every later start with this ticket. `None` proves nothing. A missing job row is no proof
 /// that the job ended, so it answers `None` too.
-pub(super) async fn settle(storage: &Storage, id: &str, label: &str) -> Result<Option<Settled>> {
-    let Some(ticket) = load(storage, id)
-        .await?
-        .filter(|ticket| ticket.label == label)
-    else {
+///
+/// A restore closed every older ticket of the service, and can have forgotten newer ones. What any of
+/// them started can still run until the service's wait is over, so none answers `Closed` before.
+pub(super) async fn settle(
+    storage: &Storage,
+    id: &str,
+    label: &str,
+    guard: &Guard,
+) -> Result<Option<Settled>> {
+    let now = now_ms();
+    let ticket = load(storage, id).await?;
+    let forgotten = || ticket_time(id).is_some_and(|at| guard.may_have_forgotten(label, at));
+    let known = match &ticket {
+        Some(ticket) => ticket.label == label,
+        None => forgotten(),
+    };
+    if !known {
         return Ok(None);
+    }
+    if guard.wait(label, now).is_some() {
+        return Ok(Some(Settled::Running));
+    }
+    // An unknown ticket needs no row, because it never starts anything.
+    let Some(ticket) = ticket.filter(|ticket| ticket.state != TicketState::Closed) else {
+        return Ok(Some(Settled::Closed));
     };
     let batch = js_sys::Object::new();
-    match &ticket.state {
-        TicketState::Closed => return Ok(Some(Settled::Closed)),
-        TicketState::Open => {}
-        TicketState::Started { job, .. } => {
-            let Some(job) = ledger::load(storage, job).await? else {
-                return Ok(None);
-            };
-            if !ledger::meta(storage).await?.at_rest(&job, now_ms()) {
-                return Ok(Some(Settled::Running));
-            }
-            ledger::batch_entry(&batch, &ledger::ended_key(&job.id), &true)?;
+    if let TicketState::Started { job, .. } = &ticket.state {
+        let Some(job) = ledger::load(storage, job).await? else {
+            return Ok(None);
+        };
+        if !ledger::meta(storage).await?.at_rest(&job, now) {
+            return Ok(Some(Settled::Running));
         }
+        ledger::batch_entry(&batch, &ledger::ended_key(&job.id), &true)?;
     }
     let ticket = Ticket {
         state: TicketState::Closed,
@@ -159,6 +176,56 @@ pub(super) async fn settle(storage: &Storage, id: &str, label: &str) -> Result<O
     ledger::batch_entry(&batch, &ticket_key(id), &ticket)?;
     storage.put_multiple_raw(batch).await?;
     Ok(Some(Settled::Closed))
+}
+
+/// The tickets of these services that are not closed, up to `limit` of them, oldest first.
+async fn unclosed(
+    storage: &Storage,
+    of: &impl Fn(&str) -> bool,
+    limit: usize,
+) -> Result<Vec<(String, Ticket)>> {
+    let mut found = Vec::new();
+    let mut start = PREFIX.to_owned();
+    loop {
+        let options = ListOptions::new()
+            .prefix(PREFIX)
+            .start(&start)
+            .limit(PRUNE_PAGE);
+        let page = storage.list_with_options(options).await?;
+        for key in page.keys() {
+            let key = key?;
+            let ticket: Ticket = serde_wasm_bindgen::from_value(page.get(&key))?;
+            let key = key.as_string().unwrap_or_default();
+            start = format!("{key}!");
+            if of(&ticket.label) && ticket.state != TicketState::Closed {
+                found.push((key, ticket));
+                if found.len() == limit {
+                    return Ok(found);
+                }
+            }
+        }
+        if (page.size() as usize) < PRUNE_PAGE {
+            return Ok(found);
+        }
+    }
+}
+
+pub(super) async fn any_open(storage: &Storage, of: &impl Fn(&str) -> bool) -> Result<bool> {
+    Ok(!unclosed(storage, of, 1).await?.is_empty())
+}
+
+/// Closes every ticket of these services, whatever it started. The job of each is over for good.
+pub(super) async fn close_all(storage: &Storage, of: &impl Fn(&str) -> bool) -> Result<()> {
+    for (key, ticket) in unclosed(storage, of, usize::MAX).await? {
+        let batch = js_sys::Object::new();
+        if let TicketState::Started { job, .. } = &ticket.state {
+            ledger::batch_entry(&batch, &ledger::ended_key(job), &true)?;
+        }
+        let state = TicketState::Closed;
+        ledger::batch_entry(&batch, &key, &Ticket { state, ..ticket })?;
+        storage.put_multiple_raw(batch).await?;
+    }
+    Ok(())
 }
 
 /// Deletes expired tickets, oldest first and at most a fixed number, so a backlog cannot hold up the

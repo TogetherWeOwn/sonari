@@ -2168,6 +2168,7 @@
                   "session_upstream_error",
                   "session_upstream_rate_limited",
                   "start_closed",
+                  "start_required",
                   "storage_unavailable",
                   "track_not_in_album",
                   "track_restricted",
@@ -2559,7 +2560,7 @@
               },
               "failure_reason": {
                 "type": ["string", "null"],
-                "description": "A code for failed, partial or cancelled jobs. Job-wide stops report their cause, for example queue_unavailable, job_stalled or job_cancelled. Otherwise, a shared code is reported when all failed tracks have the same cause. tracks_failed means to inspect each failed track's error and last_error_code. Null for active and successful jobs. Optional asset failures appear in assets[].error."
+                "description": "A code for failed, partial or cancelled jobs. Job-wide stops report their cause, for example queue_unavailable, job_stalled or job_cancelled. ledger_restored means that a restore of the job ledger ended the job: it never runs again, so start a new one if you still need it. Otherwise, a shared code is reported when all failed tracks have the same cause. tracks_failed means to inspect each failed track's error and last_error_code. Null for active and successful jobs. Optional asset failures appear in assets[].error."
               },
               "tracks": {
                 "type": "array",
@@ -2741,7 +2742,7 @@
           "priority": {
             "anyOf": [{"type": "string", "enum": ["normal", "live"]}, {"type": "null"}],
             "default": "normal",
-            "description": "A live job is for a track that a player is waiting for. Only track jobs can be live. It does not count toward the key's job cap (a key may hold four open live jobs, two transferring at once), its transfer uses a slot reserved for live tracks, and GET /v1/jobs/{id}/live streams the track while it downloads. Creating a live job for a track the key already has open promotes that job instead of starting a second download."
+            "description": "A live job is for a track that a player is waiting for. Only track jobs can be live. It does not count toward the key's job cap, unless the key needs starts (a key may hold four open live jobs, two transferring at once), its transfer uses a slot reserved for live tracks, and GET /v1/jobs/{id}/live streams the track while it downloads. Creating a live job for a track the key already has open promotes that job instead of starting a second download."
           },
           "max_retries": {
             "type": "integer",
@@ -3024,7 +3025,10 @@
           "revoked": {"type": "boolean"},
           "jobs_in_flight": {"type": "integer", "minimum": 0},
           "requests_today": {"type": "integer", "minimum": 0, "description": "Recorded routed requests during the UTC day."},
-          "jobs_today": {"type": "integer", "minimum": 0, "description": "Job runs admitted during the UTC day, including accepted retries."}
+          "jobs_today": {"type": "integer", "minimum": 0, "description": "Job runs admitted during the UTC day, including accepted retries."},
+          "starts_required": {"type": "boolean", "description": "True while this service can only create a job with a start. Missing otherwise. While it is true and jobs_without_start is missing, the job ledger waits up to 20 minutes after a restore: a start gets no job and none answers closed."},
+          "jobs_without_start": {"type": "integer", "minimum": 0, "description": "Jobs of every account but the owner's that were created without a start and can still run. Missing when starts_required is missing, and during the wait after a restore. A missing value does not mean 0."},
+          "starts_ended": {"type": "boolean", "description": "True once the job ledger itself saw the need for starts end: every start of this service was closed and every job of it was over for 20 minutes. Missing otherwise. When starts_required is missing too, nothing is known."}
         }
       },
       "OwnKeyUsage": {
@@ -3553,6 +3557,7 @@
     "session_upstream_error": {"statuses": [502], "meaning": "An upstream error prevented the owner session request from completing.", "retryable": true},
     "session_upstream_rate_limited": {"statuses": [503], "meaning": "The upstream rate-limited the owner session request.", "retryable": true},
     "start_closed": {"statuses": [410], "meaning": "This start was closed, so it can no longer create a job.", "retryable": false},
+    "start_required": {"statuses": [409], "meaning": "Services can only create a job with a start. Open one with POST /v1/starts.", "retryable": false},
     "storage_unavailable": {"statuses": [503], "meaning": "The Worker could not read the stored job file.", "retryable": true},
     "track_not_in_album": {"statuses": [422], "meaning": "At least one requested track does not belong to this album.", "retryable": false},
     "track_restricted": {

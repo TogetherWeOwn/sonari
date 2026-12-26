@@ -19,6 +19,8 @@ pub const MAX_RETRY_AFTER_SECONDS: u32 = 300;
 pub const SESSION_CONFLICT_CODE: &str = "session_conflict";
 pub const LEDGER_UNAVAILABLE_CODE: &str = "job_ledger_unavailable";
 pub const MAX_LEDGER_RETRIES: u32 = 8;
+/// Callers read it: the job is over, and what it was for is still to be done.
+const LEDGER_RESTORED: &str = "ledger_restored";
 
 pub fn track_retry_delay(attempt: u32, jitter: f64, retry_after: u32) -> u32 {
     let base = 8 << attempt.saturating_sub(1).min(5);
@@ -305,6 +307,9 @@ pub struct Job {
     pub retries_used: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
+    /// A start created or joined this job, so its caller can settle it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_start: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -422,6 +427,7 @@ impl Job {
             assets,
             retries_used: 0,
             max_retries: request.max_retries,
+            has_start: false,
         }
     }
 
@@ -924,6 +930,26 @@ impl Meta {
         self.cleanup
             .insert(job.output_id().to_owned(), now + LEASE_MS);
         notify
+    }
+
+    /// Ends a job that a restore of the ledger brought back, and says whether its row changed. Its
+    /// caller may know it as over, so nothing of it runs, joins, repeats or reports again. Its files
+    /// stay, because it may have finished in the time that the ledger lost.
+    pub fn retire(&mut self, job: &mut Job, now: u64) -> bool {
+        let open = job.finished_at.is_none();
+        if open {
+            job.cancelled = true;
+            self.abandon(job, LEDGER_RESTORED, now);
+        }
+        let reports = job.callback.state == CallbackState::Pending;
+        if reports {
+            job.callback = Callback::default();
+        }
+        self.callbacks.retain(|id| id != &job.id);
+        for active in self.active.values_mut() {
+            active.retain(|open| open.id != job.id);
+        }
+        open || reports
     }
 
     pub fn finish_cleanup(&mut self, id: &str, started_at: u64) -> bool {
@@ -1982,6 +2008,56 @@ mod tests {
         assert_eq!(meta.in_flight(), 0);
         assert!(!meta.finish_cleanup(&job.id, 2_004));
         assert!(meta.finish_cleanup(&job.id, 2_002 + LEASE_MS));
+    }
+
+    #[test]
+    fn a_job_that_a_restore_brought_back_does_nothing_more() {
+        let mut job = job("restored", 2, true);
+        let mut meta = Meta::default();
+        assert_eq!(meta.admit(&job, 1, 0), Admission::Admitted);
+        let token = go(&mut meta, &mut job, 0, 0);
+        meta.complete(&mut job, 0, token, stored("1.flac"), 1);
+        let token = go(&mut meta, &mut job, 1, 2_000);
+
+        assert!(meta.retire(&mut job, 2_001));
+        assert_eq!(job.status(), JobStatus::Cancelled);
+        assert_eq!(job.detail()["failure_reason"], LEDGER_RESTORED);
+        assert!(meta.watched().is_empty() && meta.cleanup.is_empty());
+        assert_eq!(meta.jobs_in_flight(&job.key, 2_001), 0);
+        assert!(!meta.at_rest(&job, 2_000 + LEASE_MS));
+        assert!(meta.at_rest(&job, 2_001 + LEASE_MS));
+
+        let after = job.clone();
+        assert!(!meta.can_checkpoint_track(&job, 1, token, 2_002));
+        assert!(!meta.handoff(&mut job, 1, token, 2_002));
+        let late = meta.complete(&mut job, 1, token, stored("2.flac"), 2_002);
+        assert_eq!(late, Completion::default());
+        for index in 0..2 {
+            assert_eq!(meta.acquire(&mut job, index, 9, 9_000), Acquire::Skip);
+            assert_eq!(meta.acquire_copy(&mut job, index, 9_000), Acquire::Skip);
+        }
+        let Outcome::Stored(cover) = stored("cover.jpg") else {
+            unreachable!()
+        };
+        assert!(!meta.complete_assets(&mut job, vec![Ok(cover)], 9_000));
+        assert_eq!(meta.claim_callback(&mut job, 9_000), Claim::Drop);
+        assert!(!meta.redeliver_callback(&mut job, 9_000));
+        assert_eq!(meta.reconcile(&mut job, STALE_JOB_MS), Reconcile::default());
+        assert!(!meta.retire(&mut job, 9_000));
+        assert_eq!(job, after);
+        assert_eq!(job.files().count(), 1, "it may have finished before");
+    }
+
+    #[test]
+    fn a_restored_notice_is_not_sent_again() {
+        let mut job = job("reported", 1, true);
+        let mut meta = Meta::default();
+        meta.abandon(&mut job, "job_stalled", 1);
+        assert_eq!(meta.watched(), ["reported"]);
+        assert!(meta.retire(&mut job, 2));
+        assert_eq!(meta.claim_callback(&mut job, 3), Claim::Drop);
+        assert!(meta.watched().is_empty());
+        assert_eq!((job.cancelled, job.finished_at), (false, Some(1)));
     }
 
     #[test]

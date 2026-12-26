@@ -3,6 +3,7 @@ mod consumer;
 mod cover;
 mod dedupe;
 mod file_range;
+mod guard;
 pub(crate) mod ledger;
 pub(crate) mod list;
 mod live;
@@ -248,6 +249,7 @@ fn existing_creation(
         Created::Conflict => Err(ApiError::IDEMPOTENCY_CONFLICT),
         Created::Closed => Err(ApiError::START_CLOSED),
         Created::NoTicket => Err(ApiError::NOT_FOUND),
+        Created::StartRequired => Err(ApiError::START_REQUIRED),
         Created::Busy if live => Err(ApiError::LIVE_JOBS_IN_FLIGHT_LIMIT),
         Created::Busy => Err(ApiError::JOBS_IN_FLIGHT_LIMIT),
         Created::New | Created::Promoted(_) => Err(ApiError::INTERNAL),

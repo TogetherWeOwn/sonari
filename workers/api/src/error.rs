@@ -126,6 +126,7 @@ errors! {
     SESSION_UPSTREAM_ERROR => (502, "session_upstream_error", true, "An upstream error prevented the owner session request from completing."),
     SESSION_UPSTREAM_RATE_LIMITED => (503, "session_upstream_rate_limited", true, "The upstream rate-limited the owner session request."),
     START_CLOSED => (410, "start_closed", false, "This start was closed, so it can no longer create a job."),
+    START_REQUIRED => (409, "start_required", false, "Services can only create a job with a start. Open one with POST /v1/starts."),
     STORAGE_UNAVAILABLE => (503, "storage_unavailable", true, "The Worker could not read the stored job file."),
     TRACK_RESTRICTED => (403, "track_restricted", false, "The upstream denied playback or download of the track."),
     TRACK_UNAVAILABLE => (422, "track_unavailable", false, "The track metadata cannot be used to create a download job."),
