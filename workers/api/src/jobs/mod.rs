@@ -18,12 +18,19 @@ use catalog_core::jobs::{
     Job, JobKind, Policies, Priority, R2Inventory, R2Usage, StoredFile, LINK_TTL_SECONDS, OWNER,
 };
 use catalog_core::resolve::Kind;
+use futures_channel::oneshot;
+use futures_util::future::{select, Either};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
+use std::pin::pin;
+use std::rc::Rc;
+use worker::js_sys::Promise;
+use worker::wasm_bindgen_futures::JsFuture;
 use worker::{
-    console_log, BatchMessageBuilder, Bucket, Conditional, Context, Delay, Env, MessageBatch,
-    MessageBuilder, Object, Range, Request, Response, ResponseBody, Url,
+    console_log, AbortSignal, BatchMessageBuilder, Bucket, Conditional, Context, Delay, Env,
+    MessageBatch, MessageBuilder, Object, Range, Request, Response, ResponseBody, Url,
 };
 
 pub(crate) use consumer::Task;
@@ -964,7 +971,9 @@ fn next_cursor(
 
 pub(crate) struct TransferSlot {
     env: Env,
-    token: Option<u64>,
+    token: Rc<Cell<Option<u64>>>,
+    /// Closes when the slot is dropped.
+    _held: oneshot::Sender<()>,
 }
 
 #[derive(Deserialize)]
@@ -974,7 +983,26 @@ struct SlotReply {
 }
 
 impl TransferSlot {
-    pub(crate) async fn acquire(env: &Env) -> Result<Self, ApiError> {
+    /// The caller can hang up at any point, also while the ledger's grant is on its way. The
+    /// runtime can then discard a finished reply without dropping the slot inside its body. A task
+    /// that outlives the request frees the slot, or its lease would refuse every other transfer
+    /// for 20 minutes.
+    pub(crate) async fn acquire(req: &Request, env: &Env, ctx: &Context) -> Result<Self, ApiError> {
+        let (held, dropped) = oneshot::channel();
+        let slot = Self {
+            env: env.clone(),
+            token: Rc::default(),
+            _held: held,
+        };
+        let (ledger, token, signal) = (env.clone(), slot.token.clone(), req.signal());
+        ctx.wait_until(async move {
+            if let Either::Right((_, dropped)) = select(dropped, pin!(hang_up(&signal))).await {
+                if token.get().is_none() {
+                    let _ = dropped.await;
+                }
+            }
+            free(&ledger, &token).await;
+        });
         let command = Command::Slot {
             max_concurrency: crate::upstream::max_concurrency(env),
         };
@@ -984,11 +1012,12 @@ impl TransferSlot {
                 Delay::from(std::time::Duration::from_millis(DIRECT_SLOT_WAIT_MS)).await;
             }
             let reply: SlotReply = ledger::call(env, &command).await?;
-            if let Some(token) = reply.token {
-                return Ok(Self {
-                    env: env.clone(),
-                    token: Some(token),
-                });
+            if reply.token.is_some() {
+                slot.token.set(reply.token);
+                if req.signal().aborted() {
+                    return Err(ApiError::UPSTREAM);
+                }
+                return Ok(slot);
             }
             retry_after = reply.retry_after;
         }
@@ -997,21 +1026,22 @@ impl TransferSlot {
         }))
     }
 
-    pub(crate) async fn release(mut self) {
-        if let Some(token) = self.token.take() {
-            let _ = ledger::call::<serde_json::Value>(&self.env, &Command::Release { token }).await;
-        }
+    pub(crate) async fn release(self) {
+        free(&self.env, &self.token).await;
     }
 }
 
-impl Drop for TransferSlot {
-    fn drop(&mut self) {
-        if let Some(token) = self.token.take() {
-            let env = self.env.clone();
-            worker::wasm_bindgen_futures::spawn_local(async move {
-                let _ = ledger::call::<serde_json::Value>(&env, &Command::Release { token }).await;
-            });
-        }
+async fn free(env: &Env, token: &Cell<Option<u64>>) {
+    if let Some(token) = token.take() {
+        let _: Result<Value, _> = ledger::call(env, &Command::Release { token }).await;
+    }
+}
+
+/// Ends when the caller hangs up. The signal needs the `enable_request_signal` flag.
+async fn hang_up(signal: &AbortSignal) {
+    let aborted = Promise::new(&mut |resolve, _| signal.set_onabort(Some(&resolve)));
+    if !signal.aborted() {
+        let _ = JsFuture::from(aborted).await;
     }
 }
 
