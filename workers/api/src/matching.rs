@@ -1,8 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use catalog_core::catalog::matching::{
-    rank, release_code, same_upc, upc, Credit, Identity, Match, Preferences,
-};
+use catalog_core::catalog::matching::{rank, same_upc, Credit, Identity, Match, Preferences, Upc};
 use catalog_core::catalog::Resource;
 use catalog_core::resolve::Kind;
 use serde::{Deserialize, Serialize};
@@ -27,7 +25,7 @@ pub(crate) struct Lookup {
 
 enum Mode {
     Isrc(String),
-    Upc(String),
+    Upc(Upc),
     Credit(Credit),
 }
 
@@ -101,7 +99,7 @@ impl Lookup {
                 args.insert("isrc", code.to_ascii_lowercase());
             }
             Mode::Upc(code) => {
-                args.insert("upc", code.clone());
+                args.insert("upc", code.as_str().to_owned());
             }
             Mode::Credit(credit) => {
                 args.insert("artist", credit.artist().to_owned());
@@ -130,10 +128,7 @@ impl Lookup {
             }
             Mode::Upc(code) => {
                 let mut items = album_tracks(client, code).await?;
-                items.retain(|item| {
-                    release_code(item["upc"].as_str()).is_none_or(|served| same_upc(served, code))
-                });
-                rank(&mut items, Identity::Upc, self.preferences);
+                rank(&mut items, Identity::Upc(code), self.preferences);
                 items
             }
             Mode::Credit(credit) => credit_tracks(client, credit, self.preferences).await?,
@@ -155,7 +150,7 @@ impl Mode {
                 isrc(input.trim()).ok_or(ApiError::INVALID_ISRC)?,
             )),
             (None, Some(input), None, None) => {
-                Ok(Self::Upc(upc(input.trim()).ok_or(ApiError::INVALID_UPC)?))
+                Ok(Self::Upc(Upc::parse(input).ok_or(ApiError::INVALID_UPC)?))
             }
             (None, None, Some(artist), Some(title)) => {
                 let (artist, title) = nonblank(artist)
@@ -282,16 +277,16 @@ async fn tracks(client: &Client<'_>, term: &str, limit: u32) -> Result<Vec<Value
 }
 
 /// The store's album IDs are not always the UPC, so find the album by UPC first.
-async fn album_tracks(client: &Client<'_>, code: &str) -> Result<Vec<Value>, ApiError> {
+async fn album_tracks(client: &Client<'_>, code: &Upc) -> Result<Vec<Value>, ApiError> {
     let mut search = Call::new("album/search", Resource::Search(Kind::Album), 0);
-    search.arg("query", code);
+    search.arg("query", code.as_str());
     search.arg("limit", "10");
     let album_id = items(client.get(&search).await?)
         .into_iter()
         .find(|album| {
             album["upc"]
                 .as_str()
-                .is_some_and(|value| same_upc(value, code))
+                .is_some_and(|value| same_upc(value, code.as_str()))
         })
         .and_then(|album| album["id"].as_str().map(str::to_owned));
     let Some(album_id) = album_id else {
@@ -355,7 +350,12 @@ mod tests {
                 duration: case["duration"].as_u64().map(|seconds| seconds as u32),
                 explicit: case["explicit"].as_bool().or(credit.explicit()),
             };
-            for identity in [Identity::Credit(&credit), Identity::Isrc, Identity::Upc] {
+            let code = Upc::parse("0035100000004").unwrap();
+            for identity in [
+                Identity::Credit(&credit),
+                Identity::Isrc,
+                Identity::Upc(&code),
+            ] {
                 let body = json!({"tracks": {"items": case["tracks"]}}).to_string();
                 let mut items = items(
                     Resource::Match(Match::Tracks)
