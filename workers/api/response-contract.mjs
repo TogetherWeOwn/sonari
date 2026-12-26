@@ -43,7 +43,7 @@ const entry = `
 import { WorkerEntrypoint } from "cloudflare:workers";
 import * as compiled from "./index.js";
 
-const lab = { offset: 0, speed: 20, faults: [], env: {}, limiter: "open", reads: 0 };
+const lab = { offset: 0, speed: 20, faults: [], env: {}, limiter: "open", reads: 0, late: null };
 const fail = (name) => {
   if (lab.faults.includes(name)) throw new Error("fixture fault: " + name);
 };
@@ -114,8 +114,14 @@ export class JobLedger {
   }
   async fetch(request) {
     const { pathname } = new URL(request.url);
-    fail(pathname === "/command" ? (await request.clone().json()).op : pathname);
-    return this.inner.fetch(request);
+    const op = pathname === "/command" ? (await request.clone().json()).op : pathname;
+    fail(op);
+    const reply = await this.inner.fetch(request);
+    if (lab.late === op) {
+      lab.late = null;
+      await new Promise((done) => wait(done, 100));
+    }
+    return reply;
   }
   alarm(...args) { return this.inner.alarm(...args); }
 }
@@ -128,7 +134,7 @@ export default class extends WorkerEntrypoint {
   fetch(request) {
     const control = JSON.parse(request.headers.get("x-lab") ?? "null");
     if (control?.reads) return this.reads();
-    if (control?.hangUp !== undefined) return this.hangUp(request, control.hangUp);
+    if (control?.hangUp !== undefined) return this.hangUp(request, control.hangUp, control.late);
     if (control) {
       Object.assign(lab, { faults: [], env: {}, limiter: "open" }, control.set);
       lab.offset += control.advance ?? 0;
@@ -151,18 +157,22 @@ export default class extends WorkerEntrypoint {
   }
   /**
    * Hears length bytes of a reply that then waits, and hangs up. The simulator's HTTP server notices
-   * a closed connection only when it writes. A Worker that calls itself is told at once.
+   * a closed connection only when it writes. A Worker that calls itself is told at once. With late,
+   * it hangs up once the ledger has run that command and before the Worker hears so.
    */
-  async hangUp(request, length) {
+  async hangUp(request, length, late) {
     const headers = new Headers(request.headers);
     headers.set("x-lab", "{}");
     const line = new AbortController();
-    const call = this.ctx.exports.default.fetch(request.url, { headers, signal: line.signal });
+    const { method } = request;
+    const body = method === "POST" ? await request.text() : undefined;
+    lab.late = late;
+    const call = this.ctx.exports.default.fetch(request.url, { method, body, headers, signal: line.signal });
     if (length > 0) {
       const reader = (await call).body.getReader();
       for (let heard = 0; heard < length;) heard += (await reader.read()).value.length;
     }
-    await new Promise((done) => wait(done, 100));
+    do await new Promise((done) => wait(done, late ? 5 : 100)); while (late && lab.late);
     line.abort();
     return Response.json({ replied: await call.then(() => true, () => false) });
   }
@@ -972,6 +982,37 @@ async function jobRequests(rig) {
   for (const name of ["a,b", "x".repeat(129), "a b"]) {
     await make("invalid_job_idempotency_key", one, named(name));
   }
+  await abandonedRequests(rig);
+}
+
+/** The caller hangs up while the ledger's answer to `late` is on its way. */
+async function abandonedRequests(rig) {
+  const create = "POST /v1/jobs";
+  const hangUp = async (path, late, body) => {
+    const response = await rig.runtime.dispatchFetch(ORIGIN + path, {
+      method: "POST", body: JSON.stringify(body),
+      headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify({ hangUp: 0, late }) },
+    });
+    assert.deepEqual(await response.json(), { replied: false });
+  };
+  const track = (id) => ({ type: "track", id });
+  // Before the job is saved, nothing starts.
+  await hangUp("/v1/jobs", "upstream_pace", track("410"));
+  await delay(500);
+  const { json } = await rig.send("GET /v1/jobs", 200, { query: { limit: "100" } });
+  assert.ok(json.items.every((job) => job.catalog_id !== "410"), "a job for a caller that hung up first");
+  // Once it is saved its work starts, and the same request finds it running.
+  for (const body of [track("411"), { ...track("412"), priority: "live" }]) {
+    await hangUp("/v1/jobs", "create", body);
+    const again = await rig.send(create, 202, { body, advance: 30_000 });
+    assert.equal((await rig.settled(again.json.id)).status, "done");
+  }
+  rig.upstream.standing = [[/getFileUrl/, { status: 404 }]];
+  const failed = await rig.job(track("413"));
+  assert.equal((await rig.settled(failed)).status, "failed");
+  rig.upstream.standing = [];
+  await hangUp(`/v1/jobs/${failed}/retry`, "retry");
+  assert.equal((await rig.settled(failed)).status, "done");
 }
 
 async function playlistJobs(rig) {
