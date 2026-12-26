@@ -1,10 +1,10 @@
 # Release runbook
 
-How Sonari ships. Every merge to `main` deploys production by itself; releases only name versions of what is live.
+How Sonari ships. Every merge to `main` deploys production by itself; releases only name versions of what is live. A version may name a later commit that did not need a deploy.
 
 ## Deploying
 
-`.github/workflows/deploy-production.yml` runs on every push to `main`: it packages the Worker, checks the key-policy pin, deploys to production, smoke-tests it and reads the effective key policies back, then posts the `deploy / production` commit status. Deploys run one at a time and are never cancelled; a newer merge queues behind the running one. The job fails after 15 minutes.
+`.github/workflows/deploy-production.yml` runs on every push to `main`, unless it changes only files in its `paths-ignore`, mainly tests: it packages the Worker, checks the key-policy pin, deploys to production, smoke-tests it and reads the effective key policies back, then posts the `deploy / production` commit status. Deploys run one at a time and are never cancelled; a newer merge queues behind the running one. The job fails after 15 minutes.
 
 There is no staging, no reviewed-SHA variable and no approval step. Required checks and reviews happen on the pull request. Watch errors after a merge, then fix forward. To roll back, merge a revert: it deploys the same way. `gh workflow run deploy-production.yml --ref main` redeploys `main` after a secret or variable change.
 
