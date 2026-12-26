@@ -69,7 +69,9 @@ const { fetch } = globalThis;
 globalThis.fetch = async (...args) => {
   const response = await fetch(...args);
   if (response.headers.has("x-fixture-drop")) throw new TypeError("Network connection lost.");
-  return response;
+  const length = response.headers.get("x-fixture-length");
+  if (!length) return response;
+  return new Response(response.body, { headers: { ...Object.fromEntries(response.headers), "Content-Length": length } });
 };
 
 const over = (target, methods) => new Proxy(target, {
@@ -130,7 +132,7 @@ export default class extends WorkerEntrypoint {
     if (control?.reads) return this.reads();
     if (control?.hangUp !== undefined) return this.hangUp(request, control.hangUp);
     if (control) {
-      Object.assign(lab, { faults: [], env: {}, limiter: "open" }, control.set);
+      Object.assign(lab, { faults: [], env: {}, limiter: "open", speed: 20 }, control.set);
       lab.offset += control.advance ?? 0;
     }
     return this.inner.fetch(request);
@@ -327,6 +329,8 @@ class Upstream {
   gate = null;
   /** Zero bytes added to the end of each audio file. */
   padding = 0;
+  /** Bytes after which each audio file breaks off, or null to send all of it. */
+  cut = null;
 
   /** Holds audio bodies open after their first `sent` bytes until `release` is called. */
   hold(sent = 1) {
@@ -377,6 +381,11 @@ class Upstream {
     const type = url.pathname.endsWith(".mp3") ? "audio/mpeg" : "audio/flac";
     const bytes = Buffer.concat([audio[type], Buffer.alloc(this.padding)]);
     const headers = { "Content-Type": type, "Content-Length": String(bytes.length) };
+    if (this.cut !== null) {
+      return new Response(bytes.subarray(0, this.cut), {
+        headers: { "Content-Type": type, "x-fixture-length": String(bytes.length) },
+      });
+    }
     if (!this.gate) return new Response(bytes, { headers });
     const { sent, reached, released } = this.gate;
     reached();
@@ -1132,9 +1141,9 @@ async function liveJobs(rig) {
 const MIB = 1024 * 1024;
 const LIVE = "GET /v1/jobs/{id}/live";
 /** Plays a live stream and hangs up after `length` bytes. */
-async function listen(rig, id, length) {
+async function listen(rig, id, length, control = {}) {
   const response = await rig.runtime.dispatchFetch(`${ORIGIN}/v1/jobs/${id}/live`, {
-    headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": "{}" },
+    headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify(control) },
   });
   assert.equal(response.status, 200);
   const chunks = [];
@@ -1165,6 +1174,19 @@ async function liveReads(rig) {
   await rig.readsCounted("a retried stream");
   await rig.send(LIVE, "storage_unavailable", { params, set: { faults: ["DOWNLOADS.get"] } });
   await rig.readsCounted("a failed read");
+
+  // The first run breaks off after two parts. Another job then stores the track, and a retry copies it.
+  rig.upstream.cut = 2 * MIB;
+  const one = { type: "track", id: "831" };
+  const broken = await rig.job({ ...one, priority: "live", max_retries: 0 });
+  assert.equal((await rig.settled(broken)).status, "failed");
+  rig.upstream.cut = null;
+  await rig.settled(await rig.job(one));
+  await rig.send("POST /v1/jobs/{id}/retry", 202, { params: { id: broken }, advance: 30_000 });
+  const [stored] = (await rig.settled(broken)).tracks;
+  assert.equal(stored.status, "done");
+  const played = await rig.send(LIVE, 200, { params: { id: broken } });
+  assert.equal(played.bytes.length, stored.bytes, "the retried job plays other bytes than its file");
 }
 
 /** The transfer reports its own reads when it ends, so each case ends it before it compares. */
@@ -1197,6 +1219,24 @@ async function openLiveReads(rig) {
   release();
   await rig.settled(id);
   await rig.readsCounted("the job was cancelled");
+
+  // A retry starts another run while a listener waits for a part of this one. Waits are real here:
+  // the reader checks the job after a second, so it never sees it cancelled, and stalls after 25.
+  const first = rig.upstream.hold(MIB);
+  const params = { id: await make("843") };
+  await delay(200);
+  const real = { set: { speed: 1 }, advance: 0 };
+  const cut = assert.rejects(listen(rig, params.id, Infinity, real)).then(() => "ended");
+  await delay(200);
+  await rig.send("DELETE /v1/jobs/{id}", 200, { params, ...real });
+  await rig.send("POST /v1/jobs/{id}/retry", 202, { params, ...real });
+  const late = delay(5_000, "still open", { ref: false });
+  assert.equal(await Promise.race([cut, late]), "ended", "a stream of the run before a retry");
+  first.release();
+  assert.equal((await rig.settled(params.id)).status, "done");
+  const played = await rig.send(LIVE, 200, { params });
+  assert.ok(played.bytes.length > 8 * MIB, "the retried job does not play to its end");
+  await rig.readsCounted("the job was retried");
 }
 
 async function callbacks(rig) {
