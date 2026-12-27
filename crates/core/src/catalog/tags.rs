@@ -86,6 +86,9 @@ pub fn track_tags(track: &Track, album: Option<&Album>) -> Tags {
         title: Some(with_version(&track.title, track.version.as_deref())),
         artists: track_artists,
         album: album.map(|album| with_version(&album.title, album.version.as_deref())),
+        album_has_version: album
+            .and_then(|album| album.version.as_deref())
+            .is_some_and(|version| !version.trim().is_empty()),
         album_artists,
         composers,
         isrc: track.isrc.clone(),
