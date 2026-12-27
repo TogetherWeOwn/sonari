@@ -832,6 +832,8 @@ mod tests {
                     ("/v1/playlists/featured-2", 1),
                     ("/v1/playlists/tags-2", 1),
                     ("/v1/playlists/43/", 2),
+                    // Ends in the path of another route.
+                    ("/v1/playlists/health", 1),
                 ],
                 cpu_ms: 400.0,
             },
@@ -847,6 +849,11 @@ mod tests {
                 route: "/v1/playlists/tags",
                 requests: &[("/v1/playlists/tags", 2), ("/v1/playlists/tags/", 2)],
                 cpu_ms: 390.0,
+            },
+            RouteCase {
+                route: "/health",
+                requests: &[("/health", 2), ("/health/", 2)],
+                cpu_ms: 5.0,
             },
             RouteCase {
                 route: "/v1/openapi.json",
@@ -926,7 +933,8 @@ mod tests {
         assert_eq!(serialized["/v1/keys/self"]["cpu_samples"], 4);
         assert_eq!(serialized["/v1/keys/usage"]["cpu_samples"], 4);
         assert_eq!(serialized["/v1/keys/rotate"]["cpu_samples"], 2);
-        assert_eq!(serialized["/v1/playlists/:id"]["cpu_samples"], 12);
+        assert_eq!(serialized["/v1/playlists/:id"]["cpu_samples"], 13);
+        assert_eq!(serialized["/health"]["cpu_samples"], 4);
         assert_eq!(serialized["/v1/playlists/featured"]["cpu_samples"], 4);
         assert_eq!(serialized["/v1/playlists/tags"]["cpu_samples"], 4);
         assert_eq!(serialized["/v1/openapi.json"]["cpu_samples"], 4);
