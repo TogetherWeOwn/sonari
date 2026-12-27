@@ -1,4 +1,4 @@
-use catalog_core::catalog::matching::{rank, Credit, Identity, Match, Preferences};
+use catalog_core::catalog::matching::{rank, Credit, Identity, Match, Preferences, Upc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -73,11 +73,12 @@ fn identifier_lookup_keeps_order_without_track_preferences() {
         json!({"duration": 500, "explicit": true}),
         json!({"duration": 201, "explicit": false}),
     ];
+    let code = Upc::parse("0035100000004").unwrap();
     for (identity, reason) in [
-        (Identity::Upc, "release UPC matches"),
+        (Identity::Upc(&code), "release UPC matches"),
         (Identity::Isrc, "ISRC matches"),
     ] {
-        let mut items = candidates.clone();
+        let mut items = candidates.to_vec();
         rank(&mut items, identity, Preferences::default());
         assert_eq!(items[0]["duration"], 500);
         assert_eq!(items[0]["confidence"], 100);
