@@ -69,7 +69,7 @@ when reverting to code that reads the policy for signing.
    )
    ```
 
-4. Redeploy production from `main` ([release runbook](03_release.md)); any merge does it.
+4. Redeploy production from `main` ([release runbook](03_release.md)).
 
    ```bash
    gh workflow run deploy-production.yml -R TogetherWeOwn/sonari --ref main

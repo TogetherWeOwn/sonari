@@ -25,7 +25,7 @@ Two source archives extracted over the same path still share intermediate files.
 
 ## Running the Worker locally
 
-Put local settings in `workers/api/.dev.vars` (ignored by git; see `.env.example` for the names), then `cd workers/api && npx --yes wrangler@4.170.0 dev`. Package the release build with `worker-build --release . -- --locked` in `workers/api`; `deploy-production.yml` packages and deploys it on every merge to `main`.
+Put local settings in `workers/api/.dev.vars` (ignored by git; see `.env.example` for the names), then `cd workers/api && npx --yes wrangler@4.170.0 dev`. Package the release build with `worker-build --release . -- --locked` in `workers/api`; `deploy-production.yml` packages and deploys it when a maintainer starts a [release](03_release.md).
 
 ## Test sites
 

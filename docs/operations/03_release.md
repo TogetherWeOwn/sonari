@@ -1,18 +1,24 @@
 # Release runbook
 
-How Sonari ships. Every merge to `main` deploys production by itself; releases only name versions of what is live. A version may name a later commit that did not need a deploy.
+How Sonari ships. A merge to `main` changes nothing in production. A maintainer starts each production deploy by hand; the versions below only name commits on `main`, and a version may name a commit that is not live yet.
 
 ## Deploying
 
-`.github/workflows/deploy-production.yml` runs on every push to `main`, unless it changes only files in its `paths-ignore`, mainly tests: it packages the Worker, checks the key-policy pin, deploys to production, smoke-tests it and reads the effective key policies back, then posts the `deploy / production` commit status. Deploys run one at a time and are never cancelled; a newer merge queues behind the running one. The job fails after 15 minutes.
+Start a deploy of the head of `main` once its `Check` is green:
 
-There is no staging, no reviewed-SHA variable and no approval step. Required checks and reviews happen on the pull request. Watch errors after a merge, then fix forward. To roll back, merge a revert: it deploys the same way. `gh workflow run deploy-production.yml --ref main` redeploys `main` after a secret or variable change.
+```sh
+gh workflow run deploy-production.yml --ref main
+```
+
+Nothing else starts `.github/workflows/deploy-production.yml`. It first runs `.github/scripts/release-gate.sh`, which stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. After that it packages the Worker, checks the key-policy pin, deploys to production, smoke-tests it and reads the effective key policies back, then posts the `deploy / production` commit status. Deploys run one at a time and are never cancelled; a second run waits for the first. The job fails after 15 minutes.
+
+There is no staging, no reviewed-SHA variable and no approval step. Required checks and reviews happen on the pull request. Watch errors after a deploy, then fix forward. To roll back, merge a revert and deploy it the same way. The same command redeploys `main` after a secret or variable change.
 
 To try a change on Cloudflare before merging, label the pull request `preview`. `deploy-preview.yml` deploys a disposable `workers.dev` site keyed `pr<number>` and updates it on every push; removing the label or closing the pull request deletes it (`preview-cleanup.yml`, with the daily sweep as the retry). See [development](00_development.md#test-sites).
 
 ## Rollback-safe migrations
 
-A merge deploys immediately, so a state change must work for the code before and after it. Expand first (add a nullable column or a column with a default, a new table, a new Durable Object class), stop using the old shape in a later release, and only then contract. The `Migrations` job in `Check` rejects the destructive lines that `.github/scripts/migration_check.py` lists. A reviewed contract step carries a `rollback-safe: <why nothing reads it any more>` comment on the line or the line above.
+The old code keeps running until the new version is live, so a state change must work for the code before and after it. Expand first (add a nullable column or a column with a default, a new table, a new Durable Object class), stop using the old shape in a later release, and only then contract. The `Migrations` job in `Check` rejects the destructive lines that `.github/scripts/migration_check.py` lists. A reviewed contract step carries a `rollback-safe: <why nothing reads it any more>` comment on the line or the line above.
 
 ## Oldest safe rollback for ended jobs
 
