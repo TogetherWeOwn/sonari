@@ -225,12 +225,27 @@ test("a release stops unless its commit is the head of main with a passed Check"
   }
 });
 
+// The gate counts only as a step of its own that always runs and whose failure stops the job.
+const gateStep = (step) =>
+  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) && !/^(?: {8})?(?:if|continue-on-error):/m.test(step);
+
+function ungatedJobs(text) {
+  return Object.entries(jobs(text))
+    .filter(([, block]) => {
+      const all = steps(block);
+      const secret = all.findIndex((step) => /secrets\./.test(step));
+      const gate = all.findIndex(gateStep);
+      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate > secret));
+    })
+    .map(([name]) => name);
+}
+
 test("each production job checks its commit before it reads a secret", () => {
-  for (const [name, block] of Object.entries(jobs(workflow("deploy-production.yml")))) {
-    const all = steps(block);
-    const gate = all.findIndex((step) => /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step));
-    const secret = all.findIndex((step) => /secrets\./.test(step));
-    if (secret >= 0) assert.ok(gate >= 0 && gate < secret, `${name} reads a secret before release-gate.sh`);
+  const text = workflow("deploy-production.yml");
+  assert.deepEqual(ungatedJobs(text), []);
+  const run = "        run: bash .github/scripts/release-gate.sh\n";
+  for (const broken of ["", `        if: false\n${run}`, `        continue-on-error: true\n${run}`]) {
+    assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
   }
 });
 

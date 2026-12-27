@@ -10,7 +10,7 @@ Start a deploy of the head of `main` once its `Check` is green:
 gh workflow run deploy-production.yml --ref main
 ```
 
-Nothing else starts `.github/workflows/deploy-production.yml`. It first runs `.github/scripts/release-gate.sh`, which stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. After that it packages the Worker, checks the key-policy pin, deploys to production, smoke-tests it and reads the effective key policies back, then posts the `deploy / production` commit status. Deploys run one at a time and are never cancelled; a second run waits for the first. The job fails after 15 minutes.
+Nothing else starts `.github/workflows/deploy-production.yml`. It first runs `.github/scripts/release-gate.sh`, which stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. After that it packages the Worker, checks the key-policy pin, deploys to production, smoke-tests it and reads the effective key policies back, then posts the `deploy / production` commit status. Deploys run one at a time and a running one is never cancelled. One more run can wait; a newer one replaces it. The job fails after 15 minutes.
 
 There is no staging, no reviewed-SHA variable and no approval step. Required checks and reviews happen on the pull request. Watch errors after a deploy, then fix forward. To roll back, merge a revert and deploy it the same way. The same command redeploys `main` after a secret or variable change.
 
