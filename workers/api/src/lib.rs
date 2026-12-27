@@ -269,11 +269,11 @@ async fn handle(
         return match_batch::respond(req, env, ctx, &url, &caller.hash, log).await;
     }
     if let Route::TrackDownload(id) = route {
-        let slot = jobs::TransferSlot::acquire(env).await?;
+        let slot = jobs::TransferSlot::acquire(req, env, ctx).await?;
         return download::route(env, id, &url, log, slot).await;
     }
     if let Route::TrackFile(id) = route {
-        let slot = jobs::TransferSlot::acquire(env).await?;
+        let slot = jobs::TransferSlot::acquire(req, env, ctx).await?;
         let started = now_ms();
         let result = track_file::route(env, id, &url, &log.request_id, &slot).await;
         log.upstream_ms = now_ms().saturating_sub(started);

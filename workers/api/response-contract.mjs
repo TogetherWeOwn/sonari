@@ -47,6 +47,13 @@ const lab = { offset: 0, speed: 20, faults: [], env: {}, limiter: "open", reads:
 const fail = (name) => {
   if (lab.faults.includes(name)) throw new Error("fixture fault: " + name);
 };
+let leaveAt = null;
+/** Gives a caller who leaves at this stage the time to hang up. */
+const pass = async (stage) => {
+  if (leaveAt !== stage) return;
+  leaveAt = null;
+  await new Promise((done) => wait(done, 5));
+};
 const { Date: RealDate, setTimeout: wait } = globalThis;
 globalThis.Date = class extends RealDate {
   constructor(...args) { args.length ? super(...args) : super(RealDate.now() + lab.offset); }
@@ -58,7 +65,7 @@ globalThis.setTimeout = (run, ms = 0, ...args) => wait(() => {
 }, ms / lab.speed);
 const { set } = Headers.prototype;
 Headers.prototype.set = function (...args) {
-  const at = lab.faults.indexOf("headers");
+  const at = lab.faults.findIndex((fault) => fault === "headers" || fault === "headers " + args[0]);
   if (at >= 0) { lab.faults.splice(at, 1); throw new TypeError("fixture fault: headers"); }
   return set.apply(this, args);
 };
@@ -68,6 +75,7 @@ AbortSignal.timeout = (ms) => timeout(lab.faults.includes("deadline") ? ms / lab
 const { fetch } = globalThis;
 globalThis.fetch = async (...args) => {
   const response = await fetch(...args);
+  if (response.headers.get("Content-Type")?.startsWith("audio/")) await pass("audio");
   if (response.headers.has("x-fixture-drop")) throw new TypeError("Network connection lost.");
   return response;
 };
@@ -125,17 +133,31 @@ export default class extends WorkerEntrypoint {
     super(ctx, bindings);
     this.inner = new compiled.default(ctx, env(bindings));
   }
-  fetch(request) {
+  async fetch(request) {
     const control = JSON.parse(request.headers.get("x-lab") ?? "null");
+    if (control?.leave) return this.leave(request, control.leave);
     if (control?.reads) return this.reads();
     if (control?.hangUp !== undefined) return this.hangUp(request, control.hangUp);
     if (control) {
-      Object.assign(lab, { faults: [], env: {}, limiter: "open" }, control.set);
+      Object.assign(lab, { faults: [], env: {}, limiter: "open", speed: 20 }, control.set);
       lab.offset += control.advance ?? 0;
     }
-    return this.inner.fetch(request);
+    const response = await this.inner.fetch(request);
+    await pass("reply");
+    return response;
   }
   queue(batch) { return this.inner.queue(batch); }
+  /** Hangs up as the "audio" arrives, or when the "reply" is built and not yet sent. Waits are real. */
+  async leave(request, stage) {
+    const headers = new Headers(request.headers);
+    headers.set("x-lab", JSON.stringify({ set: { speed: 1 } }));
+    const line = new AbortController();
+    leaveAt = stage;
+    const call = this.ctx.exports.default.fetch(request.url, { headers, signal: line.signal });
+    while (leaveAt) await new Promise((done) => wait(done, 1));
+    line.abort();
+    return Response.json({ replied: await call.then(() => true, () => false) });
+  }
   /** R2 reads the bucket received, and R2 reads in the ledger's totals. */
   async reads() {
     const ledger = this.env.JOB_LEDGER.get(this.env.JOB_LEDGER.idFromName("ledger"));
@@ -887,6 +909,30 @@ async function trackFiles(rig) {
   await rig.send(download, "transfers_busy", { params });
   release();
   await held;
+
+  // The slot is free again as soon as a caller hangs up. Its lease alone would hold it for 20 minutes.
+  const hangUp = async (id, control) => {
+    const response = await rig.runtime.dispatchFetch(ORIGIN + operationIds.get(id).path.replace("{id}", "21"), {
+      headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify(control) },
+    });
+    assert.deepEqual(await response.json(), { replied: control.hangUp > 0 });
+    rig.upstream.standing = [];
+    rig.upstream.gate = null;
+    const { status } = await rig.send(download, 200, { params });
+    assert.equal(status, 200, `a download after ${JSON.stringify(control)} on ${id}`);
+  };
+  for (const id of [link, download]) {
+    rig.upstream.standing = [[/getFileUrl/, "hang"]];
+    await hangUp(id, { hangUp: 0 });
+    await hangUp(id, { leave: "reply" });
+  }
+  await hangUp(download, { leave: "audio" });
+  // A reply that fails after the audio is ready frees it too.
+  await rig.send(download, "internal_error", { params, set: { faults: ["headers X-Format-Id"] } });
+  await rig.send(download, 200, { params });
+  rig.upstream.padding = 8 * MIB;
+  rig.upstream.hold(2 * MIB);
+  await hangUp(download, { hangUp: MIB });
 }
 
 async function batches(rig) {
