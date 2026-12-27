@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 COMMIT_TIME = 1_700_000_000
@@ -73,12 +74,12 @@ class SharedTargetTest(unittest.TestCase):
             (member_dir / "src" / "lib.rs").write_text(source)
 
         self.git(self.origin, "init", "-b", "good")
-        self.git(self.origin, "add", ".")
+        # Cargo also reads a config that somebody's own ignore rules keep out of git.
+        self.git(self.origin, "add", "--force", ".")
         self.git(self.origin, "commit", "-m", "good")
         self.git(self.origin, "checkout", "-b", "broken")
         (first_dir / "src" / "lib.rs").write_text('compile_error!("broken tree");\n')
-        self.git(self.origin, "add", ".")
-        self.git(self.origin, "commit", "-m", "broken")
+        self.git(self.origin, "commit", "-am", "broken")
 
     def worktree_pair(self, name):
         case_dir = self.work / name
@@ -143,6 +144,16 @@ class SharedTargetTest(unittest.TestCase):
                 for tree in (good, broken):
                     (tree / "target").symlink_to(shared)
                 self.assert_isolated(good, broken, shared, cwd_rel)
+
+    def test_a_personal_ignore_rule_does_not_hide_the_cargo_config(self):
+        (self.work / "git").mkdir()
+        (self.work / "git/ignore").write_text("config.toml\n")
+        self.origin = self.work / "ignoring"
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.work)):
+            self.init_repo()
+            good, broken, _ = self.worktree_pair("ignored")
+        for tree in (good, broken):
+            self.assertTrue((tree / ".cargo/config.toml").is_file(), "the tree would build without the config")
 
 
 if __name__ == "__main__":
