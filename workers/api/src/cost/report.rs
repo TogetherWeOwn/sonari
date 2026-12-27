@@ -1,8 +1,10 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::future::Future;
 
 use catalog_core::jobs::{daily_usage_entry, utc_day, R2Inventory, R2Usage, RetainedWatch};
 use futures_util::{future::join, stream, StreamExt};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use worker::*;
 
@@ -109,6 +111,69 @@ pub(crate) async fn daily(env: &Env, scheduled_ms: u64) {
     );
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReportRoute {
+    Http(&'static str),
+    Scheduled,
+    Queue,
+    CredentialRefresh,
+    Unmatched,
+}
+
+impl ReportRoute {
+    const NON_HTTP: [Self; 4] = [
+        Self::Scheduled,
+        Self::Queue,
+        Self::CredentialRefresh,
+        Self::Unmatched,
+    ];
+
+    fn group_limit() -> usize {
+        Route::templates().len() + Self::NON_HTTP.len()
+    }
+
+    fn parse(route: &str) -> Option<Self> {
+        match route {
+            "scheduled" => Some(Self::Scheduled),
+            "queue" => Some(Self::Queue),
+            CREDENTIAL_REFRESH => Some(Self::CredentialRefresh),
+            "unmatched" => Some(Self::Unmatched),
+            _ => {
+                let name = Route::from_path(route).name();
+                (name == route).then_some(Self::Http(name))
+            }
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http(route) => route,
+            Self::Scheduled => "scheduled",
+            Self::Queue => "queue",
+            Self::CredentialRefresh => CREDENTIAL_REFRESH,
+            Self::Unmatched => "unmatched",
+        }
+    }
+}
+
+impl Ord for ReportRoute {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for ReportRoute {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Serialize for ReportRoute {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 fn write_points(
     dataset: &AnalyticsEngineDataset,
     day: &str,
@@ -116,11 +181,12 @@ fn write_points(
     usage: Option<R2Usage>,
     previous_retained: Option<u64>,
     routes_complete: bool,
-    routes: &BTreeMap<&str, DailyActivity>,
+    routes: &BTreeMap<ReportRoute, DailyActivity>,
 ) -> Result<()> {
     let report = crate::random_id()?;
     let mut route_result = Ok(());
     for (&route, activity) in routes {
+        let route = route.as_str();
         let result = AnalyticsEngineDataPointBuilder::new()
             .indexes([route])
             .blobs([day, route, "route", &report, "v2"])
@@ -171,7 +237,6 @@ fn write_points(
     route_result.and(summary_result)
 }
 
-// Keep some connection slots free for the runtime.
 const CPU_QUERY_CONNECTIONS: usize = 4;
 
 struct Observability {
@@ -224,70 +289,8 @@ impl Observability {
         })
     }
 
-    async fn routes(&self) -> Option<BTreeMap<&'static str, DailyActivity>> {
-        let mut calculations = vec![json!({"operator": "count"})];
-        calculations.extend(COUNTERS.map(|field| calculation("sum", &format!("cost.{field}"))));
-        let activity = self.query(json!({
-            "filters": [
-                filter("$metadata.service", "string", "eq", &self.script),
-                {"key": "cost.upstream_calls", "type": "number", "operation": "exists"}
-            ],
-            "calculations": calculations,
-            "groupBys": [{"value": "route", "type": "string"}],
-            "limit": 50,
-        }));
-        let revalidations = self.query(json!({
-            "filters": [
-                filter("$metadata.service", "string", "eq", &self.script),
-                filter("event", "string", "eq", REVALIDATE_EVENT),
-                {"key": "route", "type": "string", "operation": "exists"}
-            ],
-            "calculations": [calculation("sum", "upstream_calls")],
-            "groupBys": [{"value": "route", "type": "string"}],
-            "limit": 50,
-        }));
-        let (activity, revalidations) = join(activity, revalidations).await;
-        let routes = activity_by_route(activity?, revalidations?)?;
-        Some(
-            stream::iter(routes)
-                .map(|(route, mut activity)| async move {
-                    activity.cpu = self.cpu(route).await.unwrap_or_default();
-                    (route, activity)
-                })
-                .buffer_unordered(CPU_QUERY_CONNECTIONS)
-                .collect::<Vec<_>>()
-                .await
-                .into_iter()
-                .collect(),
-        )
-    }
-
-    async fn cpu(&self, route: &str) -> Option<Cpu> {
-        let mut filters = vec![
-            filter("$metadata.service", "string", "eq", &self.script),
-            json!({"key": CPU, "type": "number", "operation": "exists"}),
-        ];
-        match route {
-            "scheduled" | "queue" => {
-                filters.push(filter("cloudflare.handler_type", "string", "eq", route));
-            }
-            "unmatched" | CREDENTIAL_REFRESH => return None,
-            route => {
-                filters.push(filter("url.path", "string", "regex", &path_pattern(route)));
-                for sibling in literal_siblings(route) {
-                    for path in [sibling.to_owned(), format!("{sibling}/")] {
-                        filters.push(filter("url.path", "string", "neq", &path));
-                    }
-                }
-            }
-        }
-        let rows = self
-            .query(json!({
-                "filters": filters,
-                "calculations": [calculation("median", CPU), calculation("p95", CPU)],
-            }))
-            .await?;
-        Cpu::from_calculations(&rows)
+    async fn routes(&self) -> Option<BTreeMap<ReportRoute, DailyActivity>> {
+        collect_routes(&self.script, |parameters| self.query(parameters)).await
     }
 
     async fn query(&self, parameters: Value) -> Option<Vec<Calculation>> {
@@ -322,16 +325,111 @@ impl Observability {
     }
 }
 
+async fn collect_routes<F, Fut>(
+    script: &str,
+    query: F,
+) -> Option<BTreeMap<ReportRoute, DailyActivity>>
+where
+    F: Fn(Value) -> Fut,
+    Fut: Future<Output = Option<Vec<Calculation>>>,
+{
+    let limit = ReportRoute::group_limit();
+    let mut calculations = vec![json!({"operator": "count"})];
+    calculations.extend(COUNTERS.map(|field| calculation("sum", &format!("cost.{field}"))));
+    let activity = query(json!({
+        "filters": [
+            filter("$metadata.service", "string", "eq", script),
+            {"key": "cost.upstream_calls", "type": "number", "operation": "exists"}
+        ],
+        "calculations": calculations,
+        "groupBys": [{"value": "route", "type": "string"}],
+        "limit": limit,
+    }));
+    let revalidations = query(json!({
+        "filters": [
+            filter("$metadata.service", "string", "eq", script),
+            filter("event", "string", "eq", REVALIDATE_EVENT),
+            {"key": "route", "type": "string", "operation": "exists"}
+        ],
+        "calculations": [calculation("sum", "upstream_calls")],
+        "groupBys": [{"value": "route", "type": "string"}],
+        "limit": limit,
+    }));
+    let (activity, revalidations) = join(activity, revalidations).await;
+    let routes = activity_by_route(activity?, revalidations?)?;
+    let query = &query;
+    Some(
+        stream::iter(routes)
+            .map(|(route, mut activity)| async move {
+                activity.cpu = match cpu_parameters(script, route) {
+                    Some(parameters) => query(parameters)
+                        .await
+                        .and_then(|rows| Cpu::from_calculations(&rows))
+                        .unwrap_or_default(),
+                    None => Cpu::default(),
+                };
+                (route, activity)
+            })
+            .buffer_unordered(CPU_QUERY_CONNECTIONS)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect(),
+    )
+}
+
+fn cpu_parameters(script: &str, route: ReportRoute) -> Option<Value> {
+    let mut filters = vec![
+        filter("$metadata.service", "string", "eq", script),
+        json!({"key": CPU, "type": "number", "operation": "exists"}),
+    ];
+    match route {
+        ReportRoute::Scheduled | ReportRoute::Queue => {
+            filters.push(filter(
+                "cloudflare.handler_type",
+                "string",
+                "eq",
+                route.as_str(),
+            ));
+        }
+        ReportRoute::Unmatched | ReportRoute::CredentialRefresh => return None,
+        ReportRoute::Http(path) => {
+            filters.push(filter("url.path", "string", "regex", &path_pattern(path)));
+            for sibling in literal_siblings(path) {
+                for excluded in [sibling.to_owned(), format!("{sibling}/")] {
+                    filters.push(filter("url.path", "string", "neq", &excluded));
+                }
+            }
+        }
+    }
+    Some(json!({
+        "filters": filters,
+        "calculations": [calculation("median", CPU), calculation("p95", CPU)],
+    }))
+}
+
+const REGEX_META: &str = r"\.+*?()|[]{}^$";
+
 fn path_pattern(route: &str) -> String {
-    let path = route
-        .replace('.', r"\.")
-        .replace(":id", "[^/]+")
-        .replace(":name", "[^/]+");
+    let mut path = String::with_capacity(route.len());
+    for (index, segment) in route.split('/').enumerate() {
+        if index > 0 {
+            path.push('/');
+        }
+        if segment.starts_with(':') {
+            path.push_str("[^/]+");
+        } else {
+            for ch in segment.chars() {
+                if REGEX_META.contains(ch) {
+                    path.push('\\');
+                }
+                path.push(ch);
+            }
+        }
+    }
     format!("^{path}/?$")
 }
 
-/// The fixed paths a route's pattern also matches, such as `/v1/keys/self` for `/v1/keys/:id`. They
-/// are routes of their own.
 fn literal_siblings(route: &str) -> impl Iterator<Item = &'static str> + '_ {
     Route::templates().iter().copied().filter(move |path| {
         !path.contains('{')
@@ -352,22 +450,10 @@ fn calculation(operator: &str, key: &str) -> Value {
     json!({"operator": operator, "key": key, "keyType": "number"})
 }
 
-fn canonical_route(route: &str) -> Option<&'static str> {
-    match route {
-        "scheduled" => Some("scheduled"),
-        "queue" => Some("queue"),
-        CREDENTIAL_REFRESH => Some(CREDENTIAL_REFRESH),
-        _ => {
-            let name = Route::from_path(route).name();
-            (name == route).then_some(name)
-        }
-    }
-}
-
 fn activity_by_route(
     calculations: Vec<Calculation>,
     revalidations: Vec<Calculation>,
-) -> Option<BTreeMap<&'static str, DailyActivity>> {
+) -> Option<BTreeMap<ReportRoute, DailyActivity>> {
     let mut routes: BTreeMap<_, DailyActivity> = BTreeMap::new();
     let mut completed_calculations = 0;
     for calc in calculations {
@@ -380,7 +466,7 @@ fn activity_by_route(
         }
         completed_calculations += 1;
         for data in calc.aggregates {
-            let route = canonical_route(data.group_key.as_deref()?)?;
+            let route = ReportRoute::parse(data.group_key.as_deref()?)?;
             let activity = routes.entry(route).or_default();
             let value = data.value?;
             match field {
@@ -402,7 +488,7 @@ fn activity_by_route(
         .into_iter()
         .find(|calc| calc.calculation == "sum(upstream_calls)")?;
     for data in background.aggregates {
-        let route = canonical_route(data.group_key.as_deref()?)?;
+        let route = ReportRoute::parse(data.group_key.as_deref()?)?;
         routes.entry(route).or_default().background_upstream_calls = data.value?;
     }
     for activity in routes.values_mut() {
@@ -415,7 +501,559 @@ fn activity_by_route(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::future::ready;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
     use super::*;
+    use crate::cost::Activity;
+
+    const SCRIPT: &str = "catalog-api";
+
+    struct SyntheticTelemetry {
+        records: Vec<Value>,
+        queries: RefCell<Vec<Value>>,
+    }
+
+    impl SyntheticTelemetry {
+        fn new() -> Self {
+            Self {
+                records: Vec::new(),
+                queries: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn push_request(&mut self, service: &str, path: &str, cpu_ms: f64) {
+            let route = Route::from_path(path).name();
+            self.records.push(json!({
+                "$metadata.service": service,
+                "route": route,
+                "cost": Activity::default().fields(),
+            }));
+            self.records.push(json!({
+                "$metadata.service": service,
+                "cloudflare.handler_type": "fetch",
+                "url.path": path,
+                "cpu_time_ms": cpu_ms,
+            }));
+        }
+
+        fn push_handler(&mut self, service: &str, handler: &str, cpu_ms: f64) {
+            self.records.push(json!({
+                "$metadata.service": service,
+                "event": "cost_activity",
+                "route": handler,
+                "cost": Activity::default().fields(),
+            }));
+            self.records.push(json!({
+                "$metadata.service": service,
+                "cloudflare.handler_type": handler,
+                "cpu_time_ms": cpu_ms,
+            }));
+        }
+
+        fn push_activity_only(&mut self, service: &str, route: &str, upstream_calls: u64) {
+            let mut cost = Activity::default().fields();
+            cost["upstream_calls"] = json!(upstream_calls);
+            self.records.push(json!({
+                "$metadata.service": service,
+                "event": "cost_activity",
+                "route": route,
+                "cost": cost,
+            }));
+        }
+
+        fn query(&self, parameters: Value) -> Option<Vec<Calculation>> {
+            self.queries.borrow_mut().push(parameters.clone());
+            let filters = compile_filters(parameters["filters"].as_array().unwrap());
+            let matching: Vec<&Value> = self
+                .records
+                .iter()
+                .filter(|record| filters.iter().all(|item| item.matches(record)))
+                .collect();
+            let group_key = parameters
+                .get("groupBys")
+                .and_then(Value::as_array)
+                .and_then(|groups| groups.first())
+                .map(|group| group["value"].as_str().unwrap());
+            let limit = parameters
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            let mut groups: BTreeMap<Option<String>, Vec<&Value>> = BTreeMap::new();
+            if let Some(field) = group_key {
+                for record in matching {
+                    if let Some(key) = field_value(record, field).and_then(Value::as_str) {
+                        groups.entry(Some(key.to_owned())).or_default().push(record);
+                    }
+                }
+                if let Some(limit) = limit {
+                    groups = groups.into_iter().take(limit).collect();
+                }
+            } else if !matching.is_empty() {
+                groups.insert(None, matching);
+            }
+            let calculations = parameters["calculations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|calc| evaluate_calculation(calc, &groups))
+                .collect();
+            Some(calculations)
+        }
+
+        fn cpu_queries(&self) -> Vec<(String, Vec<CompiledFilter>)> {
+            self.queries
+                .borrow()
+                .iter()
+                .filter(|params| params.get("groupBys").is_none())
+                .map(|params| {
+                    let filters = params["filters"].as_array().unwrap();
+                    let label = filters
+                        .iter()
+                        .find_map(
+                            |item| match (item["key"].as_str(), item["operation"].as_str()) {
+                                (Some("url.path"), Some("regex"))
+                                | (Some("cloudflare.handler_type"), Some("eq")) => {
+                                    item["value"].as_str().map(str::to_owned)
+                                }
+                                _ => None,
+                            },
+                        )
+                        .unwrap_or_else(|| panic!("CPU query missing route selector: {params}"));
+                    (label, compile_filters(filters))
+                })
+                .collect()
+        }
+
+        fn collect(&self) -> BTreeMap<ReportRoute, DailyActivity> {
+            let mut future = pin!(collect_routes(SCRIPT, |parameters| ready(
+                self.query(parameters)
+            )));
+            let mut cx = Context::from_waker(Waker::noop());
+            match future.as_mut().poll(&mut cx) {
+                Poll::Ready(Some(routes)) => routes,
+                Poll::Ready(None) => panic!("daily report collection returned None"),
+                Poll::Pending => panic!("offline daily report suspended"),
+            }
+        }
+    }
+
+    enum CompiledFilter {
+        StringExists(String),
+        NumberExists(String),
+        StringEq(String, String),
+        StringNeq(String, String),
+        StringRegex(String, jsonschema::Validator),
+    }
+
+    impl CompiledFilter {
+        fn matches(&self, record: &Value) -> bool {
+            match self {
+                Self::StringExists(key) => field_value(record, key).is_some_and(Value::is_string),
+                Self::NumberExists(key) => field_value(record, key).is_some_and(Value::is_number),
+                Self::StringEq(key, expected) => field_value(record, key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|actual| actual == expected),
+                Self::StringNeq(key, excluded) => field_value(record, key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|actual| actual != excluded),
+                Self::StringRegex(key, validator) => {
+                    field_value(record, key).is_some_and(|actual| validator.is_valid(actual))
+                }
+            }
+        }
+    }
+
+    fn compile_filters(filters: &[Value]) -> Vec<CompiledFilter> {
+        filters
+            .iter()
+            .map(|item| {
+                let key = item["key"].as_str().unwrap().to_owned();
+                let kind = item["type"].as_str().unwrap();
+                let op = item["operation"].as_str().unwrap();
+                match (kind, op) {
+                    ("string", "exists") => CompiledFilter::StringExists(key),
+                    ("number", "exists") => CompiledFilter::NumberExists(key),
+                    ("string", "eq") => {
+                        CompiledFilter::StringEq(key, item["value"].as_str().unwrap().to_owned())
+                    }
+                    ("string", "neq") => {
+                        CompiledFilter::StringNeq(key, item["value"].as_str().unwrap().to_owned())
+                    }
+                    ("string", "regex") => {
+                        let pattern = item["value"].as_str().unwrap();
+                        for unsupported in ["(?=", "(?!", "(?<=", "(?<!"] {
+                            assert!(
+                                !pattern.contains(unsupported),
+                                "CPU filter regex {pattern:?} uses {unsupported}, which Cloudflare RE2 rejects"
+                            );
+                        }
+                        let validator = jsonschema::options()
+                            .build(&json!({"type": "string", "pattern": pattern}))
+                            .unwrap_or_else(|error| {
+                                panic!("invalid CPU filter regex {pattern:?}: {error}")
+                            });
+                        CompiledFilter::StringRegex(key, validator)
+                    }
+                    _ => panic!("unsupported observability filter: {item}"),
+                }
+            })
+            .collect()
+    }
+
+    fn field_value<'a>(record: &'a Value, key: &str) -> Option<&'a Value> {
+        if let Some(direct) = record.get(key) {
+            return Some(direct);
+        }
+        let mut current = record;
+        for part in key.split('.') {
+            current = current.get(part)?;
+        }
+        Some(current)
+    }
+
+    fn evaluate_calculation(
+        calc: &Value,
+        groups: &BTreeMap<Option<String>, Vec<&Value>>,
+    ) -> Calculation {
+        let operator = calc["operator"].as_str().unwrap();
+        let key = calc.get("key").and_then(Value::as_str);
+        let name = match (operator, key) {
+            ("count", None) => "count".to_owned(),
+            (op, Some(key)) => format!("{op}({key})"),
+            _ => panic!("unsupported observability calculation: {calc}"),
+        };
+        let mut aggregates = Vec::new();
+        for (group_key, records) in groups {
+            let count = records.len() as u64;
+            let value = match operator {
+                "count" => Some(count as f64),
+                "sum" => {
+                    let key = key.unwrap();
+                    let sum: f64 = records
+                        .iter()
+                        .filter_map(|record| field_value(record, key).and_then(Value::as_f64))
+                        .sum();
+                    Some(sum)
+                }
+                "median" | "p95" => {
+                    let key = key.unwrap();
+                    let mut values: Vec<f64> = records
+                        .iter()
+                        .filter_map(|record| field_value(record, key).and_then(Value::as_f64))
+                        .collect();
+                    values.sort_by(f64::total_cmp);
+                    let rank = if operator == "median" { 0.50 } else { 0.95 };
+                    percentile(&values, rank)
+                }
+                _ => panic!("unsupported observability calculation: {calc}"),
+            };
+            aggregates.push(Aggregate {
+                group_key: group_key.clone(),
+                value,
+                count,
+            });
+        }
+        Calculation {
+            calculation: name,
+            aggregates,
+        }
+    }
+
+    fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
+        if sorted.is_empty() {
+            return None;
+        }
+        let index = ((sorted.len() as f64 * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        Some(sorted[index])
+    }
+
+    fn route(name: &str) -> ReportRoute {
+        ReportRoute::parse(name).unwrap_or_else(|| panic!("invalid route {name:?}"))
+    }
+
+    struct RouteCase {
+        route: &'static str,
+        requests: &'static [(&'static str, usize)],
+        cpu_ms: f64,
+    }
+
+    #[test]
+    fn daily_report_keeps_static_key_and_playlist_routes_out_of_parameterized_cpu_groups() {
+        let mut telemetry = SyntheticTelemetry::new();
+        let cases = [
+            RouteCase {
+                route: "/v1/keys/:id",
+                requests: &[
+                    ("/v1/keys/k01", 10),
+                    ("/v1/keys/self2", 1),
+                    ("/v1/keys/usage-1", 1),
+                    ("/v1/keys/rotate-key", 1),
+                    ("/v1/keys/k14/", 2),
+                ],
+                cpu_ms: 220.0,
+            },
+            RouteCase {
+                route: "/v1/keys/self",
+                requests: &[("/v1/keys/self", 2), ("/v1/keys/self/", 2)],
+                cpu_ms: 240.0,
+            },
+            RouteCase {
+                route: "/v1/keys/usage",
+                requests: &[("/v1/keys/usage", 2), ("/v1/keys/usage/", 2)],
+                cpu_ms: 250.0,
+            },
+            RouteCase {
+                route: "/v1/keys/rotate",
+                requests: &[("/v1/keys/rotate", 1), ("/v1/keys/rotate/", 1)],
+                cpu_ms: 210.0,
+            },
+            RouteCase {
+                route: "/v1/keys",
+                requests: &[("/v1/keys", 2), ("/v1/keys/", 2)],
+                cpu_ms: 200.0,
+            },
+            RouteCase {
+                route: "/v1/keys/callback/rotate",
+                requests: &[
+                    ("/v1/keys/callback/rotate", 1),
+                    ("/v1/keys/callback/rotate/", 1),
+                ],
+                cpu_ms: 230.0,
+            },
+            RouteCase {
+                route: "/v1/playlists/:id",
+                requests: &[
+                    ("/v1/playlists/42", 8),
+                    ("/v1/playlists/featured-2", 1),
+                    ("/v1/playlists/tags-2", 1),
+                    ("/v1/playlists/43/", 2),
+                ],
+                cpu_ms: 400.0,
+            },
+            RouteCase {
+                route: "/v1/playlists/featured",
+                requests: &[
+                    ("/v1/playlists/featured", 2),
+                    ("/v1/playlists/featured/", 2),
+                ],
+                cpu_ms: 380.0,
+            },
+            RouteCase {
+                route: "/v1/playlists/tags",
+                requests: &[("/v1/playlists/tags", 2), ("/v1/playlists/tags/", 2)],
+                cpu_ms: 390.0,
+            },
+            RouteCase {
+                route: "/v1/openapi.json",
+                requests: &[("/v1/openapi.json", 2), ("/v1/openapi.json/", 2)],
+                cpu_ms: 350.0,
+            },
+        ];
+
+        let mut expected_http_samples = 0u64;
+        for case in &cases {
+            for &(path, count) in case.requests {
+                assert_eq!(Route::from_path(path).name(), case.route, "{path}");
+                for _ in 0..count {
+                    telemetry.push_request(SCRIPT, path, case.cpu_ms);
+                    expected_http_samples += 1;
+                }
+            }
+        }
+        telemetry.push_request(SCRIPT, "/v1/openapiXjson", 999.0);
+        telemetry.push_request(SCRIPT, "/v1/keys/self/extra", 999.0);
+        telemetry.push_handler(SCRIPT, "scheduled", 12.0);
+        telemetry.push_handler(SCRIPT, "scheduled", 12.0);
+        telemetry.push_handler(SCRIPT, "queue", 85.0);
+        telemetry.push_handler(SCRIPT, "queue", 85.0);
+        telemetry.push_handler(SCRIPT, "queue", 85.0);
+        telemetry.push_activity_only(SCRIPT, CREDENTIAL_REFRESH, 2);
+        telemetry.push_request("other-worker", "/v1/keys/self", 9999.0);
+        telemetry.push_request("other-worker", "/v1/keys/k99", 9999.0);
+
+        let report = telemetry.collect();
+
+        let mut observed_http_samples = 0u64;
+        for case in &cases {
+            let activity = &report[&route(case.route)];
+            let expected: u64 = case.requests.iter().map(|&(_, count)| count as u64).sum();
+            assert_eq!(
+                activity.invocations, expected as f64,
+                "{} invocations",
+                case.route
+            );
+            assert_eq!(
+                activity.cpu.cpu_samples,
+                Some(expected),
+                "{} cpu_samples inflated or missing; fix CPU filters in workers/api/src/cost/report.rs",
+                case.route
+            );
+            assert_eq!(
+                activity.cpu.cpu_ms_p50,
+                Some(case.cpu_ms),
+                "{} p50",
+                case.route
+            );
+            assert_eq!(
+                activity.cpu.cpu_ms_p95,
+                Some(case.cpu_ms),
+                "{} p95",
+                case.route
+            );
+            observed_http_samples += activity.cpu.cpu_samples.unwrap();
+        }
+        assert_eq!(observed_http_samples, expected_http_samples);
+
+        assert_eq!(report[&ReportRoute::Scheduled].cpu.cpu_samples, Some(2));
+        assert_eq!(report[&ReportRoute::Scheduled].cpu.cpu_ms_p50, Some(12.0));
+        assert_eq!(report[&ReportRoute::Queue].cpu.cpu_samples, Some(3));
+        assert_eq!(report[&ReportRoute::Queue].cpu.cpu_ms_p50, Some(85.0));
+        assert_eq!(report[&ReportRoute::Unmatched].invocations, 2.0);
+        assert_eq!(report[&ReportRoute::Unmatched].cpu.cpu_samples, None);
+        assert_eq!(report[&ReportRoute::CredentialRefresh].invocations, 1.0);
+        assert_eq!(
+            report[&ReportRoute::CredentialRefresh].cpu.cpu_samples,
+            None
+        );
+
+        let serialized = serde_json::to_value(&report).unwrap();
+        assert_eq!(serialized["/v1/keys/:id"]["cpu_samples"], 15);
+        assert_eq!(serialized["/v1/keys/self"]["cpu_samples"], 4);
+        assert_eq!(serialized["/v1/keys/usage"]["cpu_samples"], 4);
+        assert_eq!(serialized["/v1/keys/rotate"]["cpu_samples"], 2);
+        assert_eq!(serialized["/v1/playlists/:id"]["cpu_samples"], 12);
+        assert_eq!(serialized["/v1/playlists/featured"]["cpu_samples"], 4);
+        assert_eq!(serialized["/v1/playlists/tags"]["cpu_samples"], 4);
+        assert_eq!(serialized["/v1/openapi.json"]["cpu_samples"], 4);
+    }
+
+    #[test]
+    fn every_route_template_attributes_each_request_to_one_cpu_group() {
+        let mut telemetry = SyntheticTelemetry::new();
+        let mut expected_routes = Vec::new();
+        for (index, &template) in Route::templates().iter().enumerate() {
+            let path = template
+                .replace("{id}", "example-id")
+                .replace("{name}", "file.flac");
+            let route_name = Route::from_path(&path).name();
+            let parsed = ReportRoute::parse(route_name).unwrap_or_else(|| {
+                panic!("template {template} produced non-canonical route {route_name}")
+            });
+            let cpu_ms = (index as f64 + 1.0) * 10.0;
+            telemetry.push_request(SCRIPT, &path, cpu_ms);
+            telemetry.push_request(SCRIPT, &format!("{path}/"), cpu_ms);
+            expected_routes.push((parsed, path, cpu_ms));
+        }
+        telemetry.push_handler(SCRIPT, "scheduled", 901.0);
+        telemetry.push_handler(SCRIPT, "queue", 902.0);
+        telemetry.push_request(SCRIPT, "/v1/openapiXjson", 999.0);
+        telemetry.push_activity_only(SCRIPT, CREDENTIAL_REFRESH, 1);
+
+        let report = telemetry.collect();
+        assert_eq!(
+            report.len(),
+            ReportRoute::group_limit(),
+            "daily report dropped groups; check ReportRoute::group_limit in workers/api/src/cost/report.rs"
+        );
+        let cpu_queries = telemetry.cpu_queries();
+        assert_eq!(
+            cpu_queries.len(),
+            expected_routes.len() + 2,
+            "daily report must emit one CPU query per HTTP route plus scheduled and queue"
+        );
+
+        for (parsed, path, cpu_ms) in &expected_routes {
+            let activity = &report[parsed];
+            assert_eq!(
+                activity.cpu.cpu_samples,
+                Some(2),
+                "{} must attribute bare and trailing-slash requests once each",
+                parsed.as_str()
+            );
+            assert_eq!(activity.cpu.cpu_ms_p50, Some(*cpu_ms), "{path}");
+            assert_eq!(activity.cpu.cpu_ms_p95, Some(*cpu_ms), "{path}");
+        }
+
+        let matched_labels = |record: &Value| -> Vec<&str> {
+            cpu_queries
+                .iter()
+                .filter(|(_, filters)| filters.iter().all(|item| item.matches(record)))
+                .map(|(label, _)| label.as_str())
+                .collect()
+        };
+
+        for (parsed, path, _) in &expected_routes {
+            for variant in [path.as_str(), &format!("{path}/")] {
+                let record = json!({
+                    "$metadata.service": SCRIPT,
+                    "cloudflare.handler_type": "fetch",
+                    "url.path": variant,
+                    "cpu_time_ms": 1.0,
+                });
+                let matched = matched_labels(&record);
+                assert_eq!(
+                    matched.len(),
+                    1,
+                    "path {variant:?} ({}) matched {matched:?} instead of one CPU query; update CPU filters in workers/api/src/cost/report.rs",
+                    parsed.as_str()
+                );
+            }
+        }
+
+        for unmatched in [
+            "/",
+            "/v1/openapiXjson",
+            "/v1/unknown",
+            "/v1/keys/self/extra",
+            "/v1/keys/self//",
+            "/v1/playlists/featured/extra",
+        ] {
+            let record = json!({
+                "$metadata.service": SCRIPT,
+                "cloudflare.handler_type": "fetch",
+                "url.path": unmatched,
+                "cpu_time_ms": 1.0,
+            });
+            let matched = matched_labels(&record);
+            assert!(
+                matched.is_empty(),
+                "unmatched path {unmatched:?} matched CPU queries {matched:?}; fix CPU filters in workers/api/src/cost/report.rs"
+            );
+        }
+
+        for handler in ["scheduled", "queue"] {
+            let record = json!({
+                "$metadata.service": SCRIPT,
+                "cloudflare.handler_type": handler,
+                "cpu_time_ms": 1.0,
+            });
+            assert_eq!(matched_labels(&record), vec![handler]);
+        }
+    }
+
+    #[test]
+    fn cpu_filters_match_generic_params_and_escape_regex_metacharacters() {
+        let params =
+            cpu_parameters(SCRIPT, ReportRoute::Http("/v1/items/:slug/v1+2.json")).unwrap();
+        let filters = compile_filters(params["filters"].as_array().unwrap());
+        let matches = |path: &str| {
+            let record = json!({
+                "$metadata.service": SCRIPT,
+                "url.path": path,
+                "cpu_time_ms": 1.0,
+            });
+            filters.iter().all(|item| item.matches(&record))
+        };
+        assert!(matches("/v1/items/abc/v1+2.json"));
+        assert!(matches("/v1/items/abc/v1+2.json/"));
+        assert!(!matches("/v1/items/abc/v112.json"));
+        assert!(!matches("/v1/items/abc/v1+2Xjson"));
+    }
 
     #[test]
     fn activity_separates_revalidations_from_invocations_and_cache_lookups() {
@@ -448,49 +1086,31 @@ mod tests {
         ]))
         .unwrap();
         let activity = activity_by_route(rows, revalidations).unwrap();
-        let tracks = &activity["/v1/tracks/:id"];
+        let tracks = &activity[&route("/v1/tracks/:id")];
         assert_eq!(tracks.invocations, 8.0);
         assert_eq!(tracks.upstream_calls, 3.0);
         assert_eq!(tracks.background_upstream_calls, 5.0);
         assert_eq!(tracks.cache_lookups, 4.0);
         assert_eq!(tracks.cache_hits, 3.0);
         assert_eq!(tracks.cache_hit_ratio, Some(0.75));
-        let albums = &activity["/v1/albums/:id"];
+        let albums = &activity[&route("/v1/albums/:id")];
         assert_eq!(albums.background_upstream_calls, 2.0);
         assert_eq!(albums.invocations, 0.0);
         assert_eq!(albums.cache_hit_ratio, None);
-        assert_eq!(activity["queue"].background_upstream_calls, 0.0);
-        assert_eq!(activity["queue"].cache_hit_ratio, None);
-        assert_eq!(activity[CREDENTIAL_REFRESH].upstream_calls, 2.0);
+        assert_eq!(activity[&ReportRoute::Queue].background_upstream_calls, 0.0);
+        assert_eq!(activity[&ReportRoute::Queue].cache_hit_ratio, None);
+        assert_eq!(
+            activity[&ReportRoute::CredentialRefresh].upstream_calls,
+            2.0
+        );
     }
 
     #[test]
     fn canonical_routes_exclude_raw_paths() {
         assert_eq!(
-            canonical_route("/v1/jobs/private-id/files/private-name"),
+            ReportRoute::parse("/v1/jobs/private-id/files/private-name"),
             None
         );
-    }
-
-    #[test]
-    fn a_parameterized_route_leaves_out_the_fixed_routes_its_pattern_matches() {
-        let siblings = |route| literal_siblings(route).collect::<Vec<_>>();
-        assert_eq!(
-            siblings("/v1/keys/:id"),
-            ["/v1/keys/self", "/v1/keys/usage", "/v1/keys/rotate"]
-        );
-        assert_eq!(
-            siblings("/v1/playlists/:id"),
-            ["/v1/playlists/featured", "/v1/playlists/tags"]
-        );
-        for route in ["/v1/keys/self", "/v1/jobs/:id", "/v1/jobs/:id/files"] {
-            assert!(siblings(route).is_empty(), "{route}");
-        }
-        assert_eq!(
-            path_pattern("/v1/jobs/:id/files/:name"),
-            "^/v1/jobs/[^/]+/files/[^/]+/?$"
-        );
-        assert_eq!(path_pattern("/v1/openapi.json"), r"^/v1/openapi\.json/?$");
     }
 
     #[test]

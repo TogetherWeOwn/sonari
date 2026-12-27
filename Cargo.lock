@@ -115,6 +115,7 @@ dependencies = [
  "base64",
  "catalog-core",
  "chrono",
+ "futures-channel",
  "futures-util",
  "httpdate",
  "jsonschema",
