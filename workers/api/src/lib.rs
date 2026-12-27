@@ -24,6 +24,7 @@ use std::fmt::Write as _;
 
 use catalog_core::jobs::{valid_job_id, Policies};
 use catalog_core::{catalog::Resource, resolve::Kind, session::SessionError};
+use futures_channel::oneshot;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -224,6 +225,14 @@ async fn handle(
         return health(env, log.version.as_deref());
     }
 
+    // These save a job before they queue its work, so they also finish when the caller hangs up.
+    let (_unfinished, finished) = oneshot::channel::<()>();
+    if matches!(route, Route::Jobs | Route::JobRetry(_)) {
+        ctx.wait_until(async move {
+            let _ = finished.await;
+        });
+    }
+
     if let Some(caller) = &caller {
         match route {
             Route::Canary => return canary::prepare(env).await,
@@ -269,11 +278,11 @@ async fn handle(
         return match_batch::respond(req, env, ctx, &url, &caller.hash, log).await;
     }
     if let Route::TrackDownload(id) = route {
-        let slot = jobs::TransferSlot::acquire(env).await?;
+        let slot = jobs::TransferSlot::acquire(req, env, ctx).await?;
         return download::route(env, id, &url, log, slot).await;
     }
     if let Route::TrackFile(id) = route {
-        let slot = jobs::TransferSlot::acquire(env).await?;
+        let slot = jobs::TransferSlot::acquire(req, env, ctx).await?;
         let started = now_ms();
         let result = track_file::route(env, id, &url, &log.request_id, &slot).await;
         log.upstream_ms = now_ms().saturating_sub(started);

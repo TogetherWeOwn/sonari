@@ -2,6 +2,8 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use super::Job;
+
 pub const PIECE_BYTES: u64 = 1024 * 1024;
 const _: () = assert!((super::PART_BYTES as u64).is_multiple_of(PIECE_BYTES));
 pub const LIVE_STALL_MS: u64 = 25_000;
@@ -34,15 +36,20 @@ impl Manifest {
     }
 }
 
-pub fn live_prefix(job: &str, track: usize) -> String {
-    format!("tmp/live/{job}/{track}")
+/// Each retry has its own pieces. It can copy stored audio instead of writing any, and those of the
+/// run before it would then look like its own.
+fn live_prefix(job: &Job, track: usize) -> String {
+    match job.retry_started_at {
+        None => format!("tmp/live/{}/{track}", job.id),
+        Some(run) => format!("tmp/live/{}/{run}/{track}", job.id),
+    }
 }
 
-pub fn manifest_key(job: &str, track: usize) -> String {
+pub fn manifest_key(job: &Job, track: usize) -> String {
     format!("{}/manifest", live_prefix(job, track))
 }
 
-pub fn piece_key(job: &str, track: usize, index: u64) -> String {
+pub fn piece_key(job: &Job, track: usize, index: u64) -> String {
     format!("{}/{index:06}", live_prefix(job, track))
 }
 
