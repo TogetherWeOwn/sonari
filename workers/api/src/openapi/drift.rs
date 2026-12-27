@@ -1,4 +1,4 @@
-use catalog_core::catalog::matching::{rank, Identity, Match, Preferences};
+use catalog_core::catalog::matching::{rank, Identity, Match, Preferences, Upc};
 use catalog_core::catalog::Resource;
 use catalog_core::jobs::{
     plan, CallbackState, CreateRequest, Job, JobKind, JobStatus, Meta, SourceVersion, StoredFile,
@@ -176,9 +176,10 @@ fn match_and_batch_match_results_match_the_spec() {
     assert_response("get", "/v1/match", 200, &tracks);
 
     let mut release = normalize(Resource::Match(Match::Album), ALBUM);
+    let code = Upc::parse("0035100000000").unwrap();
     rank(
         release["items"].as_array_mut().unwrap(),
-        Identity::Upc,
+        Identity::Upc(&code),
         Preferences::default(),
     );
     assert_eq!(release["items"].as_array().unwrap().len(), 2);
