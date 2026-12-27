@@ -4,18 +4,19 @@ use catalog_core::jobs::{
     manifest_key, piece_key, piece_spans, Job, JobKind, Manifest, PartBuffer, PieceSpan, R2Usage,
     TaskState, LIVE_STALL_MS, PIECE_BYTES,
 };
+use futures_channel::oneshot;
 use futures_util::future::{select, Either, FutureExt, LocalBoxFuture};
 use futures_util::stream::{self, FuturesOrdered, StreamExt};
 use serde_json::json;
 use worker::{
-    console_log, worker_sys, Bucket, Context, Delay, Env, FixedLengthStream, Range, Request,
-    Response,
+    console_log, worker_sys, AbortSignal, Bucket, Context, Delay, Env, FixedLengthStream, Range,
+    Request, Response,
 };
 
 use super::file_range::FileRange;
 use super::ledger::{self, Command};
 use super::source::{Chunks, SourceError};
-use super::{read, record_usage, serve_job_file};
+use super::{read, serve_job_file};
 use crate::{now_ms, ApiError, Caller};
 
 const POLL_MS: u64 = 200;
@@ -217,10 +218,34 @@ struct Reader {
     job: Job,
     key_sha256: String,
     usage: R2Usage,
+    ended: Option<oneshot::Sender<R2Usage>>,
+    hung_up: AbortSignal,
     checked_at: u64,
 }
 
+// A listener can hang up at any await, so only a drop sees every end.
+impl Drop for Reader {
+    fn drop(&mut self) {
+        if let Some(ended) = self.ended.take() {
+            let _ = ended.send(self.usage);
+        }
+    }
+}
+
 impl Reader {
+    /// The task that counts the reads keeps the request alive after a listener hangs up, so a wait
+    /// has to notice that itself. The signal needs the `enable_request_signal` flag.
+    async fn wait(&mut self) -> Result<(), ApiError> {
+        Delay::from(Duration::from_millis(POLL_MS)).await;
+        if self.hung_up.aborted() {
+            return Err(ApiError::LIVE_FAILED);
+        }
+        if now_ms().saturating_sub(self.checked_at) >= JOB_CHECK_MS {
+            self.refresh().await?;
+        }
+        Ok(())
+    }
+
     async fn refresh(&mut self) -> Result<(), ApiError> {
         let job: Option<Job> = ledger::call(
             &self.env,
@@ -267,10 +292,7 @@ impl Reader {
             if now_ms().saturating_sub(started) >= LIVE_STALL_MS {
                 return Err(stalled());
             }
-            Delay::from(Duration::from_millis(POLL_MS)).await;
-            if now_ms().saturating_sub(self.checked_at) >= JOB_CHECK_MS {
-                self.refresh().await?;
-            }
+            self.wait().await?;
         }
     }
 
@@ -304,10 +326,7 @@ impl Reader {
             if now_ms().saturating_sub(*since) >= LIVE_STALL_MS {
                 return Err(stalled());
             }
-            Delay::from(Duration::from_millis(POLL_MS)).await;
-            if now_ms().saturating_sub(self.checked_at) >= JOB_CHECK_MS {
-                self.refresh().await?;
-            }
+            self.wait().await?;
         }
     }
 }
@@ -337,12 +356,14 @@ pub(crate) async fn serve(
         job,
         key_sha256: caller.key_sha256(),
         usage: R2Usage::default(),
+        ended: Some(count_when_ended(env, ctx)),
+        hung_up: req.signal(),
         checked_at: now_ms(),
     };
     let manifest = match reader.wait_for_manifest().await {
         Ok(Some(manifest)) => manifest,
         Ok(None) => {
-            record(env, ctx, &mut reader.usage);
+            crate::cost::r2(reader.usage);
             let name = reader.job.tracks[0]
                 .file
                 .as_ref()
@@ -351,7 +372,7 @@ pub(crate) async fn serve(
             return serve_job_file(req, env, ctx, &reader.job, &name).await;
         }
         Err(error) => {
-            record(env, ctx, &mut reader.usage);
+            crate::cost::r2(reader.usage);
             return Err(error);
         }
     };
@@ -367,7 +388,7 @@ pub(crate) async fn serve(
     let bytes = match range.map_or(Ok(0..size), |range| range.resolve(size)) {
         Ok(bytes) => bytes,
         Err(()) => {
-            record(env, ctx, &mut reader.usage);
+            crate::cost::r2(reader.usage);
             return Err(ApiError::range_not_satisfiable(
                 size,
                 format!("\"{}\"", reader.job.id),
@@ -388,11 +409,11 @@ pub(crate) async fn serve(
     let first = match first {
         Ok(first) => first,
         Err(error) => {
-            record(env, ctx, &mut reader.usage);
+            crate::cost::r2(reader.usage);
             return Err(error);
         }
     };
-    record(env, ctx, &mut reader.usage);
+    crate::cost::r2(reader.usage);
     let length = bytes.end - bytes.start;
     let body = stream::unfold(
         Some((reader, spans, Some(first), since)),
@@ -402,16 +423,12 @@ pub(crate) async fn serve(
                 Some(first) => Ok(first),
                 None => match spans.next() {
                     Some(span) => reader.piece(&span, &mut since).await,
-                    None => {
-                        flush(&mut reader).await;
-                        return None;
-                    }
+                    None => return None,
                 },
             };
             match next {
                 Ok(piece) => Some((Ok(piece), Some((reader, spans, None, since)))),
                 Err(error) => {
-                    flush(&mut reader).await;
                     let error = worker::Error::RustError(error.code().to_owned());
                     Some((Err(error), None))
                 }
@@ -438,20 +455,17 @@ pub(crate) async fn serve(
     Ok(response)
 }
 
-fn record(env: &Env, ctx: &Context, usage: &mut R2Usage) {
-    let usage = std::mem::take(usage);
-    crate::cost::r2(usage);
-    record_usage(env, ctx, usage);
-}
-
-async fn flush(reader: &mut Reader) {
-    let usage = std::mem::take(&mut reader.usage);
-    let _: Result<serde_json::Value, _> = ledger::call(
-        &reader.env,
-        &Command::Usage {
+/// Adds a reader's R2 usage to the bucket totals once, however its request ends.
+fn count_when_ended(env: &Env, ctx: &Context) -> oneshot::Sender<R2Usage> {
+    let (ended, usage) = oneshot::channel();
+    let env = env.clone();
+    ctx.wait_until(async move {
+        let Ok(usage) = usage.await else { return };
+        let command = Command::Usage {
             usage,
             key_traffic: None,
-        },
-    )
-    .await;
+        };
+        let _: Result<serde_json::Value, _> = ledger::call(&env, &command).await;
+    });
+    ended
 }
