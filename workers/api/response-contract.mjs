@@ -43,9 +43,16 @@ const entry = `
 import { WorkerEntrypoint } from "cloudflare:workers";
 import * as compiled from "./index.js";
 
-const lab = { offset: 0, speed: 20, faults: [], env: {}, limiter: "open" };
+const lab = { offset: 0, speed: 20, faults: [], env: {}, limiter: "open", reads: 0, late: null };
 const fail = (name) => {
   if (lab.faults.includes(name)) throw new Error("fixture fault: " + name);
+};
+let leaveAt = null;
+/** Gives a caller who leaves at this stage the time to hang up. */
+const pass = async (stage) => {
+  if (leaveAt !== stage) return;
+  leaveAt = null;
+  await new Promise((done) => wait(done, 5));
 };
 const { Date: RealDate, setTimeout: wait } = globalThis;
 globalThis.Date = class extends RealDate {
@@ -58,7 +65,7 @@ globalThis.setTimeout = (run, ms = 0, ...args) => wait(() => {
 }, ms / lab.speed);
 const { set } = Headers.prototype;
 Headers.prototype.set = function (...args) {
-  const at = lab.faults.indexOf("headers");
+  const at = lab.faults.findIndex((fault) => fault === "headers" || fault === "headers " + args[0]);
   if (at >= 0) { lab.faults.splice(at, 1); throw new TypeError("fixture fault: headers"); }
   return set.apply(this, args);
 };
@@ -68,8 +75,11 @@ AbortSignal.timeout = (ms) => timeout(lab.faults.includes("deadline") ? ms / lab
 const { fetch } = globalThis;
 globalThis.fetch = async (...args) => {
   const response = await fetch(...args);
+  if (response.headers.get("Content-Type")?.startsWith("audio/")) await pass("audio");
   if (response.headers.has("x-fixture-drop")) throw new TypeError("Network connection lost.");
-  return response;
+  const length = response.headers.get("x-fixture-length");
+  if (!length) return response;
+  return new Response(response.body, { headers: { ...Object.fromEntries(response.headers), "Content-Length": length } });
 };
 
 const over = (target, methods) => new Proxy(target, {
@@ -84,6 +94,7 @@ const guarded = (binding, name) => new Proxy(binding, {
     const value = Reflect.get(object, method, object);
     if (typeof value !== "function" || method === "constructor") return value;
     return (...args) => {
+      if (name === "DOWNLOADS" && (method === "get" || method === "head")) lab.reads += 1;
       fail(name + "." + method);
       if (name === "REQUEST_LIMIT" && lab.limiter !== "real") {
         return Promise.resolve({ success: lab.limiter === "open" });
@@ -113,8 +124,14 @@ export class JobLedger {
   }
   async fetch(request) {
     const { pathname } = new URL(request.url);
-    fail(pathname === "/command" ? (await request.clone().json()).op : pathname);
-    return this.inner.fetch(request);
+    const op = pathname === "/command" ? (await request.clone().json()).op : pathname;
+    fail(op);
+    const reply = await this.inner.fetch(request);
+    if (lab.late === op) {
+      lab.late = null;
+      await new Promise((done) => wait(done, 100));
+    }
+    return reply;
   }
   alarm(...args) { return this.inner.alarm(...args); }
 }
@@ -124,15 +141,65 @@ export default class extends WorkerEntrypoint {
     super(ctx, bindings);
     this.inner = new compiled.default(ctx, env(bindings));
   }
-  fetch(request) {
+  async fetch(request) {
     const control = JSON.parse(request.headers.get("x-lab") ?? "null");
+    if (control?.leave) return this.leave(request, control.leave);
+    if (control?.reads) return this.reads();
+    if (control?.hangUp !== undefined) return this.hangUp(request, control.hangUp, control.late);
     if (control) {
-      Object.assign(lab, { faults: [], env: {}, limiter: "open" }, control.set);
+      Object.assign(lab, { faults: [], env: {}, limiter: "open", speed: 20 }, control.set);
       lab.offset += control.advance ?? 0;
     }
-    return this.inner.fetch(request);
+    const response = await this.inner.fetch(request);
+    await pass("reply");
+    return response;
   }
   queue(batch) { return this.inner.queue(batch); }
+  /** Hangs up as the "audio" arrives, or when the "reply" is built and not yet sent. Waits are real. */
+  async leave(request, stage) {
+    const headers = new Headers(request.headers);
+    headers.set("x-lab", JSON.stringify({ set: { speed: 1 } }));
+    const line = new AbortController();
+    leaveAt = stage;
+    const call = this.ctx.exports.default.fetch(request.url, { headers, signal: line.signal });
+    while (leaveAt) await new Promise((done) => wait(done, 1));
+    line.abort();
+    return Response.json({ replied: await call.then(() => true, () => false) });
+  }
+  /** R2 reads the bucket received, and R2 reads in the ledger's totals. */
+  async reads() {
+    const ledger = this.env.JOB_LEDGER.get(this.env.JOB_LEDGER.idFromName("ledger"));
+    let counted = 0;
+    // The clock can pass midnight during a run.
+    for (const ago of [0, 86_400_000]) {
+      const day = new Date(Date.now() - ago).toISOString().slice(0, 10);
+      const body = JSON.stringify({ op: "report", day });
+      const reply = await ledger.fetch("https://ledger.internal/command", { method: "POST", body });
+      counted += (await reply.json()).class_b;
+    }
+    return Response.json({ received: lab.reads, counted });
+  }
+  /**
+   * Hears length bytes of a reply that then waits, and hangs up. The simulator's HTTP server notices
+   * a closed connection only when it writes. A Worker that calls itself is told at once. With late,
+   * it hangs up once the ledger has run that command and before the Worker hears so.
+   */
+  async hangUp(request, length, late) {
+    const headers = new Headers(request.headers);
+    headers.set("x-lab", "{}");
+    const line = new AbortController();
+    const { method } = request;
+    const body = method === "POST" ? await request.text() : undefined;
+    lab.late = late;
+    const call = this.ctx.exports.default.fetch(request.url, { method, body, headers, signal: line.signal });
+    if (length > 0) {
+      const reader = (await call).body.getReader();
+      for (let heard = 0; heard < length;) heard += (await reader.read()).value.length;
+    }
+    do await new Promise((done) => wait(done, late ? 5 : 100)); while (late && lab.late);
+    line.abort();
+    return Response.json({ replied: await call.then(() => true, () => false) });
+  }
 }
 `;
 
@@ -292,12 +359,16 @@ class Upstream {
   strangers = [];
   calls = 0;
   gate = null;
+  /** Zero bytes added to the end of each audio file. */
+  padding = 0;
+  /** Bytes after which each audio file breaks off, or null to send all of it. */
+  cut = null;
 
-  /** Holds audio bodies open after their first byte until `release` is called. */
-  hold() {
+  /** Holds audio bodies open after their first `sent` bytes until `release` is called. */
+  hold(sent = 1) {
     const reached = Promise.withResolvers();
     const released = Promise.withResolvers();
-    this.gate = { reached: reached.resolve, released: released.promise };
+    this.gate = { sent, reached: reached.resolve, released: released.promise };
     return { reached: reached.promise, release: () => { this.gate = null; released.resolve(); } };
   }
 
@@ -340,16 +411,21 @@ class Upstream {
 
   audio(url) {
     const type = url.pathname.endsWith(".mp3") ? "audio/mpeg" : "audio/flac";
-    const bytes = audio[type];
+    const bytes = Buffer.concat([audio[type], Buffer.alloc(this.padding)]);
     const headers = { "Content-Type": type, "Content-Length": String(bytes.length) };
+    if (this.cut !== null) {
+      return new Response(bytes.subarray(0, this.cut), {
+        headers: { "Content-Type": type, "x-fixture-length": String(bytes.length) },
+      });
+    }
     if (!this.gate) return new Response(bytes, { headers });
-    const { reached, released } = this.gate;
+    const { sent, reached, released } = this.gate;
     reached();
     return new Response(new ReadableStream({
       async start(controller) {
-        controller.enqueue(bytes.subarray(0, 1));
+        controller.enqueue(bytes.subarray(0, sent));
         await released;
-        controller.enqueue(bytes.subarray(1));
+        controller.enqueue(bytes.subarray(sent));
         controller.close();
       },
     }), { headers });
@@ -533,6 +609,27 @@ class Rig {
       await delay(10);
     }
     throw new Error(`job ${id} did not settle`);
+  }
+
+  /** Waits until R2 reads stop. Returns those the bucket received and those in the ledger's totals. */
+  async readsStopped(after) {
+    const init = { headers: { "x-lab": '{"reads":true}' } };
+    const read = async () => (await this.runtime.dispatchFetch(ORIGIN, init)).json();
+    let last = await read();
+    // A route that waits for a part asks again every 10 ms here.
+    for (let quiet = 0, i = 0; quiet < 4; i += 1) {
+      assert.ok(i < 12, `R2 reads continue after ${after}`);
+      await delay(50);
+      const now = await read();
+      quiet = now.received === last.received && now.counted === last.counted ? quiet + 1 : 0;
+      last = now;
+    }
+    return last;
+  }
+
+  async readsCounted(after) {
+    const { received, counted } = await this.readsStopped(after);
+    assert.equal(counted, received, `R2 reads counted after ${after}`);
   }
 
   stop() {
@@ -831,6 +928,30 @@ async function trackFiles(rig) {
   await rig.send(download, "transfers_busy", { params });
   release();
   await held;
+
+  // The slot is free again as soon as a caller hangs up. Its lease alone would hold it for 20 minutes.
+  const hangUp = async (id, control) => {
+    const response = await rig.runtime.dispatchFetch(ORIGIN + operationIds.get(id).path.replace("{id}", "21"), {
+      headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify(control) },
+    });
+    assert.deepEqual(await response.json(), { replied: control.hangUp > 0 });
+    rig.upstream.standing = [];
+    rig.upstream.gate = null;
+    const { status } = await rig.send(download, 200, { params });
+    assert.equal(status, 200, `a download after ${JSON.stringify(control)} on ${id}`);
+  };
+  for (const id of [link, download]) {
+    rig.upstream.standing = [[/getFileUrl/, "hang"]];
+    await hangUp(id, { hangUp: 0 });
+    await hangUp(id, { leave: "reply" });
+  }
+  await hangUp(download, { leave: "audio" });
+  // A reply that fails after the audio is ready frees it too.
+  await rig.send(download, "internal_error", { params, set: { faults: ["headers X-Format-Id"] } });
+  await rig.send(download, 200, { params });
+  rig.upstream.padding = 8 * MIB;
+  rig.upstream.hold(2 * MIB);
+  await hangUp(download, { hangUp: MIB });
 }
 
 async function batches(rig) {
@@ -916,6 +1037,37 @@ async function jobRequests(rig) {
   for (const name of ["a,b", "x".repeat(129), "a b"]) {
     await make("invalid_job_idempotency_key", one, named(name));
   }
+  await abandonedRequests(rig);
+}
+
+/** The caller hangs up while the ledger's answer to `late` is on its way. */
+async function abandonedRequests(rig) {
+  const create = "POST /v1/jobs";
+  const hangUp = async (path, late, body) => {
+    const response = await rig.runtime.dispatchFetch(ORIGIN + path, {
+      method: "POST", body: JSON.stringify(body),
+      headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify({ hangUp: 0, late }) },
+    });
+    assert.deepEqual(await response.json(), { replied: false });
+  };
+  const track = (id) => ({ type: "track", id });
+  // Before the job is saved, nothing starts.
+  await hangUp("/v1/jobs", "upstream_pace", track("410"));
+  await delay(500);
+  const { json } = await rig.send("GET /v1/jobs", 200, { query: { limit: "100" } });
+  assert.ok(json.items.every((job) => job.catalog_id !== "410"), "a job for a caller that hung up first");
+  // Once it is saved its work starts, and the same request finds it running.
+  for (const body of [track("411"), { ...track("412"), priority: "live" }]) {
+    await hangUp("/v1/jobs", "create", body);
+    const again = await rig.send(create, 202, { body, advance: 30_000 });
+    assert.equal((await rig.settled(again.json.id)).status, "done");
+  }
+  rig.upstream.standing = [[/getFileUrl/, { status: 404 }]];
+  const failed = await rig.job(track("413"));
+  assert.equal((await rig.settled(failed)).status, "failed");
+  rig.upstream.standing = [];
+  await hangUp(`/v1/jobs/${failed}/retry`, "retry");
+  assert.equal((await rig.settled(failed)).status, "done");
 }
 
 async function playlistJobs(rig) {
@@ -1073,6 +1225,107 @@ async function liveJobs(rig) {
   release();
 }
 
+const MIB = 1024 * 1024;
+const LIVE = "GET /v1/jobs/{id}/live";
+/** Plays a live stream and hangs up after `length` bytes. */
+async function listen(rig, id, length, control = {}) {
+  const response = await rig.runtime.dispatchFetch(`${ORIGIN}/v1/jobs/${id}/live`, {
+    headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify(control) },
+  });
+  assert.equal(response.status, 200);
+  const chunks = [];
+  let heard = 0;
+  for await (const chunk of response.body) {
+    chunks.push(chunk);
+    heard += chunk.length;
+    if (heard >= length) break;
+  }
+  return Buffer.concat(chunks);
+}
+
+async function liveReads(rig) {
+  rig.upstream.padding = 8 * MIB;
+  const id = await rig.job({ type: "track", id: "830", priority: "live" });
+  await rig.settled(id);
+  const params = { id };
+  const { bytes } = await rig.send(LIVE, 200, { params });
+  await rig.readsCounted("a full stream");
+  await rig.send(LIVE, 206, { params, headers: { Range: `bytes=${MIB - 5}-${3 * MIB}` } });
+  await rig.readsCounted("a partial stream");
+  await listen(rig, id, bytes.length);
+  await rig.readsCounted("a hang-up on the last byte");
+  const heard = await listen(rig, id, 2 * MIB);
+  await rig.readsCounted("a hang-up after 2 MiB");
+  const rest = await rig.send(LIVE, 206, { params, headers: { Range: `bytes=${heard.length}-` } });
+  assert.ok(Buffer.concat([heard, rest.bytes]).equals(bytes), "the retried stream has other bytes");
+  await rig.readsCounted("a retried stream");
+  await rig.send(LIVE, "storage_unavailable", { params, set: { faults: ["DOWNLOADS.get"] } });
+  await rig.readsCounted("a failed read");
+
+  // The first run breaks off after two parts. Another job then stores the track, and a retry copies it.
+  rig.upstream.cut = 2 * MIB;
+  const one = { type: "track", id: "831" };
+  const broken = await rig.job({ ...one, priority: "live", max_retries: 0 });
+  assert.equal((await rig.settled(broken)).status, "failed");
+  rig.upstream.cut = null;
+  await rig.settled(await rig.job(one));
+  await rig.send("POST /v1/jobs/{id}/retry", 202, { params: { id: broken }, advance: 30_000 });
+  const [stored] = (await rig.settled(broken)).tracks;
+  assert.equal(stored.status, "done");
+  const played = await rig.send(LIVE, 200, { params: { id: broken } });
+  assert.equal(played.bytes.length, stored.bytes, "the retried job plays other bytes than its file");
+}
+
+/** The transfer reports its own reads when it ends, so each case ends it before it compares. */
+async function openLiveReads(rig) {
+  const make = (id) => rig.job({ type: "track", id, priority: "live" });
+  rig.upstream.padding = 8 * MIB;
+  for (const [track, sent, heard, after] of [
+    ["840", 3 * MIB, 3 * MIB, "a hang-up while the next part is missing"],
+    ["841", 1, 0, "a hang-up before the reply"],
+  ]) {
+    const { reached, release } = rig.upstream.hold(sent);
+    const id = await make(track);
+    await reached;
+    const response = await rig.runtime.dispatchFetch(`${ORIGIN}/v1/jobs/${id}/live`, {
+      headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify({ hangUp: heard }) },
+    });
+    assert.deepEqual(await response.json(), { replied: heard > 0 });
+    await rig.readsStopped(after);
+    release();
+    await rig.settled(id);
+    await rig.readsCounted(after);
+  }
+
+  const { release } = rig.upstream.hold(3 * MIB);
+  const id = await make("842");
+  const ended = assert.rejects(listen(rig, id, Infinity));
+  await delay(200);
+  await rig.send("DELETE /v1/jobs/{id}", 200, { params: { id } });
+  await ended;
+  release();
+  await rig.settled(id);
+  await rig.readsCounted("the job was cancelled");
+
+  // A retry starts another run while a listener waits for a part of this one. Waits are real here:
+  // the reader checks the job after a second, so it never sees it cancelled, and stalls after 25.
+  const first = rig.upstream.hold(MIB);
+  const params = { id: await make("843") };
+  await delay(200);
+  const real = { set: { speed: 1 }, advance: 0 };
+  const cut = assert.rejects(listen(rig, params.id, Infinity, real)).then(() => "ended");
+  await delay(200);
+  await rig.send("DELETE /v1/jobs/{id}", 200, { params, ...real });
+  await rig.send("POST /v1/jobs/{id}/retry", 202, { params, ...real });
+  const late = delay(5_000, "still open", { ref: false });
+  assert.equal(await Promise.race([cut, late]), "ended", "a stream of the run before a retry");
+  first.release();
+  assert.equal((await rig.settled(params.id)).status, "done");
+  const played = await rig.send(LIVE, 200, { params });
+  assert.ok(played.bytes.length > 8 * MIB, "the retried job does not play to its end");
+  await rig.readsCounted("the job was retried");
+}
+
 async function callbacks(rig) {
   const redeliver = "POST /v1/jobs/{id}/callback/redeliver";
   const told = (status) => (job) => job.callback?.status === status;
@@ -1195,6 +1448,7 @@ const stages = {
   parameters, gates, "provider failures": providerFailures, sessions, "track files": trackFiles, batches,
   "job requests": jobRequests, "playlist jobs": playlistJobs, "job states": jobStates,
   "stored files": storedFiles, "live jobs": liveJobs, callbacks, keys, canary, "cached replies": cached,
+  "live reads": liveReads, "open live reads": openLiveReads,
 };
 
 /** Documented, and nothing here can produce them. */

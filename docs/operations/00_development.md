@@ -2,7 +2,7 @@
 
 ## First checkout
 
-Install rustup (stable, with the `wasm32-unknown-unknown` target; `rust-toolchain.toml` pins it), Python 3, Node.js 24 and worker-build 0.9.0:
+Install rustup (`rust-toolchain.toml` pins the toolchain and `wasm32-unknown-unknown` target), Python 3, Node.js 24 and worker-build 0.9.0:
 
 ```sh
 cargo install worker-build --version 0.9.0 --locked
