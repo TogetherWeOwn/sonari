@@ -499,7 +499,13 @@ impl Job {
         } else if tagged.is_none() {
             tags.upc = upc;
         }
-        tags.album = tags.album.or_else(|| self.title.clone());
+        let version = album.and_then(|a| a.version.as_deref());
+        if version.is_none_or(|v| v.trim().is_empty())
+            && (tags.album.is_none() || tags.album == self.title)
+        {
+            let printed = self.printed.as_ref().map(|album| &album.title);
+            tags.album = printed.or(self.title.as_ref()).cloned();
+        }
         if tags.disc_number.unwrap_or(1) != task.disc {
             tags.track_total = None;
         }
@@ -1639,6 +1645,11 @@ fn seconds_until(time: u64, now: u64) -> u32 {
         .unwrap_or(u32::MAX)
         .max(1)
 }
+
+#[cfg(test)]
+mod album_edition;
+#[cfg(test)]
+mod bug_d746dd32;
 
 #[cfg(test)]
 mod tests {
