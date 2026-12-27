@@ -9,6 +9,7 @@ fn tags() -> Tags {
         title: Some("Night Drive (Live)".into()),
         artists: vec!["Ana Ruiz".into(), "The Övertones".into()],
         album: Some("City Lights".into()),
+        album_has_version: false,
         album_artists: vec!["Ana Ruiz".into()],
         composers: vec!["Ana Ruiz".into()],
         isrc: Some("USABC2600001".into()),
