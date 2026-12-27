@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::{CreateRequest, JobKind, Plan, Printed, Priority, LIVE_JOBS_IN_FLIGHT_LIMIT};
 use crate::catalog::matching::release_code;
@@ -433,16 +434,25 @@ impl Job {
         }
     }
 
+    fn edition_title(&self) -> Option<&str> {
+        let printed = self.printed.as_ref()?.title.as_str();
+        (Some(printed) != self.title.as_deref()).then_some(printed)
+    }
+
     pub fn audio_key(&self, index: usize) -> Option<String> {
         let task = self.tracks.get(index)?;
         let id = task.track_id.parse::<u64>().ok().filter(|&id| id > 0)?;
         let quality = self.quality;
         // A copy delivers the tagged object verbatim, including the album and slot.
         if self.kind() == JobKind::Album {
-            let release = match release_code(self.upc.as_deref()) {
+            let mut release = match release_code(self.upc.as_deref()) {
                 Some(upc) => format!("upc-{upc}"),
                 None => format!("album-{}", self.catalog_id),
             };
+            if let Some(title) = self.edition_title() {
+                release.push('/');
+                release.push_str(&super::hex(&Sha256::digest(title)));
+            }
             let slot = format!("{release}/{}/{}", task.disc, task.number);
             return Some(match task.recording_code() {
                 Some(code) => format!("audio/v3/{id}/{quality}/{code}/{slot}"),
@@ -499,7 +509,12 @@ impl Job {
         } else if tagged.is_none() {
             tags.upc = upc;
         }
-        tags.album = tags.album.or_else(|| self.title.clone());
+        if tags.album.is_none() || (!tags.album_has_version && tags.album == self.title) {
+            tags.album = self
+                .edition_title()
+                .or(self.title.as_deref())
+                .map(str::to_owned);
+        }
         if tags.disc_number.unwrap_or(1) != task.disc {
             tags.track_total = None;
         }
@@ -1640,6 +1655,8 @@ fn seconds_until(time: u64, now: u64) -> u32 {
         .max(1)
 }
 
+#[cfg(test)]
+mod bug_d746dd32;
 #[cfg(test)]
 mod tests {
     use super::super::{CreateRequest, JobKind, Plan, PlannedTrack};

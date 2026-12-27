@@ -10,6 +10,8 @@ pub struct Tags {
     pub title: Option<String>,
     pub artists: Vec<String>,
     pub album: Option<String>,
+    /// The lookup that supplied the album title also named its edition.
+    pub album_has_version: bool,
     pub album_artists: Vec<String>,
     pub composers: Vec<String>,
     pub isrc: Option<String>,
