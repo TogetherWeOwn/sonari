@@ -24,6 +24,7 @@ use std::fmt::Write as _;
 
 use catalog_core::jobs::{valid_job_id, Policies};
 use catalog_core::{catalog::Resource, resolve::Kind, session::SessionError};
+use futures_channel::oneshot;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -222,6 +223,14 @@ async fn handle(
     }
     if matches!(route, Route::Health) {
         return health(env, log.version.as_deref());
+    }
+
+    // These save a job before they queue its work, so they also finish when the caller hangs up.
+    let (_unfinished, finished) = oneshot::channel::<()>();
+    if matches!(route, Route::Jobs | Route::JobRetry(_)) {
+        ctx.wait_until(async move {
+            let _ = finished.await;
+        });
     }
 
     if let Some(caller) = &caller {
