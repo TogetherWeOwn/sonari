@@ -71,10 +71,12 @@ when reverting to code that reads the policy for signing.
    )
    ```
 
-4. Redeploy production from `main` ([release runbook](03_release.md)); any merge does it.
+4. Redeploy the head of `main` ([release runbook](03_release.md#deploying)).
 
    ```bash
-   gh workflow run deploy-production.yml -R TogetherWeOwn/sonari --ref main
+   tag=production-$(date -u +%Y%m%d-%H%M%S)
+   gh api repos/TogetherWeOwn/sonari/git/refs -f ref="refs/tags/$tag" -f sha="$(gh api repos/TogetherWeOwn/sonari/commits/main --jq .sha)"
+   gh workflow run deploy-production.yml -R TogetherWeOwn/sonari --ref "$tag"
    ```
 
 5. In **Deploy production**, verify both `Production key policy

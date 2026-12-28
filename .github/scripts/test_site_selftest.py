@@ -19,8 +19,8 @@ def answers(url):
         # Cloudflare rejects Python's default User-Agent with 403 / error 1010, so send our own.
         req = urllib.request.Request(url, headers={"User-Agent": "sonari-test-site-selftest/1.0"})
         with urllib.request.urlopen(req, timeout=5) as r:
-            body = r.read()
-            return body == b"test-site ok", f"{r.status} {body[:80]!r}"
+            body = r.read(80)
+            return body == b"test-site ok", f"{r.status} {body!r}"
     except Exception as e:
         return False, repr(e)[:160]
 

@@ -51,9 +51,7 @@ pub(crate) async fn route(
     let (track, format, body) = (tagged.track, tagged.format, tagged.body);
     log.upstream_ms = now_ms().saturating_sub(started);
 
-    let body = holding(body, slot);
-    let mut response = Response::from_stream(body).map_err(|_| ApiError::INTERNAL)?;
-    let headers = response.headers_mut();
+    let headers = Headers::new();
     headers
         .set("Content-Type", format.mime())
         .and_then(|_| {
@@ -64,7 +62,9 @@ pub(crate) async fn route(
         })
         .and_then(|_| headers.set("X-Format-Id", &tagged.format_id.to_string()))
         .map_err(|_| ApiError::INTERNAL)?;
-    Ok(response)
+    // Last, because dropping a `Response` does not drop the slot inside its body.
+    let response = Response::from_stream(holding(body, slot)).map_err(|_| ApiError::INTERNAL)?;
+    Ok(response.with_headers(headers))
 }
 
 pub(crate) struct TaggedFile<S> {
@@ -82,6 +82,9 @@ async fn tagged(
     request_id: &str,
 ) -> Result<TaggedFile<impl Stream<Item = worker::Result<Vec<u8>>>>, ApiError> {
     let (track, tags, _) = prepare_tags(env, &track_id.to_string(), query, None).await?;
+    if track.id.to_string().parse() != Ok(track_id) {
+        return Err(ApiError::UPSTREAM);
+    }
     let file = track_file::resolve(env, track_id, quality, Some(request_id)).await?;
     let (response, guard) = fetch_file(env, file.url.expose(), None, u64::MAX)
         .await
