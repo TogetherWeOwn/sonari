@@ -1,8 +1,9 @@
 use catalog_core::jobs::{
-    utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
-    Promotion, R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
+    utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Guard, Job, JobStatus, Meta,
+    Outcome, Promotion, R2Usage, Retry, StoredFile, TaskState, Ticket, TransferCheckpoint,
+    UploadCheckpoint,
 };
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use futures_util::lock::Mutex;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -13,7 +14,7 @@ use worker::{
     Method, Request, RequestInit, Response, Result, State, Storage, Stub,
 };
 
-use super::{consumer::Task, cover, dedupe, list, start};
+use super::{consumer::Task, cover, dedupe, guard, list, start, tickets};
 use crate::{cost, cost::Traffic, keys::registry, now_ms, refresh, ApiError};
 
 const META: &str = "meta";
@@ -71,6 +72,17 @@ pub(crate) struct UsageSnapshot {
     pub jobs_in_flight: usize,
     requests_today: u64,
     jobs_today: u64,
+    /// Whether this service can only create a job with a start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    starts_required: bool,
+    /// Services' jobs without a start that can still run. Only there while the ledger refuses new
+    /// ones and is not waiting after a restore, so 0 stays 0 until the next restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jobs_without_start: Option<usize>,
+    /// Whether this ledger saw that protection end. Without both, it does not know of any, and then
+    /// an older release is not safe either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    starts_ended: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -108,6 +120,21 @@ pub(crate) enum Command {
         job: Box<Job>,
         max_jobs_in_flight: u32,
         replay: Option<dedupe::ReplayKey>,
+    },
+    OpenTicket {
+        id: String,
+        ticket: Ticket,
+    },
+    /// Not a field of `Create`: a ledger of an older release would ignore the field and accept a
+    /// start that was closed.
+    CreateWithTicket {
+        job: Box<Job>,
+        max_jobs_in_flight: u32,
+        start: tickets::Start,
+    },
+    CloseTicket {
+        id: String,
+        label: String,
     },
     Replay {
         key: dedupe::ReplayKey,
@@ -261,6 +288,9 @@ pub(super) enum Created {
     Promoted(Box<Job>),
     Busy,
     Conflict,
+    Closed,
+    NoTicket,
+    StartRequired,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -479,24 +509,45 @@ impl DurableObject for JobLedger {
         let command: Command = req.json().await?;
         let storage = self.state.storage();
         let now = now_ms();
+        let guard = guard::read(&storage, &self.env, now).await?;
         match command {
             Command::Create {
                 job,
                 max_jobs_in_flight,
                 replay,
             } => {
-                let _guard = self.creating.lock().await;
+                let _creating = self.creating.lock().await;
                 let created = self
-                    .create_job(&storage, *job, max_jobs_in_flight, replay)
+                    .create_job(&storage, &guard, *job, max_jobs_in_flight, replay, None)
                     .await?;
                 Response::from_json(&created)
+            }
+            Command::OpenTicket { id, ticket } => {
+                tickets::store(&storage, &id, &ticket).await?;
+                Response::from_json(&())
+            }
+            Command::CreateWithTicket {
+                job,
+                max_jobs_in_flight,
+                start,
+            } => {
+                let _creating = self.creating.lock().await;
+                let start = Some(start);
+                let created = self
+                    .create_job(&storage, &guard, *job, max_jobs_in_flight, None, start)
+                    .await?;
+                Response::from_json(&created)
+            }
+            Command::CloseTicket { id, label } => {
+                let _creating = self.creating.lock().await;
+                Response::from_json(&tickets::settle(&storage, &id, &label, &guard).await?)
             }
             Command::Replay {
                 key,
                 key_sha256,
                 label,
             } => {
-                let _guard = self.creating.lock().await;
+                let _creating = self.creating.lock().await;
                 Response::from_json(
                     &dedupe::replay(&storage, &key, &key_sha256, &label, now_ms()).await?,
                 )
@@ -561,17 +612,34 @@ impl DurableObject for JobLedger {
                 label,
                 max_jobs_in_flight,
             } => {
-                let _guard = self.creating.lock().await;
+                let _creating = self.creating.lock().await;
+                let covered = guard.covers(&label);
+                let mut running = 0;
+                if covered {
+                    let before = meta(&storage).await?;
+                    list::visit_jobs(&storage, |other| {
+                        running += u32::from(other.id != id && before.occupies(&other, now));
+                        Ok(())
+                    })
+                    .await?;
+                }
                 let job = load(&storage, &id).await?.filter(|job| {
                     job.owned_by(&key_sha256) && super::can_access_kind(&label, job.kind())
                 });
                 let Some(mut job) = job else {
                     return Response::from_json(&Option::<Retried>::None);
                 };
-                let ended = ended_for_good(&storage, &id).await?;
+                let ended = ended_for_good(&storage, &id).await? || (covered && !job.has_start);
+                let waits = guard.wait(&label, now).is_some();
+                let cap = guard::cap_now(&self.env, &guard, &label, max_jobs_in_flight);
+                let full = cap.is_none_or(|cap| covered && (waits || running >= cap));
+                let cap = cap.unwrap_or_default();
                 let mut meta = meta(&storage).await?;
                 let output_id = crate::random_id()?;
-                let result = meta.retry(&mut job, ended, max_jobs_in_flight, output_id, now);
+                let result = match meta.retry(&mut job, ended, cap, output_id, now) {
+                    Retry::Started(_) if full => Retry::Busy,
+                    result => result,
+                };
                 if matches!(result, Retry::Started(_)) {
                     arm(&storage, now).await?;
                     let key = key_usage_key(&utc_day(now), &job.key_sha256);
@@ -850,17 +918,32 @@ impl DurableObject for JobLedger {
                 storage.put(&key, counts).await?;
                 let mut snapshots = Vec::with_capacity(read.len());
                 if !read.is_empty() {
+                    let guard = guard::lift(&storage, &self.env, guard, now).await?;
                     let meta = meta(&storage).await?;
+                    let mut without_start = 0;
+                    if read.iter().any(|target| guard.covers(&target.label)) {
+                        list::visit_jobs(&storage, |job| {
+                            let counts = !job.has_start && meta.occupies(&job, now);
+                            without_start += usize::from(counts);
+                            Ok(())
+                        })
+                        .await?;
+                    }
                     for target in read {
                         let counts = if target.hash == hash {
                             counts
                         } else {
                             key_counts(&storage, &key_usage_key(&day, &target.hash)).await?
                         };
+                        let starts_required = guard.covers(&target.label);
+                        let known = starts_required && guard.wait(&target.label, now).is_none();
                         snapshots.push(UsageSnapshot {
                             jobs_in_flight: meta.jobs_in_flight(&target.label, now),
                             requests_today: counts.requests_today,
                             jobs_today: counts.jobs_today,
+                            starts_required,
+                            jobs_without_start: known.then_some(without_start),
+                            starts_ended: guard.ended(&target.label),
                         });
                     }
                 }
@@ -901,7 +984,7 @@ impl DurableObject for JobLedger {
             }
             Command::Report { day } => {
                 let usage: R2Usage = storage.get(&usage_key(&day)).await?.unwrap_or_default();
-                let _guard = self.creating.lock().await;
+                let _creating = self.creating.lock().await;
                 prune(&storage, now).await?;
                 Response::from_json(&usage)
             }
@@ -916,6 +999,8 @@ impl DurableObject for JobLedger {
             }
             Command::Sweep => {
                 self.sweep(&storage, now).await?;
+                tickets::prune(&storage, now).await?;
+                guard::lift(&storage, &self.env, guard, now).await?;
                 Response::from_json(&json!({}))
             }
         }
@@ -934,10 +1019,20 @@ impl JobLedger {
     async fn create_job(
         &self,
         storage: &Storage,
+        guard: &Guard,
         mut job: Job,
         cap: u32,
         replay: Option<dedupe::ReplayKey>,
+        start: Option<tickets::Start>,
     ) -> Result<Created> {
+        let covered = guard.covers(&job.key);
+        let mut claimed = None;
+        if let Some(start) = start {
+            match start.claim(storage, &job.key_sha256).await? {
+                Ok(claim) => claimed = Some(claim),
+                Err(answer) => return Ok(answer),
+            }
+        }
         if let Some(key) = &replay {
             if let Some(existing) =
                 dedupe::replay(storage, key, &job.key_sha256, &job.key, now_ms()).await?
@@ -945,8 +1040,14 @@ impl JobLedger {
                 return Ok(existing);
             }
         }
+        if covered && claimed.is_none() {
+            return Ok(Created::StartRequired);
+        }
         let mut usage = R2Usage::default();
-        let existing = dedupe::equivalent(storage, &self.env, &job, &mut usage).await;
+        let (now, before) = (now_ms(), meta(storage).await?);
+        let mut running = 0;
+        let count = |other: &Job| running += u32::from(before.occupies(other, now));
+        let existing = dedupe::equivalent(storage, &self.env, &job, &mut usage, count).await;
         let now = now_ms();
         add_usage(storage, usage, None, now).await?;
         let existing = existing?;
@@ -961,8 +1062,15 @@ impl JobLedger {
                 promoted_meta = Some(meta);
             }
             let record = replay.as_ref().map(|key| key.record(&mut existing, now));
-            if promote || record.is_some() {
+            if promote || record.is_some() || claimed.is_some() {
+                if claimed.is_some() {
+                    existing.keep_until(now + RETENTION_MS);
+                    existing.has_start = true;
+                }
                 let batch = job_batch(&existing)?;
+                if let Some(claimed) = claimed {
+                    claimed.bind(&batch, &existing.id, now)?;
+                }
                 if let Some(meta) = &promoted_meta {
                     batch_entry(&batch, META, meta)?;
                 }
@@ -977,6 +1085,12 @@ impl JobLedger {
                 Created::Existing(Box::new(existing))
             });
         }
+        let Some(cap) = guard::cap_now(&self.env, guard, &job.key, cap) else {
+            return Ok(Created::Busy);
+        };
+        if covered && (running >= cap || guard.wait(&job.key, now).is_some()) {
+            return Ok(Created::Busy);
+        }
         let mut meta = meta(storage).await?;
         if let Admission::Busy { .. } = meta.admit(&job, cap, now) {
             storage.put(META, &meta).await?;
@@ -987,9 +1101,13 @@ impl JobLedger {
         let mut counts = key_counts(storage, &usage_key).await?;
         counts.jobs_today += 1;
         let record = replay.as_ref().map(|key| key.record(&mut job, now));
+        job.has_start = claimed.is_some();
         let batch = job_batch(&job)?;
         batch_entry(&batch, META, &meta)?;
         batch_entry(&batch, &usage_key, &counts)?;
+        if let Some(claimed) = claimed {
+            claimed.bind(&batch, &job.id, now)?;
+        }
         if let Some((key, record)) = replay.as_ref().zip(record.as_ref()) {
             batch_entry(&batch, &key.storage_key, record)?;
         }
@@ -998,11 +1116,14 @@ impl JobLedger {
     }
 
     async fn sweep(&self, storage: &Storage, now: u64) -> Result<()> {
-        let mut meta = meta(storage).await?;
-        let watched = meta.watched();
-        if watched.is_empty() && meta.cleanup.is_empty() {
+        let before = meta(storage).await?;
+        if before.watched().is_empty() && before.cleanup.is_empty() {
             return Ok(());
         }
+        // An alarm comes without a command, and a restore can bring one back.
+        guard::read(storage, &self.env, now).await?;
+        let mut meta = meta(storage).await?;
+        let watched = meta.watched();
         let mut tasks: Vec<_> = meta
             .cleanup
             .iter()
@@ -1077,7 +1198,7 @@ async fn update<T>(
     Ok(result)
 }
 
-async fn meta(storage: &Storage) -> Result<Meta> {
+pub(super) async fn meta(storage: &Storage) -> Result<Meta> {
     Ok(storage.get(META).await?.unwrap_or_default())
 }
 
@@ -1098,7 +1219,7 @@ pub(super) async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
     storage.get(&job_key(id)).await
 }
 
-/// Whether a later release told a caller that this job never runs again. Any value but null says so.
+/// Whether a caller was told that this job never runs again. Any value but null says so.
 async fn ended_for_good(storage: &Storage, id: &str) -> Result<bool> {
     let mark: Option<IgnoredAny> = storage.get(&ended_key(id)).await?;
     Ok(mark.is_some())
@@ -1142,13 +1263,24 @@ async fn save(
     storage.put_multiple_raw(batch).await
 }
 
+/// Saves a job that never runs again.
+pub(super) async fn save_ended(storage: &Storage, job: &Job) -> Result<()> {
+    let batch = job_batch(job)?;
+    batch_entry(&batch, &ended_key(&job.id), &true)?;
+    storage.put_multiple_raw(batch).await
+}
+
+pub(super) async fn save_meta(storage: &Storage, meta: &Meta) -> Result<()> {
+    storage.put(META, meta).await
+}
+
 fn job_batch(job: &Job) -> Result<js_sys::Object> {
     let batch = js_sys::Object::new();
     batch_entry(&batch, &job_key(&job.id), job)?;
     Ok(batch)
 }
 
-fn batch_entry(batch: &js_sys::Object, key: &str, value: &impl Serialize) -> Result<()> {
+pub(super) fn batch_entry(batch: &js_sys::Object, key: &str, value: &impl Serialize) -> Result<()> {
     js_sys::Reflect::set(
         batch,
         &JsValue::from_str(key),
@@ -1201,9 +1333,19 @@ async fn add_usage(
 
 async fn prune(storage: &Storage, now: u64) -> Result<()> {
     let cutoff = now.saturating_sub(RETENTION_MS);
+    // Listed before the jobs, so the mark of a job that is created meanwhile stays.
+    let ended = keys(storage, ENDED_PREFIX).await?;
+    let mut kept = HashSet::new();
     for key in keys(storage, JOB_PREFIX).await? {
         let job: Option<Job> = storage.get(&key).await?;
         if job.is_none_or(|job| job.prunable(cutoff, now)) {
+            storage.delete(&key).await?;
+        } else {
+            kept.insert(key);
+        }
+    }
+    for key in ended {
+        if !kept.contains(&job_key(&key[ENDED_PREFIX.len()..])) {
             storage.delete(&key).await?;
         }
     }
@@ -1244,8 +1386,10 @@ fn job_key(id: &str) -> String {
 }
 
 /// Not a field of the job: a release that does not know the field drops it when it saves the job.
-fn ended_key(id: &str) -> String {
-    format!("job-ended:{id}")
+const ENDED_PREFIX: &str = "job-ended:";
+
+pub(super) fn ended_key(id: &str) -> String {
+    format!("{ENDED_PREFIX}{id}")
 }
 
 const RETAINED_PREFIX: &str = "retained:";

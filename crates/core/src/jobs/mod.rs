@@ -1,14 +1,18 @@
+mod guard;
 mod ledger;
 mod live;
 mod policy;
 mod signing;
+mod ticket;
 mod upload;
 mod usage;
 
+pub use guard::*;
 pub use ledger::*;
 pub use live::*;
 pub use policy::*;
 pub use signing::*;
+pub use ticket::*;
 pub use upload::*;
 pub use usage::*;
 

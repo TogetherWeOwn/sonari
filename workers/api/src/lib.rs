@@ -227,7 +227,7 @@ async fn handle(
 
     // These save a job before they queue its work, so they also finish when the caller hangs up.
     let (_unfinished, finished) = oneshot::channel::<()>();
-    if matches!(route, Route::Jobs | Route::JobRetry(_)) {
+    if matches!(route, Route::Jobs | Route::JobRetry(_) | Route::Start(_)) {
         ctx.wait_until(async move {
             let _ = finished.await;
         });
@@ -243,7 +243,12 @@ async fn handle(
             Route::Jobs if req.method() == Method::Get => {
                 return jobs::list::handle(req, env, caller).await;
             }
-            Route::Jobs => return jobs::create(req, env, caller, log).await,
+            Route::Jobs => return jobs::create(req, env, caller, log, None).await,
+            Route::Starts => return jobs::tickets::open(env, caller).await,
+            Route::Start(id) if req.inner().method() == "DELETE" => {
+                return jobs::tickets::close(env, id, caller).await;
+            }
+            Route::Start(id) => return jobs::create(req, env, caller, log, Some(id)).await,
             Route::Job(id) if req.inner().method() == "DELETE" => {
                 return jobs::cancel(env, ctx, id, caller).await;
             }

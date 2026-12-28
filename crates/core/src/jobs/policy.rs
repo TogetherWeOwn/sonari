@@ -205,6 +205,13 @@ impl Policies {
         })
     }
 
+    /// How many jobs a service may have now, or `None` if it may not download.
+    pub fn job_limit(&self, label: &str) -> Option<u32> {
+        let revoked = self.entries.get(label).is_some_and(|raw| raw.revoked);
+        let policy = self.policy(label);
+        (!revoked && policy.allows(Scope::Download)).then_some(policy.max_jobs_in_flight)
+    }
+
     pub fn policy(&self, label: &str) -> KeyPolicy {
         let raw = self.entries.get(label);
         let service = raw.is_some_and(|raw| raw.key_sha256.is_some());
@@ -373,6 +380,8 @@ mod tests {
         );
         assert_eq!(policies.authorize(identity, Access::Owner), Err(403));
         assert_eq!(policies.policy("service-a").max_jobs_in_flight, 8);
+        assert_eq!(policies.job_limit("service-a"), Some(8));
+        assert_eq!(policies.job_limit("an-earlier-label"), None);
     }
 
     #[test]
@@ -385,6 +394,7 @@ mod tests {
             Err(401)
         );
         assert_eq!(policies.authorize(revoked, Access::Download), Err(403));
+        assert_eq!(policies.job_limit("service-a"), None);
         let owner = policies.identify(&sha(1), &sha(1), &[]);
         assert_eq!(
             policies.authorize(owner.clone(), Access::Download),

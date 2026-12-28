@@ -49,7 +49,7 @@ impl ReplayKey {
 
     pub(super) fn record(&self, job: &mut Job, now: u64) -> Record {
         let expires_at = now + DAY_MS;
-        job.replay_until = Some(expires_at);
+        job.keep_until(expires_at);
         Record {
             id: job.id.clone(),
             body_hash: self.body_hash.clone(),
@@ -100,12 +100,14 @@ pub(super) async fn equivalent(
     env: &Env,
     requested: &Job,
     usage: &mut R2Usage,
+    mut seen: impl FnMut(&Job),
 ) -> Result<Option<Job>> {
     if requested.kind() == JobKind::Playlist {
         return Ok(None);
     }
     let mut candidates = Vec::new();
     list::visit_jobs(storage, |job| {
+        seen(&job);
         if job.owned_by(&requested.key_sha256) && reusable(&job) && same_media(&job, requested) {
             candidates.push(job);
         }
