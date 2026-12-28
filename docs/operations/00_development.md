@@ -2,7 +2,7 @@
 
 ## First checkout
 
-Install rustup (stable, with the `wasm32-unknown-unknown` target; `rust-toolchain.toml` pins it), Python 3, Node.js 24 and worker-build 0.9.0:
+Install rustup (`rust-toolchain.toml` pins the toolchain and `wasm32-unknown-unknown` target), Python 3, Node.js 24 and worker-build 0.9.0:
 
 ```sh
 cargo install worker-build --version 0.9.0 --locked
@@ -17,9 +17,15 @@ CI runs the checks in `.github/workflows/ci.yml`. Its `run:` steps work locally 
 
 Do not use `--all-features`: the `load-fixtures` feature swaps the Worker's outbound calls for fixtures and exists only for the [fixture load test](./09_load-test.md).
 
+## Sharing a target directory
+
+Cargo decides whether a crate changed from the modification times of its files. `.cargo/config.toml` therefore gives each checkout path its own intermediate build files under `target/cache`. Checkouts that share `CARGO_TARGET_DIR` or link `target` to one directory do not reuse each other's results. The last build still overwrites the finished files in a shared target directory, so build again before you use one.
+
+Two source archives extracted over the same path still share intermediate files. Extract with `tar -xm`, which sets each file's modification time to now. Without `-m`, Cargo can report the previous source's result.
+
 ## Running the Worker locally
 
-Put local settings in `workers/api/.dev.vars` (ignored by git; see `.env.example` for the names), then `cd workers/api && npx --yes wrangler@4.170.0 dev`. Package the release build with `worker-build --release . -- --locked` in `workers/api`; `deploy-production.yml` packages and deploys it on every merge to `main`.
+Put local settings in `workers/api/.dev.vars` (ignored by git; see `.env.example` for the names), then `cd workers/api && npx --yes wrangler@4.170.0 dev`. Package the release build with `worker-build --release . -- --locked` in `workers/api`; `deploy-production.yml` packages and deploys it when a maintainer starts a [release](03_release.md).
 
 ## Test sites
 

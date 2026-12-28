@@ -330,6 +330,18 @@ class KVErr(unittest.TestCase):
         self.assertEqual(S.Cloudflare("t", "a", http=http2).kv_seen("n", NOW, mark=True), NOW)
 
 class P(unittest.TestCase):
+    @patch.object(S, "HTTPSConnection")
+    def test_a_token_goes_only_to_the_host_it_was_meant_for(self, connect):
+        response = connect.return_value.getresponse.return_value
+        response.status, response.read.return_value = 302, b""
+        self.assertEqual(S.http("GET", f"{S.CF}/accounts/a/queues?page=1", "fixture"), (302, {}))
+        connect.assert_called_once_with("api.cloudflare.com", timeout=60)
+        connect.return_value.request.assert_called_once_with(
+            "GET", "/client/v4/accounts/a/queues?page=1", body=None,
+            # GitHub refuses a request without a User-Agent.
+            headers={"Authorization": "Bearer fixture", "User-Agent": "sonari-test-site-sweep/1.0"},
+        )
+
     def test_r2_object_paging_honors_explicit_final_page(self):
         http = Mock(side_effect=[
             (200, {"result": [{"key": "first"}], "result_info": {"is_truncated": True, "cursor": "next"}}),

@@ -192,6 +192,42 @@ fn search_views_do_not_build_sections_they_do_not_return() {
 }
 
 #[test]
+fn popular_search_preserves_rank_on_the_last_page() {
+    let body = search_body();
+    let popular = |offset| Resource::Meta(Meta::MostPopular { offset, limit: 25 });
+    let first = popular(0).normalize(&body).unwrap().unwrap();
+    assert_eq!(first["items"].as_array().unwrap().len(), 25);
+    assert_eq!(first["items"][24]["item"]["id"], "album24");
+
+    let view = popular(25);
+    let last = view.normalize(&body).unwrap().unwrap();
+    assert_eq!(last["total"], 30);
+    assert_eq!(last["offset"], 25);
+    assert_eq!(last["limit"], 25);
+    let items: Vec<_> = last["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| [&entry["type"], &entry["item"]["id"]])
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ["track", "25"],
+            ["artist", "26"],
+            ["album", "album27"],
+            ["track", "28"],
+            ["artist", "29"],
+        ]
+    );
+    let section = only(&body, view);
+    assert_eq!(last, view.normalize(&section).unwrap().unwrap());
+
+    let end = popular(30).normalize(&body).unwrap().unwrap();
+    assert_eq!(end["items"], json!([]));
+}
+
+#[test]
 #[ignore = "benchmark: prints a timing table and asserts nothing on it"]
 fn search_normalize_timing_table() {
     const RUNS: u32 = 200;

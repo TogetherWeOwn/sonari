@@ -1,14 +1,18 @@
 const assert = require("node:assert/strict");
-const { readdirSync, readFileSync } = require("node:fs");
-const { join } = require("node:path");
+const { spawnSync } = require("node:child_process");
+const { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join, relative } = require("node:path");
 const { test } = require("node:test");
 
+const root = join(__dirname, "..", "..");
 const dir = join(__dirname, "..", "workflows");
+const stripCommentLines = (text) => text.replace(/^\s*#.*\n/gm, "");
 const workflows = readdirSync(dir)
   .filter((f) => /\.ya?ml$/.test(f))
   .map((f) => ({
     file: f,
-    text: readFileSync(join(dir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
+    text: stripCommentLines(readFileSync(join(dir, f), "utf8")),
   }));
 
 function jobs(text) {
@@ -99,7 +103,7 @@ test("a pull_request job that reads secrets runs only the default branch's code"
   }
 });
 
-test("production deploys only from main, one run at a time, never cancelled", () => {
+test("production deploys only from a production- tag, one run at a time, never cancelled", () => {
   const deploying = workflows.filter(
     ({ text }) => /^ {6}name: production$|deploy-worker\.py production/m.test(text),
   );
@@ -115,7 +119,7 @@ test("production deploys only from main, one run at a time, never cancelled", ()
     "deploys must share one fixed group and never cancel a running deploy",
   );
   for (const [name, block] of Object.entries(jobs(text))) {
-    assert.match(header(block), /^ {4}if: .*github\.ref == 'refs\/heads\/main'/m, `${name} deploys any ref`);
+    assert.match(header(block), /^ {4}if: .*startsWith\(github\.ref, 'refs\/tags\/production-'\)/m, `${name} deploys any ref`);
   }
 });
 
@@ -145,6 +149,114 @@ test("test sites are swept every day", () => {
   );
 });
 
+// The names under `on:`, in any of the forms that GitHub accepts. An inline mapping also returns its inner keys.
+function triggers(text) {
+  const [, inline, block] = /^["']?on["']?:(.*)\n((?:(?: .*)?\n)*)/m.exec(text);
+  const flow = inline.replace(/#.*/, "").trim();
+  if (flow) return `${flow}\n${block.replace(/#.*/g, "")}`.match(/\w+/g) ?? [];
+  const indent = /^ +/.exec(block)[0];
+  return [...block.matchAll(new RegExp(`^${indent}(?:- *)?["']?(\\w+)`, "gm"))].map((m) => m[1]);
+}
+
+// A job reaches production through the environment that holds its credentials, or by starting a workflow that does.
+const reachesProduction = (text) =>
+  Object.values(jobs(text)).some((block) =>
+    /production|\$\{\{/.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
+  ) || /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(text);
+
+test("only a manual run starts a workflow that can reach production", () => {
+  const reaching = workflows.filter(({ text }) => reachesProduction(text));
+  assert.ok(reaching.some(({ file }) => file === "deploy-production.yml"), "deploy-production.yml is not recognized");
+  for (const { file, text } of reaching) {
+    assert.deepEqual(triggers(text), ["workflow_dispatch"], `${file} can reach production without a manual run`);
+  }
+});
+
+test("the manual-run rule sees an automatic trigger in every form", () => {
+  for (const on of [
+    "on:\n  push:\n    branches:\n      - main\n  workflow_dispatch:\n",
+    "on:\n  workflow_dispatch:\n  schedule:\n    - cron: \"17 9 * * *\"\n",
+    "on:\n  workflow_run: # after CI\n    workflows: [CI]\n",
+    "on:\n  - workflow_dispatch\n  - push\n",
+    "on: [push, workflow_dispatch]\n",
+    "on: [workflow_dispatch,\n  push]\n",
+    "on: [\n  workflow_dispatch, push]\n",
+    "on: push\n",
+    "on: { push: { branches: [main] } }\n",
+  ]) {
+    assert.notDeepEqual(triggers(`name: x\n\n${on}\njobs:\n`), ["workflow_dispatch"], on);
+  }
+  assert.deepEqual(triggers("on:\n  workflow_dispatch:\n    inputs:\n      push:\n        type: string\n\njobs:\n"), [
+    "workflow_dispatch",
+  ]);
+});
+
+test("a release stops unless its commit is the head of main with a passed Check", (t) => {
+  const bin = mkdtempSync(join(tmpdir(), "release-gate-"));
+  t.after(() => rmSync(bin, { recursive: true }));
+  writeFileSync(
+    join(bin, "gh"),
+    '#!/usr/bin/env bash\ncase $2 in\n  */commits/main) cat "$MAIN" ;;\n  */check-runs\\?check_name=Check*) echo "$CHECKS"; [[ -z $NEXT ]] || echo "$NEXT" > "$MAIN" ;;\n  *) exit 1 ;;\nesac\n',
+    { mode: 0o755 },
+  );
+  const sha = "a".repeat(40);
+  // `next` is where main moves to while the gate reads the Check.
+  const gateWhile = (next, main, ...check_runs) => {
+    writeFileSync(join(bin, "main"), main && JSON.stringify({ sha: main }));
+    return spawnSync("bash", [join(__dirname, "release-gate.sh")], {
+      encoding: "utf8",
+      env: {
+        PATH: `${bin}:${process.env.PATH}`,
+        GITHUB_REPOSITORY: "o/r",
+        GITHUB_SHA: sha,
+        MAIN: join(bin, "main"),
+        NEXT: next && JSON.stringify({ sha: next }),
+        CHECKS: JSON.stringify({ check_runs }),
+      },
+    });
+  };
+  const gate = (...answers) => gateWhile("", ...answers);
+  const passed = { status: "completed", conclusion: "success" };
+  assert.equal(gate(sha, passed).status, 0);
+  const moved = gate("b".repeat(40), passed);
+  assert.equal(moved.status, 1);
+  assert.match(moved.stdout, /main is at b{40}/);
+  assert.equal(gateWhile("b".repeat(40), sha, passed).status, 1, "main moved while the gate read the Check");
+  for (const [name, stopped] of Object.entries({
+    failed: gate(sha, { status: "completed", conclusion: "failure" }),
+    "still running": gate(sha, { status: "in_progress", conclusion: null }),
+    "one of two failed": gate(sha, passed, { status: "completed", conclusion: "failure" }),
+    missing: gate(sha),
+    "unreadable main": gate("", passed),
+  })) {
+    assert.notEqual(stopped.status, 0, `a release starts with a Check that is ${name}`);
+  }
+});
+
+// The gate counts only as a step of its own that always runs and whose failure stops the job.
+const gateStep = (step) =>
+  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) && !/^(?: {8})?(?:if|continue-on-error):/m.test(step);
+
+function ungatedJobs(text) {
+  return Object.entries(jobs(text))
+    .filter(([, block]) => {
+      const all = steps(block);
+      const secret = all.findIndex((step) => /secrets\./.test(step));
+      const gate = all.findIndex(gateStep);
+      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
+    })
+    .map(([name]) => name);
+}
+
+test("each production job checks its commit before it reads a secret", () => {
+  const text = workflow("deploy-production.yml");
+  assert.deepEqual(ungatedJobs(text), []);
+  const run = "        run: bash .github/scripts/release-gate.sh\n";
+  for (const broken of ["", `        if: false\n${run}`, `        continue-on-error: true\n${run}`]) {
+    assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
+  }
+});
+
 test("every job that checks out code does not keep the token unless it pushes", () => {
   for (const { file, text } of workflows) {
     for (const [name, block] of Object.entries(jobs(text))) {
@@ -156,4 +268,352 @@ test("every job that checks out code does not keep the token unless it pushes", 
       }
     }
   }
+});
+
+const SKIP_DIRS = new Set([".git", "target", "node_modules", ".t3", "__pycache__"]);
+
+function walkFiles(baseDir, predicate, found = []) {
+  if (!existsSync(baseDir)) return found;
+  for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      walkFiles(join(baseDir, entry.name), predicate, found);
+    } else if (entry.isFile()) {
+      const fullPath = join(baseDir, entry.name);
+      if (predicate(fullPath, entry.name)) found.push(fullPath);
+    }
+  }
+  return found;
+}
+
+function stripInlineTomlComment(line) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parsePinnedToolchainChannel(tomlText) {
+  let section = null;
+  const channels = [];
+  for (const rawLine of tomlText.split(/\r?\n/)) {
+    const line = stripInlineTomlComment(rawLine).trim();
+    if (!line) continue;
+    const headerMatch = /^\[([^\]]+)\]$/.exec(line);
+    if (headerMatch) {
+      section = headerMatch[1].trim();
+      continue;
+    }
+    if (section !== "toolchain") continue;
+    const keyMatch = /^channel\s*=\s*(.+)$/.exec(line);
+    if (keyMatch) channels.push(keyMatch[1].trim());
+  }
+  assert.equal(
+    channels.length,
+    1,
+    `rust-toolchain.toml must declare channel once under [toolchain], found ${channels.length}`,
+  );
+  const quoted = /^"([^"]*)"$|^'([^']*)'$/.exec(channels[0]);
+  assert.ok(quoted, `rust-toolchain.toml channel must be a quoted string, got ${channels[0]}`);
+  const channel = quoted[1] ?? quoted[2];
+  assert.match(
+    channel,
+    /^\d+\.\d+\.\d+$/,
+    `rust-toolchain.toml must pin [toolchain].channel to an exact X.Y.Z release, got ${JSON.stringify(channel)}`,
+  );
+  return channel;
+}
+
+function parseStepsBlocks(text) {
+  const lines = text.split(/\r?\n/);
+  const blocks = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^( *)steps:\s*(?:#.*)?$/.exec(lines[i]);
+    if (!match) continue;
+    const stepsIndent = match[1].length;
+    const blockLines = [];
+    for (i += 1; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (line.trim() === "") {
+        blockLines.push(line);
+        continue;
+      }
+      const indent = /^ */.exec(line)[0].length;
+      const isSameIndentSeqItem = indent === stepsIndent && line.slice(indent).startsWith("- ");
+      if (indent < stepsIndent || (indent === stepsIndent && !isSameIndentSeqItem)) {
+        i -= 1;
+        break;
+      }
+      blockLines.push(line);
+    }
+    const firstItem = blockLines.find((line) => /^\s*- /.test(line));
+    if (!firstItem) continue;
+    const itemIndent = /^ */.exec(firstItem)[0].length;
+    const itemStart = new RegExp(`^ {${itemIndent}}- `);
+    const items = [];
+    let current = null;
+    for (const line of blockLines) {
+      if (itemStart.test(line)) {
+        if (current) items.push(current.join("\n"));
+        current = [line];
+      } else if (current) {
+        current.push(line);
+      }
+    }
+    if (current) items.push(current.join("\n"));
+    blocks.push(items);
+  }
+  return blocks;
+}
+
+function extractWithToolchain(step) {
+  const lines = step.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const withMatch = /^( *)with:(.*)$/.exec(lines[i]);
+    if (!withMatch) continue;
+    const inline = stripInlineTomlComment(withMatch[2]).trim();
+    if (inline) {
+      const inlineMatch = /\btoolchain\s*:\s*([^,}\n]+)/.exec(inline);
+      if (inlineMatch) return inlineMatch[1].trim().replace(/^["']|["']$/g, "");
+      return null;
+    }
+    const withIndent = withMatch[1].length;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const line = lines[j];
+      if (line.trim() === "") continue;
+      if (/^ */.exec(line)[0].length <= withIndent) break;
+      const tcMatch = /^\s*toolchain:\s*(.*)$/.exec(line);
+      if (tcMatch) {
+        return stripInlineTomlComment(tcMatch[1]).trim().replace(/^["']|["']$/g, "");
+      }
+    }
+  }
+  return null;
+}
+
+const RUST_TOOLCHAIN_ACTION = /(?:^|\/)(?:[^/]*rust[^/]*toolchain[^/]*|toolchain|setup-rust)$/i;
+const STEP_OUTPUT_EXPR = /^\$\{\{\s*steps\.([A-Za-z0-9_-]+)\.outputs\.[A-Za-z0-9_-]+\s*\}\}$/;
+const RUST_PROXIES = "cargo|rustc|rustdoc|rustfmt|cargo-fmt|cargo-clippy|clippy-driver|rustup";
+const UNPINNED_COMMAND_RULES = [
+  {
+    pattern: /\brustup\s+(?:-\S+\s+)*(?:toolchain\s+install|install|default|override\s+set|update|run)\b/,
+    hint: "installs or switches Rust directly; use ./.github/actions/setup-ci-deps so rust-toolchain.toml is the single source",
+  },
+  {
+    pattern: /["']rustup["']\s*,\s*["'](?:toolchain|install|default|override|update|run)["']/,
+    hint: "installs or switches Rust directly; follow rust-toolchain.toml instead",
+  },
+  {
+    pattern: /\brustup\b[^\n;|&]*--toolchain(?:=|\s)/,
+    hint: "overrides rust-toolchain.toml via --toolchain",
+  },
+  {
+    pattern: /["']rustup["'][^\]]*["']--toolchain(?:=[^"']*)?["']/,
+    hint: "overrides rust-toolchain.toml via --toolchain",
+  },
+  {
+    pattern: new RegExp(`\\b(?:${RUST_PROXIES})\\s+["']?\\+[^\\s"'\`,;)\\]]+`),
+    hint: "overrides rust-toolchain.toml via +toolchain",
+  },
+  {
+    pattern: new RegExp(`["'](?:${RUST_PROXIES})["']\\s*,\\s*["']\\+[^"']+["']`),
+    hint: "overrides rust-toolchain.toml via +toolchain",
+  },
+  {
+    pattern: /\bRUSTUP_TOOLCHAIN\s*=/,
+    hint: "sets RUSTUP_TOOLCHAIN, which overrides rust-toolchain.toml",
+  },
+  {
+    pattern: /^\s*RUSTUP_TOOLCHAIN\s*:/m,
+    hint: "sets RUSTUP_TOOLCHAIN in env, which overrides rust-toolchain.toml",
+  },
+  {
+    pattern: /["']RUSTUP_TOOLCHAIN["']\s*(?:\]\s*=|:)|\b(?:setdefault|putenv)\(\s*["']RUSTUP_TOOLCHAIN["']/,
+    hint: "sets RUSTUP_TOOLCHAIN, which overrides rust-toolchain.toml",
+  },
+  {
+    pattern: /\b(?:sh|win)\.rustup\.rs\b/,
+    hint: "installs rustup directly instead of using ./.github/actions/setup-ci-deps",
+  },
+];
+
+function rustToolchainActionViolations(file, text) {
+  const violations = [];
+  for (const block of parseStepsBlocks(text)) {
+    const priorSteps = new Map();
+    for (const step of block) {
+      const usesMatch = /^\s*-?\s*uses:\s*([^\s#]+)/m.exec(step);
+      if (usesMatch) {
+        const ref = usesMatch[1].replace(/^["']|["']$/g, "");
+        const repo = ref.split("@")[0];
+        if (!ref.startsWith("./") && !ref.startsWith("$/") && RUST_TOOLCHAIN_ACTION.test(repo)) {
+          const toolchain = extractWithToolchain(step);
+          const expr = toolchain ? STEP_OUTPUT_EXPR.exec(toolchain) : null;
+          if (!toolchain) {
+            violations.push(
+              `${file}: ${ref} must pass a toolchain read from rust-toolchain.toml (or use ./.github/actions/setup-ci-deps)`,
+            );
+          } else if (!expr) {
+            violations.push(
+              `${file}: ${ref} sets toolchain to ${JSON.stringify(toolchain)}; read the pin from rust-toolchain.toml (or use ./.github/actions/setup-ci-deps)`,
+            );
+          } else {
+            const sourceStep = priorSteps.get(expr[1]);
+            const sourceCode = sourceStep
+              ? sourceStep.split(/\r?\n/).map(stripInlineTomlComment).join("\n")
+              : "";
+            if (!/\brust-toolchain\.toml\b/.test(sourceCode)) {
+              violations.push(
+                `${file}: ${ref} reads steps.${expr[1]}, which does not read rust-toolchain.toml`,
+              );
+            }
+          }
+        }
+      }
+      const idMatch = /^\s*-?\s*id:\s*([^\s#]+)/m.exec(step);
+      if (idMatch) priorSteps.set(idMatch[1].replace(/^["']|["']$/g, ""), step);
+    }
+  }
+  return violations;
+}
+
+function unpinnedRustCommandViolations(file, text) {
+  const code = text.replace(/^\s*(?:#|\/\/).*\n/gm, "").replace(/\\\r?\n/g, " ");
+  const violations = [];
+  for (const { pattern, hint } of UNPINNED_COMMAND_RULES) {
+    const match = pattern.exec(code);
+    if (match) violations.push(`${file}: ${JSON.stringify(match[0].trim())} ${hint}`);
+  }
+  return violations;
+}
+
+const actions = walkFiles(join(__dirname, "..", "actions"), (_, name) => /^action\.ya?ml$/.test(name))
+  .sort()
+  .map((fullPath) => ({
+    file: relative(root, fullPath),
+    text: stripCommentLines(readFileSync(fullPath, "utf8")),
+  }));
+
+const automationScripts = [
+  ...walkFiles(
+    join(__dirname, "..", "scripts"),
+    (fullPath, name) => !name.endsWith(".test.cjs") && !relative(__dirname, fullPath).startsWith("tests"),
+  ),
+  ...walkFiles(join(root, "scripts"), () => true),
+  ...walkFiles(join(root, ".githooks"), () => true),
+  ...(existsSync(join(root, "Makefile")) ? [join(root, "Makefile")] : []),
+]
+  .sort()
+  .map((fullPath) => ({
+    file: relative(root, fullPath),
+    text: readFileSync(fullPath, "utf8"),
+  }));
+
+test("rust-toolchain.toml is the sole toolchain file and pins an exact X.Y.Z release", () => {
+  const found = walkFiles(root, (_, name) => name === "rust-toolchain" || name === "rust-toolchain.toml")
+    .map((fullPath) => relative(root, fullPath))
+    .sort();
+  assert.deepEqual(
+    found,
+    ["rust-toolchain.toml"],
+    `expected only root rust-toolchain.toml, found ${JSON.stringify(found)}`,
+  );
+  parsePinnedToolchainChannel(readFileSync(join(root, "rust-toolchain.toml"), "utf8"));
+});
+
+test("workflows, actions, and automation scripts follow rust-toolchain.toml and never ask for an unpinned Rust release", () => {
+  const violations = [];
+  for (const { file, text } of workflows) {
+    const rel = `.github/workflows/${file}`;
+    violations.push(...rustToolchainActionViolations(rel, text));
+    violations.push(...unpinnedRustCommandViolations(rel, text));
+  }
+  for (const { file, text } of actions) {
+    violations.push(...rustToolchainActionViolations(file, text));
+    violations.push(...unpinnedRustCommandViolations(file, text));
+  }
+  for (const { file, text } of automationScripts) {
+    violations.push(...unpinnedRustCommandViolations(file, text));
+  }
+  assert.deepEqual(violations, [], violations.join("\n"));
+});
+
+test("Rust toolchain pin checks reject unpinned releases and accept pinned setups", () => {
+  assert.equal(parsePinnedToolchainChannel('[toolchain]\nchannel = "1.100.1" # pinned\n'), "1.100.1");
+  for (const bad of [
+    '[toolchain]\nchannel = "stable"\n',
+    "[toolchain]\nchannel = 'beta'\n",
+    '[toolchain]\nchannel = "nightly-2026-12-25"\n',
+    '[toolchain]\nchannel = "1.100"\n',
+    '[toolchain]\nchannel = "1.100.1-x86_64-unknown-linux-gnu"\n',
+    '[other]\nchannel = "1.100.1"\n',
+    '[toolchain]\nchannel = "1.100.1"\nchannel = "1.101.0"\n',
+  ]) {
+    assert.throws(() => parsePinnedToolchainChannel(bad), `expected rejection for ${JSON.stringify(bad)}`);
+  }
+
+  for (const badAction of [
+    "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8\n      with:\n        toolchain: stable\n",
+    "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8\n      with:\n        toolchain: 1.100.1\n",
+    "runs:\n  using: composite\n  steps:\n    - uses: dtolnay/rust-toolchain@stable\n",
+    "jobs:\n  build:\n    steps:\n    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8\n      with: # comment\n        toolchain: stable\n",
+    "runs:\n  using: composite\n  steps:\n    - id: pin\n      run: echo channel=stable >> $GITHUB_OUTPUT # rust-toolchain.toml\n    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8\n      with:\n        toolchain: ${{ steps.pin.outputs.channel }}\n",
+  ]) {
+    assert.ok(rustToolchainActionViolations("fixture.yml", badAction).length > 0);
+  }
+
+  assert.deepEqual(
+    rustToolchainActionViolations(
+      "fixture.yml",
+      "runs:\n  using: composite\n  steps:\n    - id: rust\n      run: cat rust-toolchain.toml\n    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8\n      with: # keep pinned\n        toolchain: ${{ steps.rust.outputs.version }}\n",
+    ),
+    [],
+  );
+
+  for (const badCommand of [
+    "rustup toolchain install stable --profile minimal\n",
+    "rustup install --profile minimal nightly\n",
+    "rustup \\\n  default stable\n",
+    "rustup update\n",
+    "rustup target add --toolchain stable wasm32-unknown-unknown\n",
+    "cargo +stable install worker-build --version 0.9.0 --locked\n",
+    'subprocess.run(["cargo", "+stable", "run", "--locked"])\n',
+    "RUSTUP_TOOLCHAIN=stable worker-build --release .\n",
+    'process.env.RUSTUP_TOOLCHAIN = "stable"\n',
+    'os.environ.setdefault("RUSTUP_TOOLCHAIN", "stable")\n',
+    "env:\n  RUSTUP_TOOLCHAIN: stable\n",
+    "curl https://sh.rustup.rs | sh -s -- -y\n",
+  ]) {
+    assert.ok(
+      unpinnedRustCommandViolations("fixture", badCommand).length > 0,
+      `expected rejection for ${JSON.stringify(badCommand)}`,
+    );
+  }
+
+  assert.deepEqual(
+    unpinnedRustCommandViolations(
+      "fixture",
+      [
+        "rustup target add wasm32-unknown-unknown",
+        "cargo test --workspace --locked",
+        "unset RUSTUP_TOOLCHAIN",
+        'env.pop("RUSTUP_TOOLCHAIN", None)',
+        'echo "release_channel=stable" >> "$GITHUB_OUTPUT"',
+      ].join("\n"),
+    ),
+    [],
+  );
 });

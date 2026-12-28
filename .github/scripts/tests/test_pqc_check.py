@@ -18,11 +18,14 @@ class PqcLiveTest(unittest.TestCase):
         get_json.assert_not_called()
 
         host = next(host for host in pqc_check.owner_hosts() if not host.endswith(".workers.dev"))
-        get_json.return_value = (200, {"kex": "X25519", "tls": "owner-key"})
-        ok, message = pqc_check.live(f"https://{host}", "owner-key")
-        get_json.assert_called_once_with(host, "/v1/ops/tls", "owner-key")
-        self.assertFalse(ok)
-        self.assertNotIn("owner-key", message)
+        for kex in ("X25519", ["X25519"]):
+            with self.subTest(kex=kex):
+                get_json.reset_mock()
+                get_json.return_value = (200, {"kex": kex, "tls": "owner-key"})
+                ok, message = pqc_check.live(f"https://{host}", "owner-key")
+                get_json.assert_called_once_with(host, "/v1/ops/tls", "owner-key")
+                self.assertFalse(ok)
+                self.assertNotIn("owner-key", message)
 
 
 if __name__ == "__main__":

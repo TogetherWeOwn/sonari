@@ -624,6 +624,10 @@ async fn read_track(
 }
 
 #[cfg(test)]
+#[path = "audio_edition.rs"]
+mod album_edition;
+
+#[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
@@ -773,7 +777,7 @@ mod tests {
         }
     }
 
-    fn retained_store() -> impl Fn(&Job, &'static [u8]) -> &'static [u8] {
+    pub(super) fn retained_store<'a>() -> impl Fn(&Job, &'a [u8]) -> &'a [u8] {
         let tracks = RefCell::new(HashMap::from([(
             "audio/v1/42/6".to_owned(),
             b"legacy".as_slice(),
