@@ -152,8 +152,8 @@ test("test sites are swept every day", () => {
 // The names under `on:`, in any of the forms that GitHub accepts. An inline mapping also returns its inner keys.
 function triggers(text) {
   const [, inline, block] = /^["']?on["']?:(.*)\n((?:(?: .*)?\n)*)/m.exec(text);
-  const names = inline.replace(/#.*/, "").match(/\w+/g);
-  if (names) return names;
+  const flow = inline.replace(/#.*/, "").trim();
+  if (flow) return `${flow}\n${block.replace(/#.*/g, "")}`.match(/\w+/g) ?? [];
   const indent = /^ +/.exec(block)[0];
   return [...block.matchAll(new RegExp(`^${indent}(?:- *)?["']?(\\w+)`, "gm"))].map((m) => m[1]);
 }
@@ -179,6 +179,8 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
     "on:\n  workflow_run: # after CI\n    workflows: [CI]\n",
     "on:\n  - workflow_dispatch\n  - push\n",
     "on: [push, workflow_dispatch]\n",
+    "on: [workflow_dispatch,\n  push]\n",
+    "on: [\n  workflow_dispatch, push]\n",
     "on: push\n",
     "on: { push: { branches: [main] } }\n",
   ]) {
@@ -194,26 +196,32 @@ test("a release stops unless its commit is the head of main with a passed Check"
   t.after(() => rmSync(bin, { recursive: true }));
   writeFileSync(
     join(bin, "gh"),
-    '#!/usr/bin/env bash\ncase $2 in\n  */commits/main) echo "$MAIN" ;;\n  */check-runs\\?check_name=Check*) echo "$CHECKS" ;;\n  *) exit 1 ;;\nesac\n',
+    '#!/usr/bin/env bash\ncase $2 in\n  */commits/main) cat "$MAIN" ;;\n  */check-runs\\?check_name=Check*) echo "$CHECKS"; [[ -z $NEXT ]] || echo "$NEXT" > "$MAIN" ;;\n  *) exit 1 ;;\nesac\n',
     { mode: 0o755 },
   );
   const sha = "a".repeat(40);
-  const gate = (main, ...check_runs) =>
-    spawnSync("bash", [join(__dirname, "release-gate.sh")], {
+  // `next` is where main moves to while the gate reads the Check.
+  const gateWhile = (next, main, ...check_runs) => {
+    writeFileSync(join(bin, "main"), main && JSON.stringify({ sha: main }));
+    return spawnSync("bash", [join(__dirname, "release-gate.sh")], {
       encoding: "utf8",
       env: {
         PATH: `${bin}:${process.env.PATH}`,
         GITHUB_REPOSITORY: "o/r",
         GITHUB_SHA: sha,
-        MAIN: main && JSON.stringify({ sha: main }),
+        MAIN: join(bin, "main"),
+        NEXT: next && JSON.stringify({ sha: next }),
         CHECKS: JSON.stringify({ check_runs }),
       },
     });
+  };
+  const gate = (...answers) => gateWhile("", ...answers);
   const passed = { status: "completed", conclusion: "success" };
   assert.equal(gate(sha, passed).status, 0);
   const moved = gate("b".repeat(40), passed);
   assert.equal(moved.status, 1);
   assert.match(moved.stdout, /main is at b{40}/);
+  assert.equal(gateWhile("b".repeat(40), sha, passed).status, 1, "main moved while the gate read the Check");
   for (const [name, stopped] of Object.entries({
     failed: gate(sha, { status: "completed", conclusion: "failure" }),
     "still running": gate(sha, { status: "in_progress", conclusion: null }),
@@ -235,7 +243,7 @@ function ungatedJobs(text) {
       const all = steps(block);
       const secret = all.findIndex((step) => /secrets\./.test(step));
       const gate = all.findIndex(gateStep);
-      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate > secret));
+      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
     })
     .map(([name]) => name);
 }
