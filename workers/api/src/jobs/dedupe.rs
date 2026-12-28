@@ -49,7 +49,7 @@ impl ReplayKey {
 
     pub(super) fn record(&self, job: &mut Job, now: u64) -> Record {
         let expires_at = now + DAY_MS;
-        job.replay_until = Some(expires_at);
+        job.keep_until(expires_at);
         Record {
             id: job.id.clone(),
             body_hash: self.body_hash.clone(),

@@ -1,8 +1,8 @@
 use catalog_core::jobs::{
     utc_day, Acquire, Admission, CallbackNext, Claim, Completion, Job, JobStatus, Meta, Outcome,
-    Promotion, R2Usage, Retry, StoredFile, TaskState, TransferCheckpoint, UploadCheckpoint,
+    Promotion, R2Usage, Retry, StoredFile, TaskState, Ticket, TransferCheckpoint, UploadCheckpoint,
 };
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use futures_util::lock::Mutex;
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -13,7 +13,7 @@ use worker::{
     Method, Request, RequestInit, Response, Result, State, Storage, Stub,
 };
 
-use super::{consumer::Task, cover, dedupe, list, start};
+use super::{consumer::Task, cover, dedupe, list, start, tickets};
 use crate::{cost, cost::Traffic, keys::registry, now_ms, refresh, ApiError};
 
 const META: &str = "meta";
@@ -108,6 +108,21 @@ pub(crate) enum Command {
         job: Box<Job>,
         max_jobs_in_flight: u32,
         replay: Option<dedupe::ReplayKey>,
+    },
+    OpenTicket {
+        id: String,
+        ticket: Ticket,
+    },
+    /// Not a field of `Create`: a ledger of an older release would ignore the field and accept a
+    /// start that was closed.
+    CreateWithTicket {
+        job: Box<Job>,
+        max_jobs_in_flight: u32,
+        start: tickets::Start,
+    },
+    CloseTicket {
+        id: String,
+        label: String,
     },
     Replay {
         key: dedupe::ReplayKey,
@@ -261,6 +276,8 @@ pub(super) enum Created {
     Promoted(Box<Job>),
     Busy,
     Conflict,
+    Closed,
+    NoTicket,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -487,9 +504,28 @@ impl DurableObject for JobLedger {
             } => {
                 let _guard = self.creating.lock().await;
                 let created = self
-                    .create_job(&storage, *job, max_jobs_in_flight, replay)
+                    .create_job(&storage, *job, max_jobs_in_flight, replay, None)
                     .await?;
                 Response::from_json(&created)
+            }
+            Command::OpenTicket { id, ticket } => {
+                tickets::store(&storage, &id, &ticket).await?;
+                Response::from_json(&())
+            }
+            Command::CreateWithTicket {
+                job,
+                max_jobs_in_flight,
+                start,
+            } => {
+                let _guard = self.creating.lock().await;
+                let created = self
+                    .create_job(&storage, *job, max_jobs_in_flight, None, Some(start))
+                    .await?;
+                Response::from_json(&created)
+            }
+            Command::CloseTicket { id, label } => {
+                let _guard = self.creating.lock().await;
+                Response::from_json(&tickets::settle(&storage, &id, &label).await?)
             }
             Command::Replay {
                 key,
@@ -916,6 +952,7 @@ impl DurableObject for JobLedger {
             }
             Command::Sweep => {
                 self.sweep(&storage, now).await?;
+                tickets::prune(&storage, now).await?;
                 Response::from_json(&json!({}))
             }
         }
@@ -937,7 +974,15 @@ impl JobLedger {
         mut job: Job,
         cap: u32,
         replay: Option<dedupe::ReplayKey>,
+        start: Option<tickets::Start>,
     ) -> Result<Created> {
+        let mut claimed = None;
+        if let Some(start) = start {
+            match start.claim(storage, &job.key_sha256).await? {
+                Ok(claim) => claimed = Some(claim),
+                Err(answer) => return Ok(answer),
+            }
+        }
         if let Some(key) = &replay {
             if let Some(existing) =
                 dedupe::replay(storage, key, &job.key_sha256, &job.key, now_ms()).await?
@@ -961,8 +1006,14 @@ impl JobLedger {
                 promoted_meta = Some(meta);
             }
             let record = replay.as_ref().map(|key| key.record(&mut existing, now));
-            if promote || record.is_some() {
+            if promote || record.is_some() || claimed.is_some() {
+                if claimed.is_some() {
+                    existing.keep_until(now + RETENTION_MS);
+                }
                 let batch = job_batch(&existing)?;
+                if let Some(claimed) = claimed {
+                    claimed.bind(&batch, &existing.id, now)?;
+                }
                 if let Some(meta) = &promoted_meta {
                     batch_entry(&batch, META, meta)?;
                 }
@@ -990,6 +1041,9 @@ impl JobLedger {
         let batch = job_batch(&job)?;
         batch_entry(&batch, META, &meta)?;
         batch_entry(&batch, &usage_key, &counts)?;
+        if let Some(claimed) = claimed {
+            claimed.bind(&batch, &job.id, now)?;
+        }
         if let Some((key, record)) = replay.as_ref().zip(record.as_ref()) {
             batch_entry(&batch, &key.storage_key, record)?;
         }
@@ -1077,7 +1131,7 @@ async fn update<T>(
     Ok(result)
 }
 
-async fn meta(storage: &Storage) -> Result<Meta> {
+pub(super) async fn meta(storage: &Storage) -> Result<Meta> {
     Ok(storage.get(META).await?.unwrap_or_default())
 }
 
@@ -1098,7 +1152,7 @@ pub(super) async fn load(storage: &Storage, id: &str) -> Result<Option<Job>> {
     storage.get(&job_key(id)).await
 }
 
-/// Whether a later release told a caller that this job never runs again. Any value but null says so.
+/// Whether a caller was told that this job never runs again. Any value but null says so.
 async fn ended_for_good(storage: &Storage, id: &str) -> Result<bool> {
     let mark: Option<IgnoredAny> = storage.get(&ended_key(id)).await?;
     Ok(mark.is_some())
@@ -1148,7 +1202,7 @@ fn job_batch(job: &Job) -> Result<js_sys::Object> {
     Ok(batch)
 }
 
-fn batch_entry(batch: &js_sys::Object, key: &str, value: &impl Serialize) -> Result<()> {
+pub(super) fn batch_entry(batch: &js_sys::Object, key: &str, value: &impl Serialize) -> Result<()> {
     js_sys::Reflect::set(
         batch,
         &JsValue::from_str(key),
@@ -1201,9 +1255,19 @@ async fn add_usage(
 
 async fn prune(storage: &Storage, now: u64) -> Result<()> {
     let cutoff = now.saturating_sub(RETENTION_MS);
+    // Listed before the jobs, so the mark of a job that is created meanwhile stays.
+    let ended = keys(storage, ENDED_PREFIX).await?;
+    let mut kept = HashSet::new();
     for key in keys(storage, JOB_PREFIX).await? {
         let job: Option<Job> = storage.get(&key).await?;
         if job.is_none_or(|job| job.prunable(cutoff, now)) {
+            storage.delete(&key).await?;
+        } else {
+            kept.insert(key);
+        }
+    }
+    for key in ended {
+        if !kept.contains(&job_key(&key[ENDED_PREFIX.len()..])) {
             storage.delete(&key).await?;
         }
     }
@@ -1244,8 +1308,10 @@ fn job_key(id: &str) -> String {
 }
 
 /// Not a field of the job: a release that does not know the field drops it when it saves the job.
-fn ended_key(id: &str) -> String {
-    format!("job-ended:{id}")
+const ENDED_PREFIX: &str = "job-ended:";
+
+pub(super) fn ended_key(id: &str) -> String {
+    format!("{ENDED_PREFIX}{id}")
 }
 
 const RETAINED_PREFIX: &str = "retained:";

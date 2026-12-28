@@ -498,7 +498,7 @@
       "post": {
         "operationId": "retryDownloadJob",
         "summary": "Retry failed or cancelled tracks",
-        "description": "Use the same bearer key that created the job. A finished job with failed or cancelled tracks reopens under its existing ID and uses one in-flight job slot. The selected tracks receive a fresh attempt budget. Assets and completed tracks are left out of the retry. Files removed by cancellation remain unavailable. A duplicate request while the retry is active returns the current job without enqueuing extra work. A job that is still in its first run or has no tracks to retry returns 409. Reopening supersedes any pending callback. The next completion can send a new job.finished callback for the same ID.",
+        "description": "Use the same bearer key that created the job. A finished job with failed or cancelled tracks reopens under its existing ID and uses one in-flight job slot. The selected tracks receive a fresh attempt budget. Assets and completed tracks are left out of the retry. Files removed by cancellation remain unavailable. A duplicate request while the retry is active returns the current job without enqueuing extra work. A job that is still in its first run or has no tracks to retry returns 409. So does a job that a closed start reported as over. Reopening supersedes any pending callback. The next completion can send a new job.finished callback for the same ID.",
         "x-access": "download",
         "parameters": [{"$ref": "#/components/parameters/JobId"}],
         "responses": {
@@ -823,6 +823,79 @@
             },
             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
           },
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/starts": {
+      "post": {
+        "operationId": "openStart",
+        "summary": "Get an ID for one start",
+        "description": "Returns an ID that can start one job. Save the ID before you use it. If the reply to the start is lost, the ID still settles whether a job runs. The ID is kept for 30 days after it was opened or started its job. A server without this route answers 404.",
+        "x-access": "download",
+        "responses": {
+          "201": {
+            "description": "The ID. Nothing has started.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StartOpened"}}}
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      }
+    },
+    "/v1/starts/{id}": {
+      "post": {
+        "operationId": "startDownloadJob",
+        "summary": "Create a job once",
+        "description": "Takes the same body and gives the same answers as POST /v1/jobs, for the key that opened the start. Sending the same body again returns the same job. A different body returns 409. A closed start returns 410 and an unknown one 404. No job is created in any of those cases. Idempotency-Key is not read.",
+        "x-access": "download",
+        "parameters": [{"$ref": "#/components/parameters/StartId"}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/JobRequest"}}}
+        },
+        "responses": {
+          "202": {
+            "description": "The job of this start.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Job"}}}
+          },
+          "400": {"$ref": "#/components/responses/Error400"},
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
+          "409": {"$ref": "#/components/responses/Error409"},
+          "410": {"$ref": "#/components/responses/Error410"},
+          "411": {"$ref": "#/components/responses/Error411"},
+          "413": {"$ref": "#/components/responses/Error413"},
+          "422": {"$ref": "#/components/responses/Error422"},
+          "429": {"$ref": "#/components/responses/Error429"},
+          "500": {"$ref": "#/components/responses/Error500"},
+          "502": {"$ref": "#/components/responses/Error502"},
+          "503": {"$ref": "#/components/responses/Error503"}
+        }
+      },
+      "delete": {
+        "operationId": "closeStart",
+        "summary": "Settle a start",
+        "description": "Refuses every later attempt to use this start, and says whether its job may still run. It does not cancel the job. State closed is final. The start creates no job, and the job it returned has ended, takes no more audio and cannot be retried. State running means ask again later. A job that was stopped or retried can read running for up to 20 minutes after that. Any key with the label that opened the start can ask, so a replaced key can settle earlier starts. A 404 proves nothing about the start, so treat its job as running.",
+        "x-access": "download",
+        "parameters": [{"$ref": "#/components/parameters/StartId"}],
+        "responses": {
+          "200": {
+            "description": "Whether the start is over.",
+            "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StartClosing"}}}
+          },
+          "403": {"$ref": "#/components/responses/Error403"},
+          "404": {"$ref": "#/components/responses/Error404"},
+          "405": {"$ref": "#/components/responses/Error405"},
           "429": {"$ref": "#/components/responses/Error429"},
           "500": {"$ref": "#/components/responses/Error500"},
           "503": {"$ref": "#/components/responses/Error503"}
@@ -1697,6 +1770,13 @@
         "description": "Identifier returned when the job was created.",
         "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
       },
+      "StartId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Identifier returned when the start was opened.",
+        "schema": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
+      },
       "JobFileName": {
         "name": "name",
         "in": "path",
@@ -1835,7 +1915,7 @@
           "X-Request-Id": {"$ref": "#/components/headers/RequestId"},
           "Allow": {
             "description": "HTTP methods supported by this path.",
-            "schema": {"type": "string", "enum": ["GET", "GET, HEAD", "GET, POST", "GET, DELETE", "POST", "DELETE"]}
+            "schema": {"type": "string", "enum": ["GET", "GET, HEAD", "GET, POST", "GET, DELETE", "POST", "POST, DELETE", "DELETE"]}
           }
         },
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
@@ -1846,7 +1926,7 @@
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
       "Error410": {
-        "description": "A file recorded for the job is no longer available in storage.",
+        "description": "A file recorded for the job is no longer available in storage, or the start was closed.",
         "headers": {"X-Request-Id": {"$ref": "#/components/headers/RequestId"}},
         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}
       },
@@ -2087,6 +2167,7 @@
                   "session_unconfigured",
                   "session_upstream_error",
                   "session_upstream_rate_limited",
+                  "start_closed",
                   "storage_unavailable",
                   "track_not_in_album",
                   "track_restricted",
@@ -2416,6 +2497,16 @@
         "required": ["items", "total", "offset", "limit"]
       },
       "JobListStatus": {"type": "string", "enum": ["queued", "running", "done", "partial", "failed", "cancelled"]},
+      "StartOpened": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {"id": {"type": "string", "format": "uuid"}}
+      },
+      "StartClosing": {
+        "type": "object",
+        "required": ["state"],
+        "properties": {"state": {"type": "string", "enum": ["closed", "running"]}}
+      },
       "JobList": {
         "type": "object",
         "additionalProperties": false,
@@ -3461,6 +3552,7 @@
     "session_unconfigured": {"statuses": [503], "meaning": "The Worker has no configured owner sign-in.", "retryable": false},
     "session_upstream_error": {"statuses": [502], "meaning": "An upstream error prevented the owner session request from completing.", "retryable": true},
     "session_upstream_rate_limited": {"statuses": [503], "meaning": "The upstream rate-limited the owner session request.", "retryable": true},
+    "start_closed": {"statuses": [410], "meaning": "This start was closed, so it can no longer create a job.", "retryable": false},
     "storage_unavailable": {"statuses": [503], "meaning": "The Worker could not read the stored job file.", "retryable": true},
     "track_not_in_album": {"statuses": [422], "meaning": "At least one requested track does not belong to this album.", "retryable": false},
     "track_restricted": {
