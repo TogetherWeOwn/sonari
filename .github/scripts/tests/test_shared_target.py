@@ -29,11 +29,19 @@ def copy_cargo_configs(target_root):
                 shutil.copy(entry, dest / entry.name)
 
 
+def set_build_dir(directory, value):
+    (directory / ".cargo").mkdir()
+    (directory / ".cargo/config.toml").write_text(f'[build]\nbuild-dir = "{value}"\n')
+
+
 class SharedTargetTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.work = Path(directory.name)
+        host = Path(directory.name)
+        set_build_dir(host, "target/cache/{workspace-path-hash}")
+        self.work = host / "work"
+        self.work.mkdir()
         self.cargo_home = self.work / "cargo-home"
         self.cargo_home.mkdir()
         self.cargo_cache_home = self.work / "cargo-cache-home"
@@ -85,6 +93,7 @@ class SharedTargetTest(unittest.TestCase):
         case_dir = self.work / name
         shared = case_dir / "shared"
         shared.mkdir(parents=True)
+        set_build_dir(case_dir, shared)
         good = case_dir / "worktrees" / "good"
         broken = case_dir / "worktrees" / "broken"
         self.git(self.origin, "worktree", "add", "--detach", str(good), "good")
@@ -154,6 +163,18 @@ class SharedTargetTest(unittest.TestCase):
             good, broken, _ = self.worktree_pair("ignored")
         for tree in (good, broken):
             self.assertTrue((tree / ".cargo/config.toml").is_file(), "the tree would build without the config")
+
+    def test_an_inherited_build_dir_does_not_hide_a_missing_repository_config(self):
+        for index, cwd_rel in enumerate(("", *MEMBERS)):
+            with self.subTest(cwd=cwd_rel or "."):
+                good, broken, shared = self.worktree_pair(f"missing-{index}")
+                for tree in (good, broken):
+                    for config in list(tree.rglob(".cargo")):
+                        shutil.rmtree(config)
+                with self.assertRaisesRegex(
+                    AssertionError, "reused the good tree's build", msg="an inherited setting hid it"
+                ):
+                    self.assert_isolated(good, broken, shared, cwd_rel, CARGO_TARGET_DIR=str(shared))
 
 
 if __name__ == "__main__":
