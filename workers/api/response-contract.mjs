@@ -1227,8 +1227,8 @@ async function liveJobs(rig) {
 
 const MIB = 1024 * 1024;
 const LIVE = "GET /v1/jobs/{id}/live";
-/** Plays a live stream and hangs up after `length` bytes. */
-async function listen(rig, id, length, control = {}) {
+/** Plays a live stream and hangs up after `length` bytes. Calls `playing` when audio arrives. */
+async function listen(rig, id, length, control = {}, playing = () => {}) {
   const response = await rig.runtime.dispatchFetch(`${ORIGIN}/v1/jobs/${id}/live`, {
     headers: { Authorization: `Bearer ${SERVICE}`, "x-lab": JSON.stringify(control) },
   });
@@ -1236,6 +1236,7 @@ async function listen(rig, id, length, control = {}) {
   const chunks = [];
   let heard = 0;
   for await (const chunk of response.body) {
+    playing("playing");
     chunks.push(chunk);
     heard += chunk.length;
     if (heard >= length) break;
@@ -1310,11 +1311,12 @@ async function openLiveReads(rig) {
   // A retry starts another run while a listener waits for a part of this one. Waits are real here:
   // the reader checks the job after a second, so it never sees it cancelled, and stalls after 25.
   const first = rig.upstream.hold(MIB);
+  // A listener who hears nothing yet joins the retry instead, so the cancel waits for this one's audio.
   const params = { id: await make("843") };
-  await delay(200);
   const real = { set: { speed: 1 }, advance: 0 };
-  const cut = assert.rejects(listen(rig, params.id, Infinity, real)).then(() => "ended");
-  await delay(200);
+  const audio = Promise.withResolvers();
+  const cut = assert.rejects(listen(rig, params.id, Infinity, real, audio.resolve)).then(() => "ended");
+  assert.equal(await Promise.race([cut, audio.promise]), "playing", "a stream of the first run");
   await rig.send("DELETE /v1/jobs/{id}", 200, { params, ...real });
   await rig.send("POST /v1/jobs/{id}/retry", 202, { params, ...real });
   const late = delay(5_000, "still open", { ref: false });
