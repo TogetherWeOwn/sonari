@@ -103,7 +103,7 @@ test("a pull_request job that reads secrets runs only the default branch's code"
   }
 });
 
-test("production deploys only from main, one run at a time, never cancelled", () => {
+test("production deploys only from a production- tag, one run at a time, never cancelled", () => {
   const deploying = workflows.filter(
     ({ text }) => /^ {6}name: production$|deploy-worker\.py production/m.test(text),
   );
@@ -119,7 +119,7 @@ test("production deploys only from main, one run at a time, never cancelled", ()
     "deploys must share one fixed group and never cancel a running deploy",
   );
   for (const [name, block] of Object.entries(jobs(text))) {
-    assert.match(header(block), /^ {4}if: .*github\.ref == 'refs\/heads\/main'/m, `${name} deploys any ref`);
+    assert.match(header(block), /^ {4}if: .*startsWith\(github\.ref, 'refs\/tags\/production-'\)/m, `${name} deploys any ref`);
   }
 });
 

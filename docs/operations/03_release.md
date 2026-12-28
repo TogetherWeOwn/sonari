@@ -4,15 +4,19 @@ How Sonari ships. A merge to `main` changes nothing in production. A maintainer 
 
 ## Deploying
 
-Start a deploy of the head of `main` once its `Check` is green:
+Start a deploy of the head of `main` once its `Check` is green. Give the commit a `production-` tag of its own, then run the workflow on that tag:
 
 ```sh
-gh workflow run deploy-production.yml --ref main
+tag=production-$(date -u +%Y%m%d-%H%M%S)
+gh api 'repos/{owner}/{repo}/git/refs' -f ref="refs/tags/$tag" -f sha="$(gh api 'repos/{owner}/{repo}/commits/main' --jq .sha)"
+gh workflow run deploy-production.yml --ref "$tag"
 ```
 
-Nothing else starts `.github/workflows/deploy-production.yml`. It first runs `.github/scripts/release-gate.sh`, which stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. After that it packages the Worker, checks the key-policy pin, deploys to production, smoke-tests it and reads the effective key policies back, then posts the `deploy / production` commit status. Deploys run one at a time and a running one is never cancelled. One more run can wait; a newer one replaces it. The job fails after 15 minutes.
+The `production` environment admits only `production-*` tags. GitHub turns away a job from any branch, so an old run of `main` that GitHub starts late cannot put an earlier version live.
 
-There is no staging, no reviewed-SHA variable and no approval step. Required checks and reviews happen on the pull request. Watch errors after a deploy, then fix forward. To roll back, merge a revert and deploy it the same way. The same command redeploys `main` after a secret or variable change.
+Nothing else starts `.github/workflows/deploy-production.yml`. It first runs `.github/scripts/release-gate.sh`, which stops the run when `main` has moved on or its `Check` has not passed. Tag the new head and start again then; a rerun keeps the old commit. After that it packages the Worker, checks the key-policy pin, deploys to production, smoke-tests it and reads the effective key policies back, then posts the `deploy / production` commit status. Deploys run one at a time and a running one is never cancelled. One more run can wait; a newer one replaces it. The job fails after 15 minutes.
+
+There is no staging, no reviewed-SHA variable and no approval step. Required checks and reviews happen on the pull request. Watch errors after a deploy, then fix forward. To roll back, merge a revert and deploy it the same way. The same commands redeploy `main` after a secret or variable change.
 
 To try a change on Cloudflare before merging, label the pull request `preview`. `deploy-preview.yml` deploys a disposable `workers.dev` site keyed `pr<number>` and updates it on every push; removing the label or closing the pull request deletes it (`preview-cleanup.yml`, with the daily sweep as the retry). See [development](00_development.md#test-sites).
 
@@ -46,7 +50,7 @@ Set the repository variable `PAUSE_NIGHTLY=true` to stop scheduled nightlies. Th
 
 ## One-time setup
 
-1. Environments `production` and `test-sites` hold the Worker secrets and the Cloudflare token (see the step `env` blocks in `deploy-production.yml` and `deploy-preview.yml` for the names). `production` admits only `main` and has no reviewers or wait timer. `test-sites` admits `main` and `refs/pull/*/merge`. The token is static, so no OIDC federation is needed.
+1. Environments `production` and `test-sites` hold the Worker secrets and the Cloudflare token (see the step `env` blocks in `deploy-production.yml` and `deploy-preview.yml` for the names). `production` admits only the tag pattern `production-*`, no branch, and has no reviewers or wait timer. `test-sites` admits `main` and `refs/pull/*/merge`. The token is static, so no OIDC federation is needed.
 2. Repository variables: `CREDENTIALS_KV_ID`, `WORKERS_DEV_SUBDOMAIN` and `PRODUCTION_HOSTNAME`.
 3. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
 4. If `KEY_POLICIES` changes, update `REVIEWED_KEY_POLICIES_SHA256` in the `production` environment first ([key rotation](./08_key-rotation.md)); the deploy fails before uploading when they disagree.

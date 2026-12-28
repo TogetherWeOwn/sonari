@@ -14,7 +14,7 @@ concurrency:
 jobs:
   deploy_production:
     name: Deploy production
-    if: github.repository == 'TogetherWeOwn/sonari' && github.ref == 'refs/heads/main'
+    if: github.repository == 'TogetherWeOwn/sonari' && startsWith(github.ref, 'refs/tags/production-')
     runs-on: ${{ vars.CI_HEAVY_RUNNER == 'boat' && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
