@@ -43,7 +43,7 @@ const entry = `
 import { WorkerEntrypoint } from "cloudflare:workers";
 import * as compiled from "./index.js";
 
-const lab = { offset: 0, speed: 20, faults: [], env: {}, limiter: "open", reads: 0, late: null };
+const lab = { offset: 0, speed: 20, faults: [], env: {}, limiter: "open", reads: 0, late: null, deploy: null };
 const fail = (name) => {
   if (lab.faults.includes(name)) throw new Error("fixture fault: " + name);
 };
@@ -119,13 +119,22 @@ export class JobLedger {
         const at = await state.storage.getAlarm(...args);
         return at === null ? null : at + lab.offset;
       },
+      put: (...args) => {
+        if (Object.keys(Object(args[0])).some((key) => key.startsWith("job:"))) fail("save job");
+        return state.storage.put(...args);
+      },
     });
-    this.inner = new compiled.JobLedger(over(state, { storage }), env(bindings));
+    this.storage = state.storage;
+    this.open = () => { this.inner = new compiled.JobLedger(over(state, { storage }), env(bindings)); };
+    this.open();
   }
   async fetch(request) {
     const { pathname } = new URL(request.url);
     const op = pathname === "/command" ? (await request.clone().json()).op : pathname;
+    if (op === "/copy") { lab.copy = await this.storage.list(); return Response.json({}); }
+    if (op === "/restore") return this.restore();
     fail(op);
+    if (lab.deploy?.op === op) Object.assign(lab.env, lab.deploy.env);
     const reply = await this.inner.fetch(request);
     if (lab.late === op) {
       lab.late = null;
@@ -134,6 +143,13 @@ export class JobLedger {
     return reply;
   }
   alarm(...args) { return this.inner.alarm(...args); }
+  /** Puts the copy back and starts again. The alarm that comes back with it is the first to run. */
+  async restore() {
+    await this.storage.deleteAll();
+    for (const [key, value] of lab.copy) await this.storage.put(key, value);
+    this.open();
+    return Response.json({ alarm: await this.inner.alarm().then(() => "ran", () => "stopped") });
+  }
 }
 
 export default class extends WorkerEntrypoint {
@@ -147,14 +163,16 @@ export default class extends WorkerEntrypoint {
     if (control?.reads) return this.reads();
     if (control?.hangUp !== undefined) return this.hangUp(request, control.hangUp, control.late);
     if (control) {
-      Object.assign(lab, { faults: [], env: {}, limiter: "open", speed: 20 }, control.set);
+      Object.assign(lab, { faults: [], env: {}, limiter: "open", speed: 20, deploy: null }, control.set);
       lab.offset += control.advance ?? 0;
+      if (control.ledger) return this.ledger().fetch("https://ledger.internal" + control.ledger);
     }
     const response = await this.inner.fetch(request);
     await pass("reply");
     return response;
   }
   queue(batch) { return this.inner.queue(batch); }
+  ledger() { return this.env.JOB_LEDGER.get(this.env.JOB_LEDGER.idFromName("ledger")); }
   /** Hangs up as the "audio" arrives, or when the "reply" is built and not yet sent. Waits are real. */
   async leave(request, stage) {
     const headers = new Headers(request.headers);
@@ -168,7 +186,7 @@ export default class extends WorkerEntrypoint {
   }
   /** R2 reads the bucket received, and R2 reads in the ledger's totals. */
   async reads() {
-    const ledger = this.env.JOB_LEDGER.get(this.env.JOB_LEDGER.idFromName("ledger"));
+    const ledger = this.ledger();
     let counted = 0;
     // The clock can pass midnight during a run.
     for (const ago of [0, 86_400_000]) {
@@ -565,6 +583,8 @@ class Rig {
   rows = [];
   mismatches = [];
   count = 0;
+  /** Lab settings of each request that brings none. */
+  set = undefined;
 
   async start({ cache = false } = {}) {
     const module = (type, name, contents) => ({ type, path: here(`build/${name}`), contents });
@@ -643,8 +663,8 @@ class Rig {
   async send(id, expect, options = {}) {
     const operation = operationIds.get(id);
     const {
-      params = {}, query = {}, headers = {}, body, key = SERVICE, via = operation.method, url, set,
-      up = [], advance = 1_000,
+      params = {}, query = {}, headers = {}, body, key = SERVICE, via = operation.method, url,
+      set = this.set, up = [], advance = 1_000,
     } = options;
     const path = operation.path.replace(/\{(\w+)\}/g, (_, name) => encodeURIComponent(params[name] ?? "1"));
     const search = new URLSearchParams(query).toString();
@@ -1140,6 +1160,82 @@ async function startsRequired(rig) {
   assert.deepEqual(await self(over, 21), [undefined, undefined, true]);
 }
 
+/**
+ * The ledger goes back to an older copy, and a new `LEDGER_RESTORE` value says so. Meanwhile the
+ * service was told that its starts are closed, so nothing that they started may run again.
+ */
+async function restoredLedger(rig) {
+  const HOUR = 3_600_000;
+  const announce = (LEDGER_RESTORE) => { rig.set = { env: { STARTS_ONLY: "service", LEDGER_RESTORE } }; };
+  const ledger = async (action, set, advance = 0) => {
+    const control = { ledger: action, set: { ...rig.set, ...set }, advance };
+    const headers = { "x-lab": JSON.stringify(control) };
+    return (await rig.runtime.dispatchFetch(ORIGIN, { headers })).json();
+  };
+  const wait = async () => {
+    const { json } = await rig.send("GET /v1/keys/self", 200, { advance: HOUR });
+    assert.equal(json.jobs_without_start, 0);
+  };
+  const opened = async () => (await rig.send("POST /v1/starts", 201)).json.id;
+  const make = async (id, track, code, set) => (await rig.send("POST /v1/starts/{id}", code, {
+    params: { id }, body: { type: "track", id: track }, advance: 30_000, set: { ...rig.set, ...set },
+  })).json.id;
+  const states = async (...ids) => {
+    const found = [];
+    for (const id of ids) found.push((await rig.send("DELETE /v1/starts/{id}", 200, { params: { id } })).json.state);
+    return found;
+  };
+
+  announce("first");
+  await rig.send("GET /v1/keys/self", 200);
+  await wait();
+  const [started, unused] = [await opened(), await opened()];
+  const audio = rig.upstream.hold();
+  const job = await make(started, "100", 202);
+  await audio.reached;
+  await ledger("/copy");
+  audio.release();
+  await rig.settled(job);
+  await rig.settled(await make(unused, "101", 202));
+  const newer = await opened();
+  const all = [started, unused, newer];
+  assert.deepEqual(await states(...all), ["closed", "closed", "closed"]);
+
+  // The second time, the ledger stops halfway through ending the earlier work.
+  for (const [value, faults, alarm] of [["second", [], "ran"], ["third", ["save job"], "stopped"]]) {
+    announce(value);
+    assert.deepEqual(await ledger("/restore", { faults }, 13 * HOUR), { alarm });
+    const { json } = await rig.send("GET /v1/jobs/{id}", 200, { params: { id: job } });
+    assert.deepEqual([json.status, json.failure_reason], ["cancelled", "ledger_restored"], value);
+    await make(unused, "101", "start_closed");
+    assert.deepEqual(await states(...all), ["running", "running", "running"]);
+    await wait();
+    assert.deepEqual(await states(...all), ["closed", "closed", "closed"]);
+    await rig.send("POST /v1/jobs/{id}/retry", "job_not_retryable", { params: { id: job } });
+    await make(unused, "101", "start_closed");
+  }
+
+  // A key can lose its right or its limit while its request is on the way to the ledger.
+  const again = await make(await opened(), "102", 202);
+  await rig.send("DELETE /v1/jobs/{id}", 200, { params: { id: again } });
+  const { release } = rig.upstream.hold();
+  const last = await make(await opened(), "103", 202);
+  const { service, ...others } = policies;
+  for (const now of [
+    { ...others, service: { ...service, max_jobs_in_flight: 1 } },
+    { ...others, service: { ...service, revoked: true } },
+    { ...others, renamed: service },
+  ]) {
+    const deploy = (op) => ({ deploy: { op, env: { KEY_POLICIES: JSON.stringify(now) } } });
+    await make(await opened(), "104", "jobs_in_flight_limit", deploy("create_with_ticket"));
+    await rig.send("POST /v1/jobs/{id}/retry", "jobs_in_flight_limit", {
+      params: { id: again }, set: { ...rig.set, ...deploy("retry") },
+    });
+  }
+  release();
+  assert.equal((await rig.settled(last)).status, "done");
+}
+
 async function playlistJobs(rig) {
   const id = "POST /v1/jobs";
   const wrapped = (tracks) => ({ up: [[/playlist\/get/, { body: { ...playlist(), tracks } }]] });
@@ -1518,7 +1614,7 @@ async function cached(rig) {
 
 const stages = {
   parameters, gates, "provider failures": providerFailures, sessions, "track files": trackFiles, batches,
-  "starts required": startsRequired,
+  "starts required": startsRequired, "restored ledger": restoredLedger,
   "job requests": jobRequests, starts, "playlist jobs": playlistJobs, "job states": jobStates,
   "stored files": storedFiles, "live jobs": liveJobs, callbacks, keys, canary, "cached replies": cached,
   "live reads": liveReads, "open live reads": openLiveReads,
