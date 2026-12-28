@@ -100,12 +100,14 @@ pub(super) async fn equivalent(
     env: &Env,
     requested: &Job,
     usage: &mut R2Usage,
+    mut seen: impl FnMut(&Job),
 ) -> Result<Option<Job>> {
     if requested.kind() == JobKind::Playlist {
         return Ok(None);
     }
     let mut candidates = Vec::new();
     list::visit_jobs(storage, |job| {
+        seen(&job);
         if job.owned_by(&requested.key_sha256) && reusable(&job) && same_media(&job, requested) {
             candidates.push(job);
         }

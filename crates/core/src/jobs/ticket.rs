@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Job, Meta, LEASE_MS};
+use super::{Job, Meta, LEASE_MS, OWNER};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Ticket {
@@ -38,6 +38,13 @@ pub fn ticket_id(now: u64, random: &str) -> String {
     format!("{}-{}-7{}", &time[..8], &time[8..], &random[15..])
 }
 
+/// When a ticket with this ID was opened. Other IDs have no time.
+pub fn ticket_time(id: &str) -> Option<u64> {
+    let time = [id.get(..8)?, id.get(9..13)?].concat();
+    let made_here = id.as_bytes().get(14) == Some(&b'7');
+    u64::from_str_radix(&time, 16).ok().filter(|_| made_here)
+}
+
 impl Job {
     pub fn keep_until(&mut self, until: u64) {
         self.replay_until = self.replay_until.max(Some(until));
@@ -48,14 +55,28 @@ impl Meta {
     /// Whether nothing of this job can still run. A stopped run can leave work behind for up to one
     /// lease. Artwork is part of that work and has no lease, so a retry does not end the wait.
     pub fn at_rest(&self, job: &Job, now: u64) -> bool {
+        self.rests_since(job, now).is_some()
+    }
+
+    /// Since when nothing of this job can run, or `None` while something can.
+    pub fn rests_since(&self, job: &Job, now: u64) -> Option<u64> {
+        let finished_at = job.finished_at?;
         let stopped_at = job.failure_reason.as_ref().and(job.finished_at);
         let left_behind = job.retry_started_at.max(stopped_at);
-        job.finished_at.is_some()
-            && left_behind.is_none_or(|at| at + LEASE_MS <= now)
-            && !self
-                .leases
-                .iter()
-                .any(|lease| lease.job == job.id && lease.until > now)
+        let leases = self.leases.iter().filter(|lease| lease.job == job.id);
+        let over = leases
+            .map(|lease| lease.until)
+            .chain(left_behind.map(|at| at + LEASE_MS))
+            .max();
+        over.is_none_or(|at| at <= now)
+            .then(|| finished_at.max(over.unwrap_or_default()))
+    }
+
+    /// Whether a service's job can still run, also a live, cancelled or old one. One service at a
+    /// time may download, so a job of another label is what an earlier one left behind. The owner's
+    /// jobs are apart.
+    pub fn occupies(&self, job: &Job, now: u64) -> bool {
+        job.key != OWNER && !self.at_rest(job, now)
     }
 }
 
@@ -139,6 +160,10 @@ mod tests {
         assert!(job.is_terminal());
         assert!(!meta.at_rest(&job, 30 + LEASE_MS - 1));
         assert!(meta.at_rest(&job, 30 + LEASE_MS));
+        assert!(meta.occupies(&job, 30 + LEASE_MS - 1));
+        assert!(!meta.occupies(&job, 30 + LEASE_MS));
+        job.key = OWNER.into();
+        assert!(!meta.occupies(&job, 30));
     }
 
     #[test]
@@ -163,6 +188,10 @@ mod tests {
         assert!(valid_job_id(&at(1_798_000_000_000)));
         assert!(at(1_798_000_000_000) < at(1_798_000_000_001));
         assert!(at(0xffff) < at(0x1_0000));
+        assert_eq!(ticket_time(&at(0x0192_ab34_cd56)), Some(0x0192_ab34_cd56));
+        for other in [RANDOM, "", "0192ab34"] {
+            assert_eq!(ticket_time(other), None);
+        }
     }
 
     #[test]
