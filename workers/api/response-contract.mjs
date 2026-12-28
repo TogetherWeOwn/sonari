@@ -1068,6 +1068,12 @@ async function abandonedRequests(rig) {
   rig.upstream.standing = [];
   await hangUp(`/v1/jobs/${failed}/retry`, "retry");
   assert.equal((await rig.settled(failed)).status, "done");
+  const start = (await rig.send("POST /v1/starts", 201)).json.id;
+  await hangUp(`/v1/starts/${start}`, "create_with_ticket", track("414"));
+  const again = await rig.send("POST /v1/starts/{id}", 202, {
+    params: { id: start }, body: track("414"), advance: 30_000,
+  });
+  assert.equal((await rig.settled(again.json.id)).status, "done");
 }
 
 async function starts(rig) {

@@ -227,7 +227,7 @@ async fn handle(
 
     // These save a job before they queue its work, so they also finish when the caller hangs up.
     let (_unfinished, finished) = oneshot::channel::<()>();
-    if matches!(route, Route::Jobs | Route::JobRetry(_)) {
+    if matches!(route, Route::Jobs | Route::JobRetry(_) | Route::Start(_)) {
         ctx.wait_until(async move {
             let _ = finished.await;
         });
