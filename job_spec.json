@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-work-214-start-link-r1-a1-8baa4cb809ff",
+  "mode": "patch",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-work-214-start-link-r1",
+  "repo": "TogetherWeOwn/sonari",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "b8e6b5218cf67f9994f13f06817be9bc4962b92a",
+  "setup": "full",
+  "start_by": 1798534085,
+  "task": "job-work-214-start-link-r1",
+  "timeout_seconds": 3600
+}
