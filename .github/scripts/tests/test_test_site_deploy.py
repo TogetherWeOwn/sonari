@@ -264,6 +264,119 @@ class TestSiteDeploy(unittest.TestCase):
         self.assertIn("global_fetch_strictly_public", config["compatibility_flags"])
 
     @patch.dict(os.environ, {
+        "GITHUB_SHA": "c" * 40, "TEST_SITE_SHA": "a" * 40, "CREDENTIALS_KV_ID": "b" * 32,
+        "PRODUCTION_HOSTNAME": "catalog-api.pyr8zdl.com", "WORKERS_DEV_SUBDOMAIN": "account",
+        "OWNER_API_KEY": "o" * 32, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
+        "COST_ANALYTICS_TOKEN": "fake",
+    })
+    @patch.object(deploy, "report_pqc")
+    @patch.object(deploy, "smoke_canary")
+    @patch.object(deploy, "smoke")
+    @patch.object(deploy, "Cloudflare")
+    @patch.object(deploy, "cloudflare_write", return_value={})
+    @patch.object(deploy, "cloudflare")
+    @patch.object(deploy.subprocess, "run")
+    def test_production_deploy_uploads_workers_issues_and_survives_live_settings_readback(
+        self, run, cloudflare, _write, cloudflare_client, smoke, smoke_canary, report_pqc
+    ):
+        captured = {}
+
+        def fake_run(cmd, **_kwargs):
+            captured["cmd"] = cmd
+            captured["config"] = json.loads(Path(cmd[cmd.index("--config") + 1]).read_text())
+            return subprocess.CompletedProcess(cmd, 0)
+
+        run.side_effect = fake_run
+        queues = (
+            ("catalog-api-jobs", 1),
+            ("catalog-api-jobs-copy", 3),
+            ("catalog-api-jobs-live", 1),
+            ("catalog-api-jobs-live-2", 1),
+        )
+        queue_entries = [{"queue_id": f"q-{i}", "queue_name": name} for i, (name, _) in enumerate(queues)]
+        queue_by_path = {
+            f"queues/q-{i}": {
+                "queue_id": f"q-{i}",
+                "queue_name": name,
+                "consumers": [{
+                    "type": "worker",
+                    "script_name": "catalog-api",
+                    "settings": {"max_concurrency": concurrency},
+                }],
+            }
+            for i, (name, concurrency) in enumerate(queues)
+        }
+
+        def fake_cloudflare(path, **_kwargs):
+            if path.startswith("/zones?"):
+                return [{"id": "f" * 32}]
+            if path.startswith("/zones/") or path.endswith("/routes"):
+                return []
+            if path.endswith("/settings"):
+                return {"bindings": [], "observability": {"enabled": True}}
+            if path.endswith("/lifecycle"):
+                return deploy.LIFECYCLE
+            if path.endswith("/domains/managed"):
+                return {"enabled": False}
+            if path.endswith("/domains/custom"):
+                return {"domains": []}
+            if "/r2/buckets/" in path:
+                return {}
+            if "/queues?" in path:
+                return [{"queue_name": name} for name, _ in queues] + [{"queue_name": "catalog-api-jobs-dead"}]
+            if path.endswith("/subdomain"):
+                return {"enabled": False, "previews_enabled": False}
+            if "/workers/domains?" in path:
+                return [{"hostname": "catalog-api.pyr8zdl.com", "service": "catalog-api", "previews_enabled": False}]
+            raise AssertionError(f"unexpected cloudflare call: {path}")
+
+        cloudflare.side_effect = fake_cloudflare
+        live_settings = {
+            "bindings": [{"type": "plain_text", "name": "QOBUZ_MAX_CONCURRENCY", "text": "1"}],
+        }
+        cf = cloudflare_client.return_value
+        cf.get_all.return_value = queue_entries
+
+        def cf_read(path):
+            if path == "workers/scripts/catalog-api/settings":
+                return {**live_settings, "observability": captured["config"]["observability"]}
+            return queue_by_path[path]
+
+        cf.read.side_effect = cf_read
+
+        with patch.object(sys, "argv", ["deploy-worker.py", "production"]), redirect_stdout(io.StringIO()):
+            deploy.main()
+
+        self.assertEqual(captured["cmd"][:4], ["npx", "--yes", "wrangler@4.170.0", "deploy"])
+        expected = {
+            "enabled": True,
+            "head_sampling_rate": 1,
+            "redact_query_string": True,
+            "issues": {"enabled": True},
+            "logs": {"enabled": True, "invocation_logs": False},
+            "traces": {"enabled": True, "head_sampling_rate": 0.05},
+        }
+        self.assertEqual(captured["config"]["observability"], expected)
+        smoke.assert_called_once()
+        smoke_canary.assert_called_once()
+        report_pqc.assert_called_once()
+
+        for rollback_obs in (
+            {k: v for k, v in expected.items() if k != "issues"},
+            {**expected, "issues": {"enabled": False}},
+        ):
+            cf.read.side_effect = lambda path, obs=rollback_obs: (
+                {**live_settings, "observability": obs}
+                if path == "workers/scripts/catalog-api/settings"
+                else queue_by_path[path]
+            )
+            with redirect_stdout(io.StringIO()):
+                deploy.verify_transfer_concurrency(captured["config"])
+
+        self.assertNotIn("issues", deploy.worker_config(True)["observability"])
+        self.assertNotIn("issues", deploy.worker_config(True, "pr42")["observability"])
+
+    @patch.dict(os.environ, {
         "GITHUB_SHA": "c" * 40, "CREDENTIALS_KV_ID": "b" * 32,
         "PRODUCTION_HOSTNAME": "catalog-api.pyr8zdl.com", "WORKERS_DEV_SUBDOMAIN": "account",
         "OWNER_API_KEY": "o" * 32, "CLOUDFLARE_API_TOKEN": "fake", "CLOUDFLARE_ACCOUNT_ID": "account",
