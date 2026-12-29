@@ -11,6 +11,9 @@ enabled = true
 head_sampling_rate = 1
 redact_query_string = true
 
+[observability.issues]
+enabled = true
+
 # Structured request logs only: invocation logs would record request URLs, and file links
 # carry their signature in the query string.
 [observability.logs]
