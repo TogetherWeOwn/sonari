@@ -290,10 +290,10 @@ impl Observability {
     }
 
     async fn routes(&self) -> Option<BTreeMap<ReportRoute, DailyActivity>> {
-        collect_routes(&self.script, |parameters| self.query(parameters)).await
+        collect_routes(&self.script, self.start, self.end, |body| self.query(body)).await
     }
 
-    async fn query(&self, parameters: Value) -> Option<Vec<Calculation>> {
+    async fn query(&self, body: Value) -> Option<Vec<Calculation>> {
         let headers = Headers::new();
         headers
             .set("Authorization", &format!("Bearer {}", self.token))
@@ -303,17 +303,7 @@ impl Observability {
         init.with_method(Method::Post)
             .with_headers(headers)
             .with_redirect(RequestRedirect::Manual)
-            .with_body(Some(
-                json!({
-                    "queryId": "catalog-daily-cost",
-                    "dry": true,
-                    "view": "calculations",
-                    "timeframe": {"from": self.start, "to": self.end - 1},
-                    "parameters": parameters,
-                })
-                .to_string()
-                .into(),
-            ));
+            .with_body(Some(body.to_string().into()));
         let request = Request::new_with_init(&self.endpoint, &init).ok()?;
         let timeout = AbortSignal::from(web_sys::AbortSignal::timeout_with_u32(20_000));
         let mut response = crate::outbound::send(request, &timeout).await.ok()?;
@@ -325,36 +315,61 @@ impl Observability {
     }
 }
 
+fn query_body(start: u64, end: u64, mut parameters: Value, limit: Option<usize>) -> Value {
+    let mut body = json!({
+        "queryId": "catalog-daily-cost",
+        "dry": true,
+        "view": "calculations",
+        "timeframe": {"from": start, "to": end.saturating_sub(1)},
+    });
+    if let Some(limit) = limit {
+        body["limit"] = json!(limit);
+        parameters["limit"] = json!(limit);
+    }
+    body["parameters"] = parameters;
+    body
+}
+
 async fn collect_routes<F, Fut>(
     script: &str,
+    start: u64,
+    end: u64,
     query: F,
 ) -> Option<BTreeMap<ReportRoute, DailyActivity>>
 where
     F: Fn(Value) -> Fut,
     Fut: Future<Output = Option<Vec<Calculation>>>,
 {
-    let limit = ReportRoute::group_limit();
+    let limit = Some(ReportRoute::group_limit());
     let mut calculations = vec![json!({"operator": "count"})];
     calculations.extend(COUNTERS.map(|field| calculation("sum", &format!("cost.{field}"))));
-    let activity = query(json!({
-        "filters": [
-            filter("$metadata.service", "string", "eq", script),
-            {"key": "cost.upstream_calls", "type": "number", "operation": "exists"}
-        ],
-        "calculations": calculations,
-        "groupBys": [{"value": "route", "type": "string"}],
-        "limit": limit,
-    }));
-    let revalidations = query(json!({
-        "filters": [
-            filter("$metadata.service", "string", "eq", script),
-            filter("event", "string", "eq", REVALIDATE_EVENT),
-            {"key": "route", "type": "string", "operation": "exists"}
-        ],
-        "calculations": [calculation("sum", "upstream_calls")],
-        "groupBys": [{"value": "route", "type": "string"}],
-        "limit": limit,
-    }));
+    let activity = query(query_body(
+        start,
+        end,
+        json!({
+            "filters": [
+                filter("$metadata.service", "string", "eq", script),
+                {"key": "cost.upstream_calls", "type": "number", "operation": "exists"}
+            ],
+            "calculations": calculations,
+            "groupBys": [{"value": "route", "type": "string"}],
+        }),
+        limit,
+    ));
+    let revalidations = query(query_body(
+        start,
+        end,
+        json!({
+            "filters": [
+                filter("$metadata.service", "string", "eq", script),
+                filter("event", "string", "eq", REVALIDATE_EVENT),
+                {"key": "route", "type": "string", "operation": "exists"}
+            ],
+            "calculations": [calculation("sum", "upstream_calls")],
+            "groupBys": [{"value": "route", "type": "string"}],
+        }),
+        limit,
+    ));
     let (activity, revalidations) = join(activity, revalidations).await;
     let routes = activity_by_route(activity?, revalidations?)?;
     let query = &query;
@@ -362,7 +377,7 @@ where
         stream::iter(routes)
             .map(|(route, mut activity)| async move {
                 activity.cpu = match cpu_parameters(script, route) {
-                    Some(parameters) => query(parameters)
+                    Some(parameters) => query(query_body(start, end, parameters, None))
                         .await
                         .and_then(|rows| Cpu::from_calculations(&rows))
                         .unwrap_or_default(),
@@ -502,6 +517,7 @@ fn activity_by_route(
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeSet;
     use std::future::ready;
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
@@ -510,6 +526,26 @@ mod tests {
     use crate::cost::Activity;
 
     const SCRIPT: &str = "catalog-api";
+    const START: u64 = DAY;
+    const END: u64 = 2 * DAY;
+    const CLOUDFLARE_DEFAULT_TOP_LIMIT: usize = 50;
+    const CLOUDFLARE_DEFAULT_PARAM_LIMIT: usize = 10;
+    const CLOUDFLARE_MAX_LIMIT: usize = 2000;
+
+    fn parse_limit(container: &Value, default: usize) -> usize {
+        let Some(value) = container.get("limit") else {
+            return default;
+        };
+        let limit = value
+            .as_u64()
+            .unwrap_or_else(|| panic!("limit must be a non-negative integer, got {value}"))
+            as usize;
+        assert!(
+            limit <= CLOUDFLARE_MAX_LIMIT,
+            "limit {limit} exceeds Cloudflare max {CLOUDFLARE_MAX_LIMIT}"
+        );
+        limit
+    }
 
     struct SyntheticTelemetry {
         records: Vec<Value>,
@@ -564,8 +600,39 @@ mod tests {
             }));
         }
 
-        fn query(&self, parameters: Value) -> Option<Vec<Calculation>> {
-            self.queries.borrow_mut().push(parameters.clone());
+        fn push_non_cpu_trace(&mut self, service: &str, path: Option<&str>, handler: &str) {
+            let mut record = json!({
+                "$metadata.service": service,
+                "cloudflare.handler_type": handler,
+            });
+            if let Some(path) = path {
+                record["url.path"] = json!(path);
+            }
+            self.records.push(record);
+        }
+
+        fn push_event_with_upstream_calls(
+            &mut self,
+            service: &str,
+            event: &str,
+            route: &str,
+            upstream_calls: u64,
+        ) {
+            self.records.push(json!({
+                "$metadata.service": service,
+                "event": event,
+                "route": route,
+                "upstream_calls": upstream_calls,
+            }));
+        }
+
+        fn query(&self, body: Value) -> Option<Vec<Calculation>> {
+            assert_eq!(body["queryId"], "catalog-daily-cost");
+            assert_eq!(body["dry"], true);
+            assert_eq!(body["view"], "calculations");
+            assert_eq!(body["timeframe"], json!({"from": START, "to": END - 1}));
+            self.queries.borrow_mut().push(body.clone());
+            let parameters = &body["parameters"];
             let filters = compile_filters(parameters["filters"].as_array().unwrap());
             let matching: Vec<&Value> = self
                 .records
@@ -577,20 +644,19 @@ mod tests {
                 .and_then(Value::as_array)
                 .and_then(|groups| groups.first())
                 .map(|group| group["value"].as_str().unwrap());
-            let limit = parameters
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize);
             let mut groups: BTreeMap<Option<String>, Vec<&Value>> = BTreeMap::new();
             if let Some(field) = group_key {
+                let top_limit = parse_limit(&body, CLOUDFLARE_DEFAULT_TOP_LIMIT);
+                let param_limit = parse_limit(parameters, CLOUDFLARE_DEFAULT_PARAM_LIMIT);
                 for record in matching {
                     if let Some(key) = field_value(record, field).and_then(Value::as_str) {
                         groups.entry(Some(key.to_owned())).or_default().push(record);
                     }
                 }
-                if let Some(limit) = limit {
-                    groups = groups.into_iter().take(limit).collect();
-                }
+                groups = groups
+                    .into_iter()
+                    .take(top_limit.min(param_limit))
+                    .collect();
             } else if !matching.is_empty() {
                 groups.insert(None, matching);
             }
@@ -607,6 +673,7 @@ mod tests {
             self.queries
                 .borrow()
                 .iter()
+                .map(|body| &body["parameters"])
                 .filter(|params| params.get("groupBys").is_none())
                 .map(|params| {
                     let filters = params["filters"].as_array().unwrap();
@@ -627,9 +694,18 @@ mod tests {
                 .collect()
         }
 
+        fn grouped_queries(&self) -> Vec<Value> {
+            self.queries
+                .borrow()
+                .iter()
+                .filter(|body| body["parameters"].get("groupBys").is_some())
+                .cloned()
+                .collect()
+        }
+
         fn collect(&self) -> BTreeMap<ReportRoute, DailyActivity> {
-            let mut future = pin!(collect_routes(SCRIPT, |parameters| ready(
-                self.query(parameters)
+            let mut future = pin!(collect_routes(SCRIPT, START, END, |body| ready(
+                self.query(body)
             )));
             let mut cx = Context::from_waker(Waker::noop());
             match future.as_mut().poll(&mut cx) {
@@ -963,11 +1039,31 @@ mod tests {
         telemetry.push_activity_only(SCRIPT, CREDENTIAL_REFRESH, 1);
 
         let report = telemetry.collect();
-        assert_eq!(
-            report.len(),
-            ReportRoute::group_limit(),
-            "daily report dropped groups; check ReportRoute::group_limit in workers/api/src/cost/report.rs"
+        let mut expected_keys: BTreeSet<ReportRoute> = expected_routes
+            .iter()
+            .map(|(parsed, _, _)| *parsed)
+            .collect();
+        expected_keys.extend([
+            ReportRoute::Scheduled,
+            ReportRoute::Queue,
+            ReportRoute::CredentialRefresh,
+            ReportRoute::Unmatched,
+        ]);
+        assert!(
+            expected_keys.len() > CLOUDFLARE_DEFAULT_TOP_LIMIT,
+            "route count must exceed Cloudflare's default limit of {CLOUDFLARE_DEFAULT_TOP_LIMIT}"
         );
+        let actual_keys: BTreeSet<ReportRoute> = report.keys().copied().collect();
+        assert_eq!(
+            actual_keys, expected_keys,
+            "daily report dropped groups; check ReportRoute::group_limit and query limits in workers/api/src/cost/report.rs"
+        );
+        let grouped_queries = telemetry.grouped_queries();
+        assert_eq!(grouped_queries.len(), 2);
+        for query in &grouped_queries {
+            assert_eq!(query["limit"], json!(expected_keys.len()));
+            assert_eq!(query["parameters"]["limit"], json!(expected_keys.len()));
+        }
         let cpu_queries = telemetry.cpu_queries();
         assert_eq!(
             cpu_queries.len(),
@@ -1020,6 +1116,8 @@ mod tests {
             "/v1/keys/self/extra",
             "/v1/keys/self//",
             "/v1/playlists/featured/extra",
+            "/V1/keys/k01",
+            "/HEALTH",
         ] {
             let record = json!({
                 "$metadata.service": SCRIPT,
@@ -1132,5 +1230,83 @@ mod tests {
         assert_eq!(cpu.cpu_samples, Some(9));
         assert_eq!(cpu.cpu_ms_p50, Some(6.0));
         assert_eq!(cpu.cpu_ms_p95, Some(27.0));
+    }
+
+    #[test]
+    fn daily_report_matches_cpu_paths_case_sensitively() {
+        let mut telemetry = SyntheticTelemetry::new();
+        telemetry.push_request(SCRIPT, "/v1/keys/k01", 220.0);
+        telemetry.push_request(SCRIPT, "/health", 5.0);
+        telemetry.push_request(SCRIPT, "/V1/keys/k01", 999.0);
+        telemetry.push_request(SCRIPT, "/HEALTH", 999.0);
+        assert_eq!(Route::from_path("/V1/keys/k01").name(), "unmatched");
+        assert_eq!(Route::from_path("/HEALTH").name(), "unmatched");
+
+        let report = telemetry.collect();
+        let keys = &report[&route("/v1/keys/:id")];
+        assert_eq!(keys.cpu.cpu_samples, Some(1));
+        assert_eq!(keys.cpu.cpu_ms_p50, Some(220.0));
+        assert_eq!(keys.cpu.cpu_ms_p95, Some(220.0));
+        let health = &report[&route("/health")];
+        assert_eq!(health.cpu.cpu_samples, Some(1));
+        assert_eq!(health.cpu.cpu_ms_p50, Some(5.0));
+        assert_eq!(report[&ReportRoute::Unmatched].invocations, 2.0);
+        assert_eq!(report[&ReportRoute::Unmatched].cpu.cpu_samples, None);
+    }
+
+    #[test]
+    fn daily_report_excludes_records_without_cpu_time_from_cpu_samples() {
+        let mut telemetry = SyntheticTelemetry::new();
+        telemetry.push_request(SCRIPT, "/v1/keys/k01", 220.0);
+        telemetry.push_non_cpu_trace(SCRIPT, Some("/v1/keys/k01"), "fetch");
+        telemetry.push_handler(SCRIPT, "scheduled", 12.0);
+        telemetry.push_non_cpu_trace(SCRIPT, None, "scheduled");
+        telemetry.push_activity_only(SCRIPT, "/health", 0);
+        telemetry.push_non_cpu_trace(SCRIPT, Some("/health"), "fetch");
+
+        let report = telemetry.collect();
+        let keys = &report[&route("/v1/keys/:id")];
+        assert_eq!(keys.cpu.cpu_samples, Some(1));
+        assert_eq!(keys.cpu.cpu_ms_p50, Some(220.0));
+        assert_eq!(keys.cpu.cpu_ms_p95, Some(220.0));
+        let scheduled = &report[&ReportRoute::Scheduled];
+        assert_eq!(scheduled.cpu.cpu_samples, Some(1));
+        assert_eq!(scheduled.cpu.cpu_ms_p50, Some(12.0));
+        let health = &report[&route("/health")];
+        assert_eq!(health.cpu.cpu_samples, Some(0));
+        assert_eq!(health.cpu.cpu_ms_p50, None);
+        assert_eq!(health.cpu.cpu_ms_p95, None);
+    }
+
+    #[test]
+    fn daily_report_collects_revalidations_across_routes_and_ignores_other_events() {
+        let mut telemetry = SyntheticTelemetry::new();
+        telemetry.push_request(SCRIPT, "/v1/tracks/1", 10.0);
+        telemetry.push_request(SCRIPT, "/v1/albums/2", 20.0);
+        telemetry.push_event_with_upstream_calls(SCRIPT, REVALIDATE_EVENT, "/v1/tracks/:id", 2);
+        telemetry.push_event_with_upstream_calls(SCRIPT, REVALIDATE_EVENT, "/v1/tracks/:id", 3);
+        telemetry.push_event_with_upstream_calls(SCRIPT, REVALIDATE_EVENT, "/v1/albums/:id", 4);
+        telemetry.push_event_with_upstream_calls(SCRIPT, REVALIDATE_EVENT, "/v1/artists/:id", 1);
+        telemetry.push_event_with_upstream_calls(SCRIPT, "other_event", "/v1/tracks/:id", 99);
+        telemetry.push_event_with_upstream_calls(
+            "other-worker",
+            REVALIDATE_EVENT,
+            "/v1/tracks/:id",
+            50,
+        );
+
+        let report = telemetry.collect();
+        assert_eq!(
+            report[&route("/v1/tracks/:id")].background_upstream_calls,
+            5.0
+        );
+        assert_eq!(
+            report[&route("/v1/albums/:id")].background_upstream_calls,
+            4.0
+        );
+        assert_eq!(
+            report[&route("/v1/artists/:id")].background_upstream_calls,
+            1.0
+        );
     }
 }
