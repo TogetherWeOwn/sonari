@@ -1107,6 +1107,7 @@ async function starts(rig) {
   const used = await opened();
   const { release } = rig.upstream.hold();
   const job = await make(used, 202);
+  assert.equal(await state(used), "running");
   assert.equal((await make(used, 202)).json.id, job.json.id);
   await make(used, "idempotency_conflict", { body: { ...track, id: "101" } });
   assert.equal(await state(used), "running");
