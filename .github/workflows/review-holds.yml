@@ -1,0 +1,83 @@
+name: Review holds
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft, edited]
+permissions:
+  pull-requests: read
+  issues: read
+jobs:
+  holds:
+    name: Review hold history
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check the current revision and all hold events
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -IS - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from urllib.request import HTTPRedirectHandler, build_opener, Request
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  raise ValueError("unexpected redirect")
+
+          def get(path):
+              req = Request("https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
+                            headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                                     "Accept": "application/vnd.github+json"})
+              with build_opener(NoRedirect).open(req, timeout=15) as response:
+                  if response.status != 200:
+                      raise ValueError("incomplete response")
+                  return json.load(response), 'rel="next"' in response.headers.get("Link", "")
+
+          def require(condition):
+              if not condition:
+                  raise ValueError("review state unavailable")
+
+          def check_label(label):
+              name = label["name"]
+              require(isinstance(name, str) and name.strip())
+              # A removal alone cannot establish who authorized a release and why.
+              require(name.strip().casefold() not in {"hold", "manual-merge"})
+
+          def check(event, repo, read):
+              require(event["repository"]["full_name"] == repo)
+              number = event["number"]
+              require(type(number) is int and number > 0)
+              expected = event["pull_request"]
+              require(expected["base"]["repo"]["full_name"] == repo)
+              require(re.fullmatch("[0-9a-f]{40}", expected["head"]["sha"]))
+              require(re.fullmatch("[0-9a-f]{40}", expected["base"]["sha"]))
+              for page in range(1, 101):
+                  events, more = read(f"/issues/{number}/events?per_page=100&page={page}")
+                  require(isinstance(events, list) and (events or not more))
+                  for item in events:
+                      require(isinstance(item["event"], str) and item["event"])
+                      if item["event"] in {"labeled", "unlabeled"}:
+                          check_label(item["label"])
+                  if not more:
+                      break
+              else:
+                  raise ValueError("incomplete history")
+              live, more = read(f"/pulls/{number}")
+              require(not more and live["number"] == number and live["state"] == "open")
+              require(live["draft"] is False and live["base"]["repo"]["full_name"] == repo)
+              require(live["base"]["ref"] == expected["base"]["ref"])
+              for side in ("base", "head"):
+                  require(live[side]["sha"] == expected[side]["sha"])
+              require(isinstance(live["labels"], list))
+              for label in live["labels"]:
+                  check_label(label)
+
+          if __name__ == "__main__":
+              try:
+                  check(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
+                        os.environ["GITHUB_REPOSITORY"], get)
+              except Exception:
+                  raise SystemExit("Merge paused. Check review holds and revision metadata privately.") from None
+          PY
