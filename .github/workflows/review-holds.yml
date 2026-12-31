@@ -1,7 +1,15 @@
 name: Review holds
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review, converted_to_draft, edited]
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+      - unlabeled
+      - ready_for_review
+      - converted_to_draft
+      - edited
 permissions:
   pull-requests: read
   issues: read
@@ -13,6 +21,7 @@ jobs:
     steps:
       - name: Check the current revision and all hold events
         env:
+          LABEL_IDS: ${{ vars.REVIEW_HOLD_LABEL_IDS }}
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 -IS - <<'PY'
@@ -39,27 +48,41 @@ jobs:
               if not condition:
                   raise ValueError("review state unavailable")
 
-          def check_label(label):
+          def check_label(label, pins):
               name = label["name"]
               require(isinstance(name, str) and name.strip())
               # A removal alone cannot establish who authorized a release and why.
               require(name.strip().casefold() not in {"hold", "manual-merge"})
+              require(label.get("id") not in pins.values())
 
-          def check(event, repo, read):
+          def check(event, repo, read, ids):
               require(event["repository"]["full_name"] == repo)
+              require(re.fullmatch(r"[1-9][0-9]*,[1-9][0-9]*", ids))
+              hold, manual = map(int, ids.split(","))
+              require(hold != manual)
+              pins = {"hold": hold, "manual-merge": manual}
+              # The webhook can precede both REST views.
+              if event["action"] in {"labeled", "unlabeled"}:
+                  check_label(event["label"], pins)
               number = event["number"]
               require(type(number) is int and number > 0)
               expected = event["pull_request"]
               require(expected["base"]["repo"]["full_name"] == repo)
               require(re.fullmatch("[0-9a-f]{40}", expected["head"]["sha"]))
               require(re.fullmatch("[0-9a-f]{40}", expected["base"]["sha"]))
+              for label in expected["labels"]:
+                  check_label(label, pins)
+              # A rename or deletion must not erase the meaning of older events.
+              for name, stable_id in pins.items():
+                  meta, more = read("/labels/" + name)
+                  require(not more and meta["id"] == stable_id and meta["name"] == name)
               for page in range(1, 101):
                   events, more = read(f"/issues/{number}/events?per_page=100&page={page}")
                   require(isinstance(events, list) and (events or not more))
                   for item in events:
                       require(isinstance(item["event"], str) and item["event"])
                       if item["event"] in {"labeled", "unlabeled"}:
-                          check_label(item["label"])
+                          check_label(item["label"], pins)
                   if not more:
                       break
               else:
@@ -72,12 +95,12 @@ jobs:
                   require(live[side]["sha"] == expected[side]["sha"])
               require(isinstance(live["labels"], list))
               for label in live["labels"]:
-                  check_label(label)
+                  check_label(label, pins)
 
           if __name__ == "__main__":
               try:
                   check(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes()),
-                        os.environ["GITHUB_REPOSITORY"], get)
+                        os.environ["GITHUB_REPOSITORY"], get, os.environ["LABEL_IDS"])
               except Exception:
                   raise SystemExit("Merge paused. Check review holds and revision metadata privately.") from None
           PY
