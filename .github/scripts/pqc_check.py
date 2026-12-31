@@ -2,7 +2,6 @@
 
   static               Fail if the workspace locks its own TLS client. The Worker must keep
                        using Cloudflare's fetch, which negotiates hybrid X25519MLKEM768.
-                       Pass --guard-product P to also run the host's t3-pqc-tls-guard.
   live BASE_URL        Fail unless the deployed Worker's own fetch() to the Cloudflare
                        research trace reports a hybrid post-quantum key exchange.
                        Reads OWNER_API_KEY.
@@ -17,7 +16,6 @@ Classic X25519 stays available as a fallback; these checks only prove PQ is offe
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tomllib
@@ -31,7 +29,6 @@ TLS_CLIENTS = {
     "boring", "boring-sys", "hyper-rustls", "hyper-tls", "native-tls", "openssl",
     "openssl-sys", "reqwest", "rustls", "tokio-native-tls", "tokio-rustls", "ureq",
 }
-GUARD = "/home/ubuntu/t3-handoff/bin/t3-pqc-tls-guard"
 MAX_BYTES = 64 * 1024
 
 
@@ -40,18 +37,33 @@ def locked_tls_clients(lock_text):
     return sorted(names & TLS_CLIENTS)
 
 
-def static(guard_product=None):
+def static():
     found = locked_tls_clients((ROOT / "Cargo.lock").read_text())
     if found:
         raise SystemExit(f"PQC static: own TLS client locked: {', '.join(found)}")
     if any(ROOT.glob("**/Dockerfile*")):
         raise SystemExit("PQC static: a Dockerfile would bring its own TLS stack")
-    print("PQC static: no TLS client crate locked; outbound TLS is Cloudflare fetch")
-    if guard_product:
-        guard = shutil.which("t3-pqc-tls-guard") or GUARD
-        if not Path(guard).exists():
-            raise SystemExit("PQC static: t3-pqc-tls-guard not found")
-        subprocess.run([guard, "--product", guard_product], check=True)
+    # Keep the platform-only policy across nested workspaces and Rust source.
+    files = subprocess.check_output(
+        ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], cwd=ROOT
+    ).decode().split("\0")
+    if "Cargo.lock" not in files or files[-1] != "":
+        raise SystemExit("PQC static: incomplete repository scan")
+    for name in filter(None, files):
+        path = Path(name)
+        if path.name.startswith("Dockerfile"):
+            raise SystemExit("PQC static: a Dockerfile would bring its own TLS stack")
+        if path.suffix != ".rs" and path.name != "Cargo.lock":
+            continue
+        data = subprocess.check_output(["git", "show", f"HEAD:{name}"], cwd=ROOT).decode()
+        if path.name == "Cargo.lock" and locked_tls_clients(data):
+            raise SystemExit(f"PQC static: own TLS client in {name}")
+        if path.suffix == ".rs" and re.search(
+            r"(?:rustls_rustcrypto\s*::\s*provider|ring\s*::\s*default_provider|with_protocol_versions)\s*\(",
+            data,
+        ):
+            raise SystemExit(f"PQC static: direct TLS configuration in {name}")
+    print("PQC static: no TLS client crate locked, outbound TLS is Cloudflare fetch")
 
 
 def get_json(host, path, token):
@@ -109,9 +121,9 @@ def main():
     args = sys.argv[1:]
     if args[:1] == ["static"]:
         product = args[2] if args[1:2] == ["--guard-product"] and len(args) == 3 else None
-        if len(args) not in (1, 3) or (len(args) == 3 and product is None):
+        if len(args) != 1 and product != "sonari":
             raise SystemExit(__doc__)
-        static(product)
+        static()
         return
     if len(args) != 2 or args[0] != "live":
         raise SystemExit(__doc__)

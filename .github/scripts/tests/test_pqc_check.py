@@ -8,6 +8,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pqc_check
 
 
+class PqcStaticTest(unittest.TestCase):
+    @patch.object(pqc_check.subprocess, "check_output")
+    def test_incomplete_or_native_tree_is_refused(self, read):
+        for tree in (
+            [b""],
+            [b"Cargo.lock"],
+            [b"Cargo.lock\0kit/Dockerfile.dev\0", b""],
+            [b"Cargo.lock\0lib/Cargo.lock\0", b"", b'name = "rustls"'],
+            [b"Cargo.lock\0lib.rs\0", b"", b"ring::default_provider()"],
+            [b"Cargo.lock\0lib.rs\0", b"", b"rustls_rustcrypto::provider()"],
+            [b"Cargo.lock\0lib.rs\0", b"", b"with_protocol_versions(&[&version::TLS12])"],
+        ):
+            with self.subTest(tree=tree), self.assertRaises(SystemExit):
+                read.side_effect = tree
+                pqc_check.static()
+
+
 class PqcLiveTest(unittest.TestCase):
     @patch.dict(os.environ, {"WORKERS_DEV_SUBDOMAIN": "account"})
     @patch.object(pqc_check, "get_json")
