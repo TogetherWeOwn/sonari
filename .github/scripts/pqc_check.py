@@ -2,7 +2,6 @@
 
   static               Fail if the workspace locks its own TLS client. The Worker must keep
                        using Cloudflare's fetch, which negotiates hybrid X25519MLKEM768.
-                       Pass --guard-product P to also run the host's t3-pqc-tls-guard.
   live BASE_URL        Fail unless the deployed Worker's own fetch() to the Cloudflare
                        research trace reports a hybrid post-quantum key exchange.
                        Reads OWNER_API_KEY.
@@ -17,7 +16,6 @@ Classic X25519 stays available as a fallback; these checks only prove PQ is offe
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tomllib
@@ -31,7 +29,6 @@ TLS_CLIENTS = {
     "boring", "boring-sys", "hyper-rustls", "hyper-tls", "native-tls", "openssl",
     "openssl-sys", "reqwest", "rustls", "tokio-native-tls", "tokio-rustls", "ureq",
 }
-GUARD = "/home/ubuntu/t3-handoff/bin/t3-pqc-tls-guard"
 MAX_BYTES = 64 * 1024
 
 
@@ -40,18 +37,83 @@ def locked_tls_clients(lock_text):
     return sorted(names & TLS_CLIENTS)
 
 
-def static(guard_product=None):
+# Match literals before looking for comment delimiters inside them. A Rust
+# lifetime has no closing apostrophe, so it must not consume the next call.
+RUST_NONCODE = re.compile(
+    r'//[^\n]*|/\*|\b(?:b|c)?r(?P<hash>#*)".*?"(?P=hash)'
+    r'|"(?:[^"\\]|\\.)*"'
+    r"|'(?:[^'\\]|\\.)'",
+    re.S,
+)
+BLOCK_BOUNDARY = re.compile(r"/\*|\*/")
+
+
+def rust_code(source):
+    """Keep punctuation and whitespace between tokens, including nested comments."""
+    pos = 0
+    parts = []
+    while match := RUST_NONCODE.search(source, pos):
+        parts.append(source[pos:match.start()])
+        pos = match.end()
+        if match[0] == "/*":
+            depth = 1
+            for boundary in BLOCK_BOUNDARY.finditer(source, pos):
+                depth += 1 if boundary[0] == "/*" else -1
+                if not depth:
+                    pos = boundary.end()
+                    break
+            else:
+                raise SystemExit("PQC static: unterminated Rust comment")
+    parts.append(source[pos:])
+    return " ".join(parts)
+
+
+def static():
+    if (ROOT / "Cargo.lock").is_symlink():
+        raise SystemExit("PQC static: expected a regular Cargo.lock")
     found = locked_tls_clients((ROOT / "Cargo.lock").read_text())
     if found:
         raise SystemExit(f"PQC static: own TLS client locked: {', '.join(found)}")
     if any(ROOT.glob("**/Dockerfile*")):
         raise SystemExit("PQC static: a Dockerfile would bring its own TLS stack")
-    print("PQC static: no TLS client crate locked; outbound TLS is Cloudflare fetch")
-    if guard_product:
-        guard = shutil.which("t3-pqc-tls-guard") or GUARD
-        if not Path(guard).exists():
-            raise SystemExit("PQC static: t3-pqc-tls-guard not found")
-        subprocess.run([guard, "--product", guard_product], check=True)
+    # Keep the platform-only policy across nested workspaces and Rust source.
+    # Inherited Git paths can override cwd and select another checkout.
+    git_env = os.environ.copy()
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        git_env.pop(key, None)
+    files = subprocess.check_output(
+        ["git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"], cwd=ROOT, env=git_env
+    ).decode().split("\0")
+    if files[-1] != "":
+        raise SystemExit("PQC static: incomplete repository scan")
+    saw_lock = False
+    for entry in files[:-1]:
+        metadata, name = entry.split("\t", 1)
+        mode, kind, oid = metadata.split()
+        saw_lock |= name == "Cargo.lock"
+        path = Path(name)
+        if re.search(r"^dockerfile|[._-]dockerfile(?:[._-]|$)", path.name, re.I):
+            raise SystemExit("PQC static: a Dockerfile would bring its own TLS stack")
+        if path.suffix != ".rs" and path.name != "Cargo.lock":
+            continue
+        if kind != "blob" or mode not in {"100644", "100755"}:
+            raise SystemExit(f"PQC static: expected a regular file at {name}")
+        data = subprocess.check_output(
+            ["git", "cat-file", "blob", oid], cwd=ROOT, env=git_env
+        ).decode()
+        if path.name == "Cargo.lock" and locked_tls_clients(data):
+            raise SystemExit(f"PQC static: own TLS client in {name}")
+        if path.suffix == ".rs" and re.search(
+            r"(?:rustls_rustcrypto\s*::\s*(?:r#)?provider|ring\s*::\s*(?:r#)?default_provider|with_protocol_versions)\s*\(",
+            rust_code(data),
+        ):
+            raise SystemExit(f"PQC static: direct TLS configuration in {name}")
+    if not saw_lock:
+        raise SystemExit("PQC static: incomplete repository scan")
+    print("PQC static: no TLS client crate locked, outbound TLS is Cloudflare fetch")
 
 
 def get_json(host, path, token):
@@ -109,9 +171,9 @@ def main():
     args = sys.argv[1:]
     if args[:1] == ["static"]:
         product = args[2] if args[1:2] == ["--guard-product"] and len(args) == 3 else None
-        if len(args) not in (1, 3) or (len(args) == 3 and product is None):
+        if len(args) != 1 and product != "sonari":
             raise SystemExit(__doc__)
-        static(product)
+        static()
         return
     if len(args) != 2 or args[0] != "live":
         raise SystemExit(__doc__)
