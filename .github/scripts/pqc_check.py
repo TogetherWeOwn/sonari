@@ -37,6 +37,37 @@ def locked_tls_clients(lock_text):
     return sorted(names & TLS_CLIENTS)
 
 
+# Match literals before looking for comment delimiters inside them. A Rust
+# lifetime has no closing apostrophe, so it must not consume the next call.
+RUST_NONCODE = re.compile(
+    r'//[^\n]*|/\*|\b(?:b|c)?r(?P<hash>#*)".*?"(?P=hash)'
+    r'|"(?:[^"\\]|\\.)*"'
+    r"|'(?:[^'\\]|\\.)'",
+    re.S,
+)
+BLOCK_BOUNDARY = re.compile(r"/\*|\*/")
+
+
+def rust_code(source):
+    """Keep punctuation and whitespace between tokens, including nested comments."""
+    pos = 0
+    parts = []
+    while match := RUST_NONCODE.search(source, pos):
+        parts.append(source[pos:match.start()])
+        pos = match.end()
+        if match[0] == "/*":
+            depth = 1
+            for boundary in BLOCK_BOUNDARY.finditer(source, pos):
+                depth += 1 if boundary[0] == "/*" else -1
+                if not depth:
+                    pos = boundary.end()
+                    break
+            else:
+                raise SystemExit("PQC static: unterminated Rust comment")
+    parts.append(source[pos:])
+    return " ".join(parts)
+
+
 def static():
     found = locked_tls_clients((ROOT / "Cargo.lock").read_text())
     if found:
@@ -59,8 +90,8 @@ def static():
         if path.name == "Cargo.lock" and locked_tls_clients(data):
             raise SystemExit(f"PQC static: own TLS client in {name}")
         if path.suffix == ".rs" and re.search(
-            r"(?:rustls_rustcrypto\s*::\s*provider|ring\s*::\s*default_provider|with_protocol_versions)\s*\(",
-            data,
+            r"(?:rustls_rustcrypto\s*::\s*(?:r#)?provider|ring\s*::\s*(?:r#)?default_provider|with_protocol_versions)\s*\(",
+            rust_code(data),
         ):
             raise SystemExit(f"PQC static: direct TLS configuration in {name}")
     print("PQC static: no TLS client crate locked, outbound TLS is Cloudflare fetch")

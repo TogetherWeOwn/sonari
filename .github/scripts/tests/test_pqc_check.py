@@ -10,6 +10,33 @@ import pqc_check
 
 class PqcStaticTest(unittest.TestCase):
     @patch.object(pqc_check.subprocess, "check_output")
+    def test_only_executable_calls_are_refused(self, read):
+        tree = b"Cargo.lock\0lib.rs\0"
+        examples = (
+            b"// ring::default_provider()\n",
+            b"/* outer /* nested */ rustls_rustcrypto::provider() */",
+            b'let s = "with_protocol_versions( //";',
+            b'let s = r##"quote "# ring::default_provider()"##;',
+            b'let s = "escaped \\" ring::default_provider()";',
+        )
+        for example in examples:
+            with self.subTest(example=example):
+                read.side_effect = [tree, b"", example]
+                pqc_check.static()
+                read.side_effect = [tree, b"", example + b"\nring /* note */ :: default_provider();"]
+                with self.assertRaisesRegex(SystemExit, "direct TLS"):
+                    pqc_check.static()
+
+        for call in (
+            b"fn build<'a>() { rustls_rustcrypto::provider(); }",
+            b"let quote = '\"'; ring::r#default_provider();",
+            b"with_protocol_versions /* note */ (&[&version::TLS12]);",
+        ):
+            with self.subTest(call=call), self.assertRaisesRegex(SystemExit, "direct TLS"):
+                read.side_effect = [tree, b"", call]
+                pqc_check.static()
+
+    @patch.object(pqc_check.subprocess, "check_output")
     def test_incomplete_or_native_tree_is_refused(self, read):
         for tree in (
             [b""],
