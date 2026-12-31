@@ -15,6 +15,7 @@ class PqcStaticTest(unittest.TestCase):
             [b""],
             [b"Cargo.lock"],
             [b"Cargo.lock\0kit/Dockerfile.dev\0", b""],
+            [b"Cargo.lock\0kit/worker.Dockerfile\0", b""],
             [b"Cargo.lock\0lib/Cargo.lock\0", b"", b'name = "rustls"'],
             [b"Cargo.lock\0lib.rs\0", b"", b"ring::default_provider()"],
             [b"Cargo.lock\0lib.rs\0", b"", b"rustls_rustcrypto::provider()"],

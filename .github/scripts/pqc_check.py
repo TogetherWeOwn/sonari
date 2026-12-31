@@ -51,7 +51,7 @@ def static():
         raise SystemExit("PQC static: incomplete repository scan")
     for name in filter(None, files):
         path = Path(name)
-        if path.name.startswith("Dockerfile"):
+        if path.name.lower().startswith("dockerfile") or path.name.lower().endswith(".dockerfile"):
             raise SystemExit("PQC static: a Dockerfile would bring its own TLS stack")
         if path.suffix != ".rs" and path.name != "Cargo.lock":
             continue
