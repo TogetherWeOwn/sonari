@@ -9,6 +9,17 @@ import pqc_check
 
 
 class PqcStaticTest(unittest.TestCase):
+    @patch.dict(os.environ, {"GIT_DIR": "/foreign/.git", "GIT_WORK_TREE": "/foreign"})
+    @patch.object(pqc_check.subprocess, "check_output")
+    def test_scans_own_checkout(self, read):
+        read.side_effect = [b"Cargo.lock\0kit/dockerfiles/index.md\0", b""]
+        pqc_check.static()
+        self.assertEqual(read.call_count, 2)
+        for call in read.call_args_list:
+            self.assertEqual(call.kwargs["cwd"], pqc_check.ROOT)
+            self.assertNotIn("GIT_DIR", call.kwargs["env"])
+            self.assertNotIn("GIT_WORK_TREE", call.kwargs["env"])
+
     @patch.object(pqc_check.subprocess, "check_output")
     def test_only_executable_calls_are_refused(self, read):
         tree = b"Cargo.lock\0lib.rs\0"
@@ -43,6 +54,9 @@ class PqcStaticTest(unittest.TestCase):
             [b"Cargo.lock"],
             [b"Cargo.lock\0kit/Dockerfile.dev\0", b""],
             [b"Cargo.lock\0kit/worker.Dockerfile\0", b""],
+            [b"Cargo.lock\0kit/worker.Dockerfile.release\0", b""],
+            [b"Cargo.lock\0kit/Dockerfile-release\0", b""],
+            [b"Cargo.lock\0kit/worker_DOCKERFILE.release\0", b""],
             [b"Cargo.lock\0lib/Cargo.lock\0", b"", b'name = "rustls"'],
             [b"Cargo.lock\0lib.rs\0", b"", b"ring::default_provider()"],
             [b"Cargo.lock\0lib.rs\0", b"", b"rustls_rustcrypto::provider()"],

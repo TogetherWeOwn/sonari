@@ -75,18 +75,27 @@ def static():
     if any(ROOT.glob("**/Dockerfile*")):
         raise SystemExit("PQC static: a Dockerfile would bring its own TLS stack")
     # Keep the platform-only policy across nested workspaces and Rust source.
+    # Inherited Git paths can override cwd and select another checkout.
+    git_env = os.environ.copy()
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        git_env.pop(key, None)
     files = subprocess.check_output(
-        ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], cwd=ROOT
+        ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], cwd=ROOT, env=git_env
     ).decode().split("\0")
     if "Cargo.lock" not in files or files[-1] != "":
         raise SystemExit("PQC static: incomplete repository scan")
     for name in filter(None, files):
         path = Path(name)
-        if path.name.lower().startswith("dockerfile") or path.name.lower().endswith(".dockerfile"):
+        if re.search(r"^dockerfile|[._-]dockerfile(?:[._-]|$)", path.name, re.I):
             raise SystemExit("PQC static: a Dockerfile would bring its own TLS stack")
         if path.suffix != ".rs" and path.name != "Cargo.lock":
             continue
-        data = subprocess.check_output(["git", "show", f"HEAD:{name}"], cwd=ROOT).decode()
+        data = subprocess.check_output(
+            ["git", "show", f"HEAD:{name}"], cwd=ROOT, env=git_env
+        ).decode()
         if path.name == "Cargo.lock" and locked_tls_clients(data):
             raise SystemExit(f"PQC static: own TLS client in {name}")
         if path.suffix == ".rs" and re.search(
