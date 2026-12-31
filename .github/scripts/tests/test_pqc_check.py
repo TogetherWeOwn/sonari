@@ -8,11 +8,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pqc_check
 
 
+def regular_tree(path):
+    return b"100644 blob ab\tCargo.lock\0" + f"100644 blob cd\t{path}\0".encode()
+
+
 class PqcStaticTest(unittest.TestCase):
+    @patch.object(pqc_check.subprocess, "check_output")
+    def test_refuses_linked_inputs_before_reading_contents(self, read):
+        for path in ("nested/Cargo.lock", "src/lib.rs"):
+            tree = regular_tree(path).replace(b"100644 blob cd", b"120000 blob cd")
+            read.side_effect = [tree, b""]
+            with self.subTest(path=path), self.assertRaisesRegex(SystemExit, "regular file"):
+                pqc_check.static()
+
+    @patch.object(pqc_check.subprocess, "check_output")
+    def test_ignores_unrelated_symlink(self, read):
+        read.side_effect = [regular_tree("notes").replace(b"100644 blob cd", b"120000 blob cd"), b""]
+        pqc_check.static()
+        self.assertEqual(read.call_args.args[0], ["git", "cat-file", "blob", "ab"])
+
     @patch.dict(os.environ, {"GIT_DIR": "/foreign/.git", "GIT_WORK_TREE": "/foreign"})
     @patch.object(pqc_check.subprocess, "check_output")
     def test_scans_own_checkout(self, read):
-        read.side_effect = [b"Cargo.lock\0kit/dockerfiles/index.md\0", b""]
+        read.side_effect = [regular_tree("kit/dockerfiles/index.md"), b""]
         pqc_check.static()
         self.assertEqual(read.call_count, 2)
         for call in read.call_args_list:
@@ -22,7 +40,7 @@ class PqcStaticTest(unittest.TestCase):
 
     @patch.object(pqc_check.subprocess, "check_output")
     def test_only_executable_calls_are_refused(self, read):
-        tree = b"Cargo.lock\0lib.rs\0"
+        tree = regular_tree("lib.rs")
         examples = (
             b"// ring::default_provider()\n",
             b"/* outer /* nested */ rustls_rustcrypto::provider() */",
@@ -52,15 +70,15 @@ class PqcStaticTest(unittest.TestCase):
         for tree in (
             [b""],
             [b"Cargo.lock"],
-            [b"Cargo.lock\0kit/Dockerfile.dev\0", b""],
-            [b"Cargo.lock\0kit/worker.Dockerfile\0", b""],
-            [b"Cargo.lock\0kit/worker.Dockerfile.release\0", b""],
-            [b"Cargo.lock\0kit/Dockerfile-release\0", b""],
-            [b"Cargo.lock\0kit/worker_DOCKERFILE.release\0", b""],
-            [b"Cargo.lock\0lib/Cargo.lock\0", b"", b'name = "rustls"'],
-            [b"Cargo.lock\0lib.rs\0", b"", b"ring::default_provider()"],
-            [b"Cargo.lock\0lib.rs\0", b"", b"rustls_rustcrypto::provider()"],
-            [b"Cargo.lock\0lib.rs\0", b"", b"with_protocol_versions(&[&version::TLS12])"],
+            [regular_tree("kit/Dockerfile.dev"), b""],
+            [regular_tree("kit/worker.Dockerfile"), b""],
+            [regular_tree("kit/worker.Dockerfile.release"), b""],
+            [regular_tree("kit/Dockerfile-release"), b""],
+            [regular_tree("kit/worker_DOCKERFILE.release"), b""],
+            [regular_tree("lib/Cargo.lock"), b"", b'name = "rustls"'],
+            [regular_tree("lib.rs"), b"", b"ring::default_provider()"],
+            [regular_tree("lib.rs"), b"", b"rustls_rustcrypto::provider()"],
+            [regular_tree("lib.rs"), b"", b"with_protocol_versions(&[&version::TLS12])"],
         ):
             with self.subTest(tree=tree), self.assertRaises(SystemExit):
                 read.side_effect = tree

@@ -69,6 +69,8 @@ def rust_code(source):
 
 
 def static():
+    if (ROOT / "Cargo.lock").is_symlink():
+        raise SystemExit("PQC static: expected a regular Cargo.lock")
     found = locked_tls_clients((ROOT / "Cargo.lock").read_text())
     if found:
         raise SystemExit(f"PQC static: own TLS client locked: {', '.join(found)}")
@@ -83,18 +85,24 @@ def static():
     ):
         git_env.pop(key, None)
     files = subprocess.check_output(
-        ["git", "ls-tree", "-r", "-z", "--name-only", "HEAD"], cwd=ROOT, env=git_env
+        ["git", "ls-tree", "-r", "-z", "--full-tree", "HEAD"], cwd=ROOT, env=git_env
     ).decode().split("\0")
-    if "Cargo.lock" not in files or files[-1] != "":
+    if files[-1] != "":
         raise SystemExit("PQC static: incomplete repository scan")
-    for name in filter(None, files):
+    saw_lock = False
+    for entry in files[:-1]:
+        metadata, name = entry.split("\t", 1)
+        mode, kind, oid = metadata.split()
+        saw_lock |= name == "Cargo.lock"
         path = Path(name)
         if re.search(r"^dockerfile|[._-]dockerfile(?:[._-]|$)", path.name, re.I):
             raise SystemExit("PQC static: a Dockerfile would bring its own TLS stack")
         if path.suffix != ".rs" and path.name != "Cargo.lock":
             continue
+        if kind != "blob" or mode not in {"100644", "100755"}:
+            raise SystemExit(f"PQC static: expected a regular file at {name}")
         data = subprocess.check_output(
-            ["git", "show", f"HEAD:{name}"], cwd=ROOT, env=git_env
+            ["git", "cat-file", "blob", oid], cwd=ROOT, env=git_env
         ).decode()
         if path.name == "Cargo.lock" and locked_tls_clients(data):
             raise SystemExit(f"PQC static: own TLS client in {name}")
@@ -103,6 +111,8 @@ def static():
             rust_code(data),
         ):
             raise SystemExit(f"PQC static: direct TLS configuration in {name}")
+    if not saw_lock:
+        raise SystemExit("PQC static: incomplete repository scan")
     print("PQC static: no TLS client crate locked, outbound TLS is Cloudflare fetch")
 
 
