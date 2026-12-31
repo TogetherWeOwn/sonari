@@ -17,9 +17,8 @@ run-name: codex ${{ inputs.job_id }}
 #      configures it. There is no auth.json on the runner.
 #
 # Set GH_OFFLOAD_CODEX_REPO_ID to this repository’s numeric ID after setup.
-# Start a job with the installed CLI (replace OWNER/NAME with this repository):
-#   gh-offload agent --provider codex --public --repo OWNER/NAME -- "Review the tests"
-# The prompt, job ID, diagnostics, reply and patch are public.
+# Start it with scripts/gh-offload-codex. Workflow inputs are public on a
+# public repository, so the prompt, the job id and the results are public.
 # Secrets of the codex-live environment:
 #   NETBIRD_MANAGEMENT_URL  management server for the runner network
 #   NETBIRD_SETUP_KEY       reusable, ephemeral NetBird key for the `ci` group
@@ -124,8 +123,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get -qq update
-          sudo apt-get install -y --no-install-recommends bubblewrap haproxy iproute2 socat
           tools=$(mktemp -d /var/tmp/tools.XXXXXXXX)
           printf 'TOOLS=%s\n' "$tools" >> "$GITHUB_ENV"
           fetch() { curl --disable --fail --silent --show-error --location --max-time 120 "$1" --output "$2"; }
@@ -205,80 +202,8 @@ jobs:
             sleep 1
           done
           echo "::error::The local Switcher did not reach the server's accounts."
+          tail -n 20 "$RUNNER_TEMP/switcher.log" || true
           exit 1
-
-      - name: Prepare Codex isolation
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > "$TOOLS/isolate" <<'ISOLATE'
-          #!/bin/bash
-          set -euo pipefail
-
-          # The only route out of the private network namespace is this model socket.
-          gate=$(mktemp -d /tmp/gh-codex.XXXXXXXX)
-          trap 'rm -rf "$gate"' EXIT
-          cat > "$gate/proxy.cfg" <<EOF
-          defaults
-              mode http
-              timeout connect 10s
-              timeout client 15m
-              timeout server 15m
-              retries 0
-          listen model
-              bind $gate/model.sock mode 600
-              http-request deny unless { method POST } { url -m str /codex/v1/responses /codex/v1/responses/compact }
-              http-request set-header Host 127.0.0.1:8787
-              server switcher 127.0.0.1:8787
-          EOF
-          haproxy -db -f "$gate/proxy.cfg" &
-          proxy=$!
-          trap 'kill "$proxy" 2>/dev/null || true; wait "$proxy" || true; rm -rf "$gate"' EXIT
-          for _ in {1..100}; do
-            [[ -S "$gate/model.sock" ]] && break
-            kill -0 "$proxy"
-            sleep 0.05
-          done
-          [[ -S "$gate/model.sock" && -d .git && ! -L .git ]]
-
-          # Drop privileges before running anything from the task. The runner's home,
-          # command files, NetBird state and Switcher pairing stay outside the mounts.
-          uid=$(id -u)
-          gid=$(id -g)
-          (( uid != 0 ))
-          printf 'agent:x:%s:%s:Codex:/home/agent:/bin/bash\n' "$uid" "$gid" > "$gate/passwd"
-          printf 'agent:x:%s:\n' "$gid" > "$gate/group"
-          umask 022
-          sudo -n /usr/bin/bwrap --die-with-parent --new-session \
-            --unshare-pid --unshare-net --unshare-ipc --unshare-uts \
-            --cap-drop ALL --cap-add CAP_SETUID --cap-add CAP_SETGID --cap-add CAP_SETPCAP \
-            --clearenv --setenv HOME /home/agent --setenv USER agent --setenv LANG C.UTF-8 \
-            --setenv PATH /opt/codex/bin:/usr/bin:/bin --setenv CODEX_HOME /home/agent/.codex \
-            --dir /home --dir /run --dir /opt --dir /etc \
-            --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-            --ro-bind /etc/alternatives /etc/alternatives --ro-bind "$gate/passwd" /etc/passwd \
-            --ro-bind "$gate/group" /etc/group --proc /proc --dev /dev --perms 01777 --tmpfs /tmp \
-            --ro-bind "$gate/model.sock" /run/model.sock --ro-bind "$TOOLS/codex" /opt/codex \
-            --bind "$RUNNER_TEMP/agent" /home/agent --bind "$PWD" /work --ro-bind "$PWD/.git" /work/.git \
-            --chdir /work -- /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups \
-            --no-new-privs --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- /bin/bash -ec '
-              [[ $UID != 0 && $EUID != 0 ]]
-              [[ $(grep -Ec "^Cap(Inh|Prm|Eff|Bnd|Amb):[[:space:]]*0+$" /proc/self/status) == 5 ]]
-              grep -q "^NoNewPrivs:[[:space:]]*1$" /proc/self/status
-              socat TCP4-LISTEN:8787,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/model.sock &
-              relay=$!
-              for _ in {1..100}; do
-                kill -0 "$relay"
-                if [[ -n $(ss -H -ltn "sport = :8787") ]]; then exec "$@"; fi
-                sleep 0.05
-              done
-              exit 1
-            ' relay "$@" 2>"$gate/launcher.err" || {
-              echo "Codex sandbox or launcher failed before returning a status." >&2
-              exit 1
-            }
-          ISOLATE
-          chmod 700 "$TOOLS/isolate"
 
       - name: Run Codex
         id: codex
@@ -291,10 +216,9 @@ jobs:
           EFFORT: ${{ inputs.effort }}
         run: |
           set -euo pipefail
-          umask 077
-          home="$RUNNER_TEMP/agent/.codex"
+          home="$RUNNER_TEMP/codex-home"
           out="$RUNNER_TEMP/result"
-          mkdir "$out" "$RUNNER_TEMP/agent" "$home" "$RUNNER_TEMP/agent/result"
+          mkdir -p "$home" "$out"
           cat > "$home/config.toml" <<'EOF'
           model_provider = "switcher"
           [model_providers.switcher]
@@ -305,35 +229,25 @@ jobs:
           EOF
           cd "$GITHUB_WORKSPACE/work"
           base=$(git rev-parse HEAD)
-          # Codex runs inside the external sandbox. Only stdin carries the task.
-          args=(exec --ephemeral --skip-git-repo-check --sandbox danger-full-access)
-          [[ -n "$MODEL" ]] && args+=("--model=$MODEL")
-          [[ -n "$EFFORT" ]] && args+=(--effort "$EFFORT")
+          args=(exec --ephemeral --skip-git-repo-check --sandbox danger-full-access
+                --output-last-message "$out/reply.md")
+          [[ -n "$MODEL" ]] && args+=(--model "$MODEL")
+          [[ -n "$EFFORT" ]] && args+=(-c "model_reasoning_effort=\"$EFFORT\"")
           started=$(date -u +%s)
-          code=$(printf '%s' "$PROMPT" | "$TOOLS/isolate" /usr/bin/python3 -I -c '
+          code=$(CODEX_HOME="$home" python3 -I - "$out" "$TOOLS/codex/bin/codex" "${args[@]}" "$PROMPT" <<'PYTHON'
           import subprocess
           import sys
           from pathlib import Path
 
-          out = Path.home() / "result"
-          cmd = ["/opt/codex/bin/codex", *sys.argv[1:], "--output-last-message", out / "reply.md", "--", "-"]
-          with (out / "transcript.txt").open("xb") as stdout, (out / "stderr.txt").open("xb") as stderr:
-              result = subprocess.run(cmd, stdout=stdout, stderr=stderr)
+          out = Path(sys.argv[1])
+          with (out / "transcript.txt").open("wb") as stdout, (out / "stderr.txt").open("wb") as stderr:
+              result = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
           status = result.returncode
           print(status if status >= 0 else 128 - status)
-          ' "${args[@]}")
-          [[ "$code" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( code <= 255 )) || exit 1
+          PYTHON
+          )
           finished=$(date -u +%s)
-          # The PID namespace is gone. Never follow task-created links into the runner.
-          for file in transcript.txt stderr.txt reply.md; do
-            src="$RUNNER_TEMP/agent/result/$file"
-            [[ ! -L "$RUNNER_TEMP/agent/result" && ! -L "$src" ]] || exit 1
-            if [[ "$file" == reply.md && ! -e "$src" ]]; then continue; fi
-            [[ -f "$src" && $(stat -c %h "$src") == 1 ]]
-            cp -- "$src" "$out/$file"
-          done
-          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-          git -c core.hooksPath=/dev/null add -A > /dev/null 2>&1
+          git add -A > /dev/null 2>&1
           git diff --cached --binary "$base" > "$out/changes.patch"
           changed=$(git diff --cached --name-only "$base" | wc -l)
           jq -n --arg job_id "$JOB_ID" --arg repo "$TARGET_REPO" --arg base "$base" \
@@ -343,6 +257,10 @@ jobs:
               codex_exit: $exit, changed_files: $changed, seconds: $seconds}' > "$out/result.json"
           printf 'exit=%s\n' "$code" >> "$GITHUB_OUTPUT"
           echo "Codex exit code: $code. Changed files: $changed. Seconds: $((finished - started))."
+          if (( code == 0 )); then
+            echo "Codex reply:"
+            cat "$out/reply.md" 2> /dev/null || echo "(none)"
+          fi
 
       - name: Upload the result
         if: always()
@@ -359,7 +277,7 @@ jobs:
         run: |
           pkill -f "$TOOLS/switcher" > /dev/null 2>&1 || true
           sudo "$TOOLS/netbird" down > /dev/null 2>&1 || true
-          rm -rf "$HOME/.switcher" "$RUNNER_TEMP/agent"
+          rm -rf "$HOME/.switcher" "$RUNNER_TEMP/codex-home"
           echo "Left the network and removed the pairing from this machine."
 
       - name: Report Codex's exit
