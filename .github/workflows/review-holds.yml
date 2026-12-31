@@ -35,10 +35,34 @@ jobs:
               def redirect_request(self, *args):
                   raise ValueError("unexpected redirect")
 
+          QUERY = """
+          query History($owner:String!, $name:String!, $number:Int!, $cursor:String) {
+            repository(owner:$owner, name:$name) {
+              hold:label(name:"hold") { id }
+              manual:label(name:"manual-merge") { id }
+              pullRequest(number:$number) {
+                timelineItems(first:100, after:$cursor, itemTypes:[LABELED_EVENT,UNLABELED_EVENT]) {
+                  pageInfo { endCursor hasNextPage }
+                  nodes {
+                    ... on LabeledEvent { label { id name } }
+                    ... on UnlabeledEvent { label { id name } }
+                  }
+                }
+              }
+            }
+          }
+          """
+
           def get(path):
-              req = Request("https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path,
-                            headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                                     "Accept": "application/vnd.github+json"})
+              body = None
+              if isinstance(path, dict):
+                  url = "https://api.github.com/graphql"
+                  body = json.dumps({"query": QUERY, "variables": path}).encode()
+              else:
+                  url = "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + path
+              req = Request(url, data=body, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                                                     "Content-Type": "application/json",
+                                                     "Accept": "application/vnd.github+json"})
               with build_opener(NoRedirect).open(req, timeout=15) as response:
                   if response.status != 200:
                       raise ValueError("incomplete response")
@@ -54,6 +78,31 @@ jobs:
               # A removal alone cannot establish who authorized a release and why.
               require(name.strip().casefold() not in {"hold", "manual-merge"})
               require(label.get("id") not in pins.values())
+
+          def history(repo, number, read, pinned_nodes):
+              # REST events retain historical names but can omit the label ID.
+              # Read immutable identities from both kinds of timeline event.
+              owner, name = repo.split("/")
+              cursor = None
+              for _ in range(100):
+                  result, more = read(dict(owner=owner, name=name, number=number, cursor=cursor))
+                  require(not more and not result.get("errors"))
+                  data = result["data"]["repository"]
+                  require([data[k]["id"] for k in ("hold", "manual")] == pinned_nodes)
+                  timeline = data["pullRequest"]["timelineItems"]
+                  require(isinstance(timeline["nodes"], list))
+                  for node in timeline["nodes"]:
+                      label = node["label"]
+                      require(isinstance(label["id"], str) and label["id"])
+                      require(label["id"] not in pinned_nodes)
+                      check_label(label, {})
+                  info = timeline["pageInfo"]
+                  if info["hasNextPage"] is False:
+                      return
+                  require(info["hasNextPage"] is True and timeline["nodes"])
+                  require(info["endCursor"] and cursor != info["endCursor"])
+                  cursor = info["endCursor"]
+              raise ValueError("incomplete label timeline")
 
           def check(event, repo, read, ids):
               require(event["repository"]["full_name"] == repo)
@@ -73,9 +122,12 @@ jobs:
               for label in expected["labels"]:
                   check_label(label, pins)
               # A rename or deletion must not erase the meaning of older events.
+              pinned_nodes = []
               for name, stable_id in pins.items():
                   meta, more = read("/labels/" + name)
                   require(not more and meta["id"] == stable_id and meta["name"] == name)
+                  require(isinstance(meta["node_id"], str) and meta["node_id"])
+                  pinned_nodes.append(meta["node_id"])
               for page in range(1, 101):
                   events, more = read(f"/issues/{number}/events?per_page=100&page={page}")
                   require(isinstance(events, list) and (events or not more))
@@ -87,6 +139,7 @@ jobs:
                       break
               else:
                   raise ValueError("incomplete history")
+              history(repo, number, read, pinned_nodes)
               live, more = read(f"/pulls/{number}")
               require(not more and live["number"] == number and live["state"] == "open")
               require(live["draft"] is False and live["base"]["repo"]["full_name"] == repo)
