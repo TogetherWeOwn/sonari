@@ -3377,6 +3377,76 @@ mod tests {
     }
 
     #[test]
+    fn manual_retry_completion_survives_restart_and_a_late_success() {
+        let mut meta = Meta::default();
+        let mut album = job("manual", 1, true);
+        assert_eq!(meta.admit(&album, 1, 0), Admission::Admitted);
+        let first = go(&mut meta, &mut album, 0, 0);
+        meta.complete_assets(&mut album, cover(), 1);
+        assert!(
+            meta.complete(&mut album, 0, first, failure(false), 2)
+                .notify
+        );
+        let stale = claim(&mut meta, &mut album, 3);
+
+        assert_eq!(
+            meta.retry(&mut album, false, 1, "unused".into(), 4),
+            Retry::Started(vec![0])
+        );
+        let retry = go(&mut meta, &mut album, 0, 2_000);
+        assert!(
+            meta.complete(&mut album, 0, retry, stored("new"), 2_001)
+                .notify
+        );
+
+        // Restart with the replacement callback queued but not yet claimed.
+        let saved = serde_json::to_vec(&(meta, album)).unwrap();
+        let (mut meta, mut album): (Meta, Job) = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(album.status(), JobStatus::Done);
+        assert_eq!(album.tracks[0].file.as_ref().unwrap().name, "new");
+        assert_eq!(album.callback.state, CallbackState::Pending);
+        assert_eq!(album.callback.attempts, 0);
+        assert_eq!(meta.callbacks, ["manual"]);
+        let current = claim(&mut meta, &mut album, 2_002);
+        assert_ne!(current, stale);
+        let pending = album.clone();
+        assert_eq!(
+            meta.record_callback(&mut album, stale, Some(200), 2_003),
+            CallbackNext::Stop
+        );
+        assert_eq!(album, pending);
+        assert!(matches!(
+            meta.claim_callback(&mut album, 2_003),
+            Claim::Later(_)
+        ));
+        assert_eq!(meta.callbacks, ["manual"]);
+        assert_eq!(
+            meta.complete(&mut album, 0, retry, stored("duplicate"), 2_004),
+            Completion::default()
+        );
+        assert_eq!(album, pending);
+
+        assert_eq!(
+            meta.record_callback(&mut album, current, Some(204), 2_005),
+            CallbackNext::Stop
+        );
+        assert_eq!(album.callback.state, CallbackState::Delivered);
+        assert_eq!(album.callback.attempts, 1);
+        assert_eq!(album.callback.last_status, Some(204));
+        assert_eq!(album.tracks, pending.tracks);
+        let delivered = album.clone();
+        for token in [stale, current] {
+            assert_eq!(
+                meta.record_callback(&mut album, token, Some(200), 2_006),
+                CallbackNext::Stop
+            );
+            assert_eq!(album, delivered);
+        }
+        assert!(meta.callbacks.is_empty());
+        assert_eq!(meta.claim_callback(&mut album, 2_007), Claim::Drop);
+    }
+
+    #[test]
     fn exhausted_callbacks_stay_dead_lettered_until_redelivery() {
         let mut meta = Meta::default();
         let mut album = job("j1", 1, true);
