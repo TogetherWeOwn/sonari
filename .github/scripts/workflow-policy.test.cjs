@@ -501,12 +501,12 @@ function conditionCanRunWithoutSuccess(condition) {
   while (i < expr.length) {
     if (/\s/.test(expr[i])) { i += 1; continue; }
     const two = expr.slice(i, i + 2);
-    if (two === "&&" || two === "||" || two === "==" || two === "!=") {
+    if (two === "&&" || two === "||" || two === "==" || two === "!=" || two === "<=" || two === ">=") {
       tokens.push({ t: two });
       i += 2;
       continue;
     }
-    if (expr[i] === "(" || expr[i] === ")" || expr[i] === "!") {
+    if (expr[i] === "(" || expr[i] === ")" || expr[i] === "!" || expr[i] === "<" || expr[i] === ">") {
       tokens.push({ t: expr[i] });
       i += 1;
       continue;
@@ -580,10 +580,10 @@ function conditionCanRunWithoutSuccess(condition) {
       return left;
     };
     const parseEq = () => {
-      let left = parseUnary();
+      let left = parseRel();
       while (peek()?.t === "==" || peek()?.t === "!=") {
         const op = next().t;
-        const right = parseUnary();
+        const right = parseRel();
         if (left.nonBool || right.nonBool) {
           left = { bits: U, nonBool: false };
           continue;
@@ -598,6 +598,15 @@ function conditionCanRunWithoutSuccess(condition) {
           }
         }
         left = { bits, nonBool: false };
+      }
+      return left;
+    };
+    const parseRel = () => {
+      let left = parseUnary();
+      while (peek()?.t === "<" || peek()?.t === "<=" || peek()?.t === ">" || peek()?.t === ">=") {
+        next();
+        parseUnary();
+        left = { bits: U, nonBool: false };
       }
       return left;
     };
@@ -691,14 +700,55 @@ function ungatedJobs(text) {
     .map(([name]) => name);
 }
 
+function findGateRunLine(text) {
+  for (const m of text.matchAll(/^([ \t]+)(?:["']?run["']?)[ \t]*:[ \t]*([^\r\n]*\r?\n?)/gm)) {
+    if (yamlScalar(m[2]) === "bash .github/scripts/release-gate.sh") {
+      return { line: m[0], indent: m[1] };
+    }
+  }
+  return null;
+}
+
 test("each production job checks its commit before it reads a secret or deploys", () => {
   const text = workflow("deploy-production.yml");
   assert.deepEqual(ungatedJobs(text), []);
-  const runMatch = /^([ \t]+)(run: bash \.github\/scripts\/release-gate\.sh\r?\n)/m.exec(text);
-  assert.ok(runMatch, "deploy-production.yml must run release-gate.sh");
-  const [run, indent] = runMatch;
+  const found = findGateRunLine(text);
+  assert.ok(found, "deploy-production.yml must run release-gate.sh");
+  const { line: run, indent } = found;
   for (const broken of ["", `${indent}if: false\n${run}`, `${indent}continue-on-error: true\n${run}`]) {
     assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
+  }
+});
+
+test("production tag condition accepts relational operators and rejects unsafe disjunctions", () => {
+  assert.equal(requiresProductionTag("startsWith(github.ref, 'refs/tags/production-') && github.run_number > 0"), true);
+  assert.equal(requiresProductionTag("startsWith(github.ref, 'refs/tags/production-') && github.run_attempt <= 2"), true);
+  assert.equal(requiresProductionTag("startsWith(github.ref, 'refs/tags/production-') || github.run_number > 0"), false);
+});
+
+test("gate-removal matcher handles quoted and commented release-gate run lines", () => {
+  for (const runLine of [
+    '      run: "bash .github/scripts/release-gate.sh"',
+    "      run: 'bash .github/scripts/release-gate.sh'",
+    "      run: bash .github/scripts/release-gate.sh # required gate",
+  ]) {
+    const wf = [
+      "jobs:",
+      "  deploy_production:",
+      "    steps:",
+      "    - uses: actions/checkout@fixture",
+      "    - name: Gate",
+      runLine,
+      "    - name: Deploy",
+      "      env:",
+      "        TOKEN: ${{ secrets.FIXTURE }}",
+      "      run: python3 .github/scripts/deploy-worker.py production",
+      "",
+    ].join("\n");
+    assert.deepEqual(ungatedJobs(wf), []);
+    const found = findGateRunLine(wf);
+    assert.ok(found, `expected to find gate line in ${runLine}`);
+    assert.notDeepEqual(ungatedJobs(wf.replace(found.line, "")), []);
   }
 });
 
