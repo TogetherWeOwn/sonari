@@ -289,7 +289,7 @@ test("production deploys only from a production- tag, one run at a time, never c
     "deploys must share one fixed group and never cancel a running deploy",
   );
   for (const [name, block] of Object.entries(jobs(text))) {
-    const cond = yamlScalar(mappingField(jobFields(block), "if") ?? "");
+    const cond = yamlCondition(mappingField(jobFields(block), "if") ?? "");
     assert.ok(requiresProductionTag(cond), `${name} deploys any ref: ${cond}`);
   }
 });
@@ -464,8 +464,7 @@ test("a release stops unless its commit is the head of main with a passed Check"
 const stepFields = (step) => step.replace(/^([ \t]*)-([ \t])/, "$1 $2");
 const stepField = (step, key) => mappingField(stepFields(step), key);
 
-function stepCondition(step) {
-  const condition = stepField(step, "if") ?? "";
+function yamlCondition(condition = "") {
   const firstLine = yamlScalar(condition);
   if (/^[|>](?:[1-9][+-]?|[+-][1-9]?)?$/.test(firstLine)) {
     return condition.slice(condition.indexOf("\n") + 1);
@@ -482,6 +481,10 @@ function stepCondition(step) {
     .map((line) => stripInlineTomlComment(line).trim())
     .filter(Boolean)
     .join(" ");
+}
+
+function stepCondition(step) {
+  return yamlCondition(stepField(step, "if") ?? "");
 }
 
 const hasStatusFunction = /\b(?:always|failure|cancelled|success)\s*\(/i;
@@ -691,10 +694,44 @@ function ungatedJobs(text) {
 test("each production job checks its commit before it reads a secret or deploys", () => {
   const text = workflow("deploy-production.yml");
   assert.deepEqual(ungatedJobs(text), []);
-  const run = "        run: bash .github/scripts/release-gate.sh\n";
-  for (const broken of ["", `        if: false\n${run}`, `        continue-on-error: true\n${run}`]) {
+  const runMatch = /^([ \t]+)(run: bash \.github\/scripts\/release-gate\.sh\r?\n)/m.exec(text);
+  assert.ok(runMatch, "deploy-production.yml must run release-gate.sh");
+  const [run, indent] = runMatch;
+  for (const broken of ["", `${indent}if: false\n${run}`, `${indent}continue-on-error: true\n${run}`]) {
     assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
   }
+});
+
+test("production tag condition accepts multiline plain and block scalar if: expressions", () => {
+  const plainMultiline = "startsWith(github.ref, 'refs/tags/production-') &&\n      true";
+  const foldedBlock = ">-\n      startsWith(github.ref, 'refs/tags/production-')\n      && true";
+  assert.equal(requiresProductionTag(yamlCondition(plainMultiline)), true);
+  assert.equal(requiresProductionTag(yamlCondition(foldedBlock)), true);
+  const unsafeMultiline = "startsWith(github.ref, 'refs/tags/production-') ||\n      true";
+  assert.equal(requiresProductionTag(yamlCondition(unsafeMultiline)), false);
+});
+
+test("indentless steps: sequence with explicit bash shell passes gate check and fails when gate is removed", () => {
+  const indentless = [
+    "jobs:",
+    "  deploy_production:",
+    "    steps:",
+    "    - uses: actions/checkout@fixture",
+    "    - name: Gate",
+    "      shell: bash",
+    "      run: bash .github/scripts/release-gate.sh",
+    "    - name: Deploy",
+    "      env:",
+    "        TOKEN: ${{ secrets.FIXTURE }}",
+    "      run: python3 .github/scripts/deploy-worker.py production",
+    "",
+  ].join("\n");
+  assert.deepEqual(ungatedJobs(indentless), []);
+  const runMatch = /^([ \t]+)(run: bash \.github\/scripts\/release-gate\.sh\r?\n)/m.exec(indentless);
+  assert.ok(runMatch);
+  const [run, indent] = runMatch;
+  assert.notDeepEqual(ungatedJobs(indentless.replace(run, "")), []);
+  assert.notDeepEqual(ungatedJobs(indentless.replace(run, `${indent}if: false\n${run}`)), []);
 });
 
 const releaseFixture = [
