@@ -42,18 +42,33 @@ const fieldIndent = (block) => {
   const body = block.slice(block.indexOf("\n") + 1);
   return /^( +)(?=[^ \t\r\n#])/m.exec(body)?.[1] ?? "    ";
 };
-const header = (block) => {
+function splitJobSections(block) {
+  const nl = block.indexOf("\n");
+  const body = nl >= 0 ? block.slice(nl + 1) : "";
   const ind = fieldIndent(block);
-  return block.split(new RegExp(`^${ind}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n`, "m"))[0];
+  const m = new RegExp(`^${ind}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n`, "m").exec(body);
+  if (!m) return { fields: body, stepsBody: "" };
+  const before = body.slice(0, m.index);
+  const afterStepsKey = body.slice(m.index + m[0].length);
+  // Stop stepsBody at the next sibling job-level mapping key (same indent, not a sequence item `- `).
+  const nextSibling = new RegExp(`^${ind}(?!- )[^ \t\r\n#]`, "m").exec(afterStepsKey);
+  const stepsBody = nextSibling ? afterStepsKey.slice(0, nextSibling.index) : afterStepsKey;
+  const after = nextSibling ? afterStepsKey.slice(nextSibling.index) : "";
+  return { fields: before + after, stepsBody };
+}
+const header = (block) => {
+  const nl = block.indexOf("\n");
+  const firstLine = nl >= 0 ? block.slice(0, nl + 1) : block;
+  return firstLine + splitJobSections(block).fields;
 };
 const steps = (block) => {
-  const ind = fieldIndent(block);
-  const m = new RegExp(`^${ind}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n`, "m").exec(block);
-  if (!m) return [];
-  const rest = block.slice(m.index + m[0].length);
-  const itemIndent = /^( +)(?=- )/m.exec(rest)?.[1];
+  const { stepsBody } = splitJobSections(block);
+  if (!stepsBody) return [];
+  const itemIndent = /^( +)(?=- )/m.exec(stepsBody)?.[1];
   if (!itemIndent) return [];
-  return rest.split(new RegExp(`^${itemIndent}- `, "m")).slice(1);
+  return stepsBody
+    .split(new RegExp(`^(?=${itemIndent}- )`, "m"))
+    .filter((chunk) => chunk.startsWith(`${itemIndent}- `));
 };
 const canWrite = (block) =>
   /contents: write|write-all|create-github-app-token|packages: write/.test(block);
@@ -239,7 +254,7 @@ function decodeYamlText(text = "") {
   return text.replace(/"(?:\\[\s\S]|[^"\\])*"/g, (m) => JSON.stringify(decodeYamlDoubleQuoted(m)));
 }
 
-const jobFields = (block) => header(block).slice(block.indexOf("\n") + 1);
+const jobFields = (block) => splitJobSections(block).fields;
 
 function environmentName(block) {
   const environment = mappingField(jobFields(block), "environment");
@@ -446,7 +461,7 @@ test("a release stops unless its commit is the head of main with a passed Check"
   }
 });
 
-const stepFields = (step) => `        ${step}`;
+const stepFields = (step) => step.replace(/^([ \t]*)-([ \t])/, "$1 $2");
 const stepField = (step, key) => mappingField(stepFields(step), key);
 
 function stepCondition(step) {
@@ -838,6 +853,47 @@ test("policy checks resist non-boolean || comparisons, 4-space/__proto__ jobs, e
   const bracketJobSecret = "on: push\njobs:\n  fixture:\n    env:\n      TOKEN: ${{ secrets['FIXTURE'] }}\n    steps:\n      - run: echo hi\n";
   assert.match(decodeYamlText(mappingField(jobFields(jobs(bracketJobSecret).fixture), "env") ?? ""), readsSecret);
 });
+
+test("policy checks preserve job fields after steps and step column alignment across YAML layouts", () => {
+  // CodeRabbit line 245: environment declared after steps:
+  const envAfterSteps = [
+    "on: push",
+    "jobs:",
+    "  fixture:",
+    "    steps:",
+    "      - run: echo fixture",
+    "    environment:",
+    "      name: production",
+    "",
+  ].join("\n");
+  assert.equal(deploysProduction(envAfterSteps), true);
+  assert.equal(reachesProduction(envAfterSteps), true);
+
+  // Independent review 53102499300: 4-space indented job with valid gate stays valid
+  const fourSpaceValid = releaseFixture
+    .split("\n")
+    .map((line) => (line.startsWith("  ") ? `  ${line}` : line))
+    .join("\n");
+  assert.deepEqual(ungatedJobs(fourSpaceValid), []);
+
+  // CodeRabbit line 449: indentless steps sequence preserves sibling shell field column
+  const indentlessBadShell = [
+    "jobs:",
+    "  fixture:",
+    "    steps:",
+    "    - uses: actions/checkout@fixture",
+    "    - name: Gate",
+    "      run: bash .github/scripts/release-gate.sh",
+    "      shell: sh",
+    "    - name: Deploy",
+    "      env:",
+    "        TOKEN: ${{ secrets.FIXTURE }}",
+    "      run: python3 .github/scripts/deploy-worker.py production",
+    "",
+  ].join("\n");
+  assert.deepEqual(ungatedJobs(indentlessBadShell), ["fixture"]);
+});
+
 
 
 
