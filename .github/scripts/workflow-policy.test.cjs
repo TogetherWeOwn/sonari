@@ -6,6 +6,7 @@ const { join, relative } = require("node:path");
 const { test } = require("node:test");
 
 const root = join(__dirname, "..", "..");
+const readsSecret = /\bsecrets[ \t]*(?:\.|\[)/i;
 const dir = join(__dirname, "..", "workflows");
 const stripCommentLines = (text) => text.replace(/^\s*#.*\n/gm, "");
 const workflows = readdirSync(dir)
@@ -19,13 +20,15 @@ const jobKeyPattern = `"(?:\\\\.|[^"\\\\])*"|'(?:''|[^'])*'|[^:\\s"'#][^:\\r\\n]
 
 function jobs(text) {
   const jobsStart = /^["']?jobs["']?:[ \t]*(?:#.*)?\r?\n/m.exec(text);
-  if (!jobsStart) return {};
+  if (!jobsStart) return Object.create(null);
   const rest = text.slice(jobsStart.index + jobsStart[0].length);
   const nextTop = /^[^ \t\r\n#]/m.exec(rest);
   const body = nextTop ? rest.slice(0, nextTop.index) : rest;
-  const splitRe = new RegExp(`^(?=  (?:${jobKeyPattern})[ \\t]*:(?:[ \\t]*#.*)?(?:\\r?\\n|$))`, "m");
-  const headRe = new RegExp(`^  (${jobKeyPattern})[ \\t]*:(?:[ \\t]*#.*)?(?:\\r?\\n|$)`);
-  const found = {};
+  const indent = /^( +)(?=[^ \t\r\n#])/m.exec(body)?.[1];
+  if (!indent) return Object.create(null);
+  const splitRe = new RegExp(`^(?=${indent}(?:${jobKeyPattern})[ \\t]*:(?:[ \\t]*#.*)?(?:\\r?\\n|$))`, "m");
+  const headRe = new RegExp(`^${indent}(${jobKeyPattern})[ \\t]*:(?:[ \\t]*#.*)?(?:\\r?\\n|$)`);
+  const found = Object.create(null);
   for (const block of body.split(splitRe)) {
     const m = headRe.exec(block);
     if (!m) continue;
@@ -35,11 +38,22 @@ function jobs(text) {
   return found;
 }
 
-const header = (block) => block.split(/^ {4}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n/m)[0];
+const fieldIndent = (block) => {
+  const body = block.slice(block.indexOf("\n") + 1);
+  return /^( +)(?=[^ \t\r\n#])/m.exec(body)?.[1] ?? "    ";
+};
+const header = (block) => {
+  const ind = fieldIndent(block);
+  return block.split(new RegExp(`^${ind}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n`, "m"))[0];
+};
 const steps = (block) => {
-  const m = /^ {4}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n/m.exec(block);
+  const ind = fieldIndent(block);
+  const m = new RegExp(`^${ind}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n`, "m").exec(block);
   if (!m) return [];
-  return block.slice(m.index + m[0].length).split(/^ {6}- /m).slice(1);
+  const rest = block.slice(m.index + m[0].length);
+  const itemIndent = /^( +)(?=- )/m.exec(rest)?.[1];
+  if (!itemIndent) return [];
+  return rest.split(new RegExp(`^${itemIndent}- `, "m")).slice(1);
 };
 const canWrite = (block) =>
   /contents: write|write-all|create-github-app-token|packages: write/.test(block);
@@ -67,11 +81,11 @@ for (const { file, text } of workflows) {
 
   test(`${file}: secrets reach steps, never the whole workflow or job`, () => {
     const top = text.split(/^["']?jobs["']?:[ \t]*(?:#.*)?\r?\n/m)[0];
-    assert.doesNotMatch(decodeYamlText(top), /secrets\./, "workflow-level env holds a secret");
+    assert.doesNotMatch(decodeYamlText(top), readsSecret, "workflow-level env holds a secret");
     for (const [name, block] of Object.entries(jobs(text))) {
-      if (/^ {4}uses: /m.test(block)) continue; // reusable workflow call passes secrets: explicitly
+      if (mappingField(jobFields(block), "uses") !== undefined) continue; // reusable workflow call passes secrets: explicitly
       const env = mappingField(jobFields(block), "env") ?? "";
-      assert.doesNotMatch(decodeYamlText(env), /secrets\./, `${name} puts a secret in job-level env`);
+      assert.doesNotMatch(decodeYamlText(env), readsSecret, `${name} puts a secret in job-level env`);
     }
   });
 
@@ -104,7 +118,7 @@ test("a pull_request job that reads secrets runs only the default branch's code"
   for (const { file, text } of workflows) {
     if (!/^ {2}pull_request:/m.test(text)) continue;
     for (const [name, block] of Object.entries(jobs(text))) {
-      if (!/secrets\./.test(block)) continue;
+      if (!readsSecret.test(decodeYamlText(block))) continue;
       assert.ok(!runsProjectCode(block), `${file} ${name} reads secrets and builds the pull request`);
       for (const step of steps(block).filter((step) => /uses: actions\/checkout@/.test(step))) {
         assert.match(
@@ -233,6 +247,13 @@ function environmentName(block) {
   return !scalar || scalar.startsWith("{") ? yamlScalar(mappingField(environment, "name")) : scalar;
 }
 
+function requiresProductionTag(condition = "") {
+  const tagPred = /startsWith\(\s*github\.ref\s*,\s*'refs\/tags\/production-'\s*\)/g;
+  if (!tagPred.test(condition)) return false;
+  const substituted = condition.replace(tagPred, "success()");
+  return !conditionCanRunWithoutSuccess(substituted);
+}
+
 const productionCommand = /deploy-worker\.py production/;
 const deploysProduction = (text) =>
   productionCommand.test(decodeYamlText(text)) || Object.values(jobs(text)).some((block) =>
@@ -253,7 +274,8 @@ test("production deploys only from a production- tag, one run at a time, never c
     "deploys must share one fixed group and never cancel a running deploy",
   );
   for (const [name, block] of Object.entries(jobs(text))) {
-    assert.match(header(block), /^ {4}if: .*startsWith\(github\.ref, 'refs\/tags\/production-'\)/m, `${name} deploys any ref`);
+    const cond = yamlScalar(mappingField(jobFields(block), "if") ?? "");
+    assert.ok(requiresProductionTag(cond), `${name} deploys any ref: ${cond}`);
   }
 });
 
@@ -327,11 +349,15 @@ const productionDispatch = new RegExp(
 );
 
 // A job reaches production through the environment that holds its credentials, or by starting a workflow that does.
-const reachesProduction = (text) =>
-  productionCommand.test(text) ||
-  Object.values(jobs(text)).some((block) => /production|\$\{\{/i.test(environmentName(block))) ||
-  /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(text) ||
-  productionDispatch.test(text.replace(/\\\r?\n/g, " "));
+const reachesProduction = (text) => {
+  const decoded = decodeYamlText(text);
+  return (
+    productionCommand.test(decoded) ||
+    Object.values(jobs(text)).some((block) => /production|\$\{\{/i.test(environmentName(block))) ||
+    /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(decoded) ||
+    productionDispatch.test(decoded.replace(/\\\r?\n/g, " "))
+  );
+};
 
 test("only a manual run starts a workflow that can reach production", () => {
   const reaching = workflows.filter(({ text }) => reachesProduction(text));
@@ -420,7 +446,6 @@ test("a release stops unless its commit is the head of main with a passed Check"
   }
 });
 
-const readsSecret = /\bsecrets[ \t]*(?:\.|\[)/i;
 const stepFields = (step) => `        ${step}`;
 const stepField = (step, key) => mappingField(stepFields(step), key);
 
@@ -510,17 +535,17 @@ function conditionCanRunWithoutSuccess(condition) {
     let pos = 0;
     const peek = () => tokens[pos];
     const next = () => tokens[pos++];
-    // 3-valued truth sets: bit 1 = can be false, bit 2 = can be true.
+    // 3-valued truth sets: bit 1 = can be false, bit 2 = can be true; nonBool tracks non-boolean values preserved by && / ||.
     const F = 1, T = 2, U = 3;
     const parseOr = () => {
       let left = parseAnd();
       while (peek()?.t === "||") {
         next();
         const right = parseAnd();
-        let res = 0;
-        if ((left & F) && (right & F)) res |= F;
-        if ((left & T) || (right & T)) res |= T;
-        left = res;
+        let bits = 0;
+        if ((left.bits & F) && (right.bits & F)) bits |= F;
+        if ((left.bits & T) || (right.bits & T)) bits |= T;
+        left = { bits, nonBool: left.nonBool || right.nonBool };
       }
       return left;
     };
@@ -529,10 +554,10 @@ function conditionCanRunWithoutSuccess(condition) {
       while (peek()?.t === "&&") {
         next();
         const right = parseEq();
-        let res = 0;
-        if ((left & F) || (right & F)) res |= F;
-        if ((left & T) && (right & T)) res |= T;
-        left = res;
+        let bits = 0;
+        if ((left.bits & F) || (right.bits & F)) bits |= F;
+        if ((left.bits & T) && (right.bits & T)) bits |= T;
+        left = { bits, nonBool: left.nonBool || right.nonBool };
       }
       return left;
     };
@@ -541,16 +566,20 @@ function conditionCanRunWithoutSuccess(condition) {
       while (peek()?.t === "==" || peek()?.t === "!=") {
         const op = next().t;
         const right = parseUnary();
-        let res = 0;
+        if (left.nonBool || right.nonBool) {
+          left = { bits: U, nonBool: false };
+          continue;
+        }
+        let bits = 0;
         for (const a of [false, true]) {
-          if (!(left & (a ? T : F))) continue;
+          if (!(left.bits & (a ? T : F))) continue;
           for (const b of [false, true]) {
-            if (!(right & (b ? T : F))) continue;
+            if (!(right.bits & (b ? T : F))) continue;
             const eq = op === "==" ? a === b : a !== b;
-            res |= eq ? T : F;
+            bits |= eq ? T : F;
           }
         }
-        left = res;
+        left = { bits, nonBool: false };
       }
       return left;
     };
@@ -558,7 +587,7 @@ function conditionCanRunWithoutSuccess(condition) {
       if (peek()?.t === "!") {
         next();
         const v = parseUnary();
-        return ((v & F) ? T : 0) | ((v & T) ? F : 0);
+        return { bits: ((v.bits & F) ? T : 0) | ((v.bits & T) ? F : 0), nonBool: false };
       }
       if (peek()?.t === "(") {
         next();
@@ -568,14 +597,14 @@ function conditionCanRunWithoutSuccess(condition) {
       }
       const tok = next();
       if (!tok || tok.t !== "atom") throw new Error("unexpected token");
-      if (tok.v === "true") return T;
-      if (tok.v === "false") return F;
-      if (tok.v in state) return state[tok.v] ? T : F;
-      return U;
+      if (tok.v === "true") return { bits: T, nonBool: false };
+      if (tok.v === "false") return { bits: F, nonBool: false };
+      if (tok.v in state) return { bits: state[tok.v] ? T : F, nonBool: false };
+      return { bits: U, nonBool: true };
     };
     const out = parseOr();
     if (pos !== tokens.length) throw new Error("trailing tokens");
-    return (out & T) !== 0;
+    return (out.bits & T) !== 0;
   }
 
   try {
@@ -784,6 +813,32 @@ test("release gate catches YAML-escaped job-level secrets and quoted job IDs", (
   assert.equal(deploysProduction(quotedProdJob), true);
   assert.equal(reachesProduction(quotedProdJob), true);
 });
+
+test("policy checks resist non-boolean || comparisons, 4-space/__proto__ jobs, escaped dispatches, tag || true, and bracket secrets", () => {
+  const nonBoolCond = releaseFixture.replace(
+    "      - name: Deploy\n",
+    "      - name: Deploy\n        if: ${{ ('fixture' || always()) != true }}\n",
+  );
+  assert.deepEqual(ungatedJobs(nonBoolCond), ["fixture"]);
+
+  const fourSpaceJob = "on: push\njobs:\n    fixture:\n      environment: production\n      steps:\n        - run: echo fixture\n";
+  assert.equal(deploysProduction(fourSpaceJob), true);
+  assert.equal(reachesProduction(fourSpaceJob), true);
+
+  const protoJob = "on: push\njobs:\n  __proto__:\n    environment: production\n    steps:\n      - run: echo fixture\n";
+  assert.equal(deploysProduction(protoJob), true);
+  assert.equal(reachesProduction(protoJob), true);
+
+  const escapedDispatch = 'on: push\njobs:\n  fixture:\n    steps:\n      - run: "gh workflow run \\u0064eploy-production.yml"\n';
+  assert.equal(reachesProduction(escapedDispatch), true);
+
+  assert.equal(requiresProductionTag("startsWith(github.ref, 'refs/tags/production-')"), true);
+  assert.equal(requiresProductionTag("startsWith(github.ref, 'refs/tags/production-') || true"), false);
+
+  const bracketJobSecret = "on: push\njobs:\n  fixture:\n    env:\n      TOKEN: ${{ secrets['FIXTURE'] }}\n    steps:\n      - run: echo hi\n";
+  assert.match(decodeYamlText(mappingField(jobFields(jobs(bracketJobSecret).fixture), "env") ?? ""), readsSecret);
+});
+
 
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
