@@ -103,10 +103,51 @@ test("a pull_request job that reads secrets runs only the default branch's code"
   }
 });
 
+// Read the fields used by these checks from block or flow mappings.
+function mappingField(text = "", key) {
+  const flow = text.trimStart();
+  const field = `(?:${key}|'${key}'|"${key}")[ \\t]*:`;
+  if (flow.startsWith("{")) {
+    const entry = new RegExp(`^\\s*${field}\\s*([\\s\\S]*)$`);
+    let depth = 1;
+    let start = 1;
+    // Quoted values and expressions may themselves contain mapping delimiters.
+    for (const token of flow.slice(1).matchAll(/"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|\$\{\{[\s\S]*?\}\}|[{},\[\]]/g)) {
+      const [delimiter] = token;
+      if (depth === 1 && (delimiter === "," || delimiter === "}")) {
+        const end = token.index + 1;
+        const match = entry.exec(flow.slice(start, end));
+        if (match) return match[1].trim();
+        if (delimiter === "}") break;
+        start = end + 1;
+      }
+      if (delimiter === "{" || delimiter === "[") depth += 1;
+      if (delimiter === "}" || delimiter === "]") depth -= 1;
+    }
+    return undefined;
+  }
+  const indent = /^( *)(?=[^ \t\r\n#])/m.exec(text)?.[1];
+  if (indent === undefined) return undefined;
+  const value = `([^\\r\\n]*(?:\\r?\\n(?:[ \\t]*\\r?\\n)* {${indent.length + 1}}[^\\r\\n]*)*)`;
+  return new RegExp(`^${indent}${field}[ \\t]*${value}`, "m").exec(text)?.[1];
+}
+
+const yamlScalar = (value = "") =>
+  stripInlineTomlComment(value.split(/\r?\n/, 1)[0]).trim().replace(/^("|')(.*)\1$/, "$2");
+
+const jobFields = (block) => header(block).slice(block.indexOf("\n") + 1);
+
+function environmentName(block) {
+  const environment = mappingField(jobFields(block), "environment");
+  const scalar = yamlScalar(environment);
+  return !scalar || scalar.startsWith("{") ? yamlScalar(mappingField(environment, "name")) : scalar;
+}
+
 const productionCommand = /deploy-worker\.py production/;
 const deploysProduction = (text) =>
-  productionCommand.test(text) || /^ {6}name: production$/m.test(text) ||
-  /^ {4}environment:[ \t]*(?:production|'production'|"production")[ \t]*(?:#.*)?$/m.test(text);
+  productionCommand.test(text) || Object.values(jobs(text)).some((block) =>
+    /^production$|\$\{\{/i.test(environmentName(block)),
+  );
 
 test("production deploys only from a production- tag, one run at a time, never cancelled", () => {
   const deploying = workflows.filter(({ text }) => deploysProduction(text));
@@ -133,6 +174,21 @@ test("the production deployment rule sees a second workflow using production cre
   assert.equal(deploysProduction(fixture(" production")), true);
   assert.equal(deploysProduction(fixture(" test-sites")), false);
 });
+
+for (const [name, environment, production] of [
+  ["flow mapping", "{url: 'https://example.invalid/', name: 'production'}", true],
+  ["scalar expression", "${{ inputs.environment }}", true],
+  ["block mapping expression", "\n      name: ${{ inputs.environment }}", true],
+  ["flow mapping expression", "{name: '${{ inputs.environment }}'}", true],
+  ["flow mapping with a preview name", "{url: 'https://production.example.invalid/', name: test-sites}", false],
+  ["unrelated job property", "test-sites\n    env:\n      name: production", false],
+]) {
+  test(`production environment detection: ${name}`, () => {
+    const text = `on: push\njobs:\n  fixture:\n    environment: ${environment}\n    steps:\n      - run: echo fixture\n`;
+    assert.equal(deploysProduction(text), production);
+    assert.equal(reachesProduction(text), production);
+  });
+}
 
 test("the production deploy checks the key-policy pin before the upload and reads it back after", () => {
   const text = workflow("deploy-production.yml");
@@ -169,13 +225,19 @@ function triggers(text) {
   return [...block.matchAll(new RegExp(`^${indent}(?:- *)?["']?(\\w+)`, "gm"))].map((m) => m[1]);
 }
 
-const productionDispatch = /\bgh\s+workflow\s+run\s+(?:(?:-R|--repo|-r|--ref)(?:=|\s+)\S+\s+)*(?:"Deploy production"|'Deploy production'|["']?deploy-[\w-]*production(?:\.ya?ml)?["']?)(?=\s|$|[;&|])/;
+const shellArgument = String.raw`(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"';&|])+`;
+const dispatchValueOption = String.raw`(?:--(?:repo|ref|field|raw-field)(?:=|\s+)|-[RrFf](?:=|\s+)?)${shellArgument}`;
+// A numeric workflow ID cannot be resolved from the checked-in workflow files.
+const productionDispatch = new RegExp(
+  String.raw`\bgh\s+workflow\s+run\s+(?:(?:${dispatchValueOption}|--json(?:=(?:true|false))?)\s+)*(?:--\s+)?` +
+  String.raw`(?:"Deploy production"|'Deploy production'|["']?(?:deploy-[\w-]*production(?:\.ya?ml)?|\d+)["']?)(?=\s|$|[;&|])`,
+);
 
 // A job reaches production through the environment that holds its credentials, or by starting a workflow that does.
 const reachesProduction = (text) =>
-  Object.values(jobs(text)).some((block) =>
-    /production|\$\{\{/.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
-  ) || /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(text) ||
+  productionCommand.test(text) ||
+  Object.values(jobs(text)).some((block) => /production|\$\{\{/i.test(environmentName(block))) ||
+  /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(text) ||
   productionDispatch.test(text.replace(/\\\r?\n/g, " "));
 
 test("only a manual run starts a workflow that can reach production", () => {
@@ -209,12 +271,17 @@ for (const [name, run] of [
   ["workflow filename", "gh workflow run deploy-production.yml"],
   ["repository option", "gh workflow run -R example/fixture deploy-production.yml"],
   ["workflow title", 'gh workflow run "Deploy production"'],
+  ["numeric workflow ID", "gh workflow run 12345 --ref main"],
+  ["quoted numeric ID after options", 'gh workflow run --json -R "example/fixture" "12345"'],
+  ["workflow title after input options", 'gh workflow run --raw-field "note=two words" -F kind=fixture "Deploy production"'],
+  ["workflow filename after inline option", 'gh workflow run --field="note=two words" deploy-production.yml'],
   ["continued command", "gh workflow run \\\n          deploy-production.yml"],
   ["unrelated workflow", "gh workflow run deploy-preview.yml"],
+  ["unrelated workflow after options", 'gh workflow run --raw-field "note=12345" deploy-preview.yml'],
 ]) {
   test(`production workflow dispatch detection: ${name}`, () => {
     const text = `on: push\njobs:\n  fixture:\n    steps:\n      - run: |\n          ${run}\n`;
-    assert.equal(reachesProduction(text), name !== "unrelated workflow");
+    assert.equal(reachesProduction(text), !name.startsWith("unrelated workflow"));
   });
 }
 
@@ -261,27 +328,58 @@ test("a release stops unless its commit is the head of main with a passed Check"
 });
 
 const readsSecret = /\bsecrets[ \t]*(?:\.|\[)/i;
-const stepCondition = /^(?: {8})?if:[ \t]*(.*)$/m;
-const runsAfterFailure = /\b(?:always|failure|cancelled)\s*\(/i;
+const stepFields = (step) => `        ${step}`;
+const stepField = (step, key) => mappingField(stepFields(step), key);
+
+function stepCondition(step) {
+  const condition = stepField(step, "if") ?? "";
+  const scalar = yamlScalar(condition);
+  if (/^[|>](?:[1-9][+-]?|[+-][1-9]?)?$/.test(scalar)) {
+    return condition.slice(condition.indexOf("\n") + 1);
+  }
+  return scalar;
+}
+
+const runsAfterFailure = /\b(?:always|failure|cancelled)\s*\(|!\s*\(*\s*success\s*\(/i;
+const defaultRunShell = (fields) => mappingField(mappingField(mappingField(fields, "defaults"), "run"), "shell");
+const hasShellStartupOverride = (fields) => {
+  const env = mappingField(fields, "env");
+  return ["BASH_ENV", "ENV"].some((name) => mappingField(env, name) !== undefined);
+};
 
 // The gate counts only as a step of its own that runs the command and whose failure stops the job.
-const gateStep = (step) =>
-  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) &&
-  !/^(?: {8})?(?:if|continue-on-error|shell):/m.test(step);
+function gateStep(step, job, workflowFields) {
+  const run = stepField(step, "run") ?? "";
+  const shell = stepField(step, "shell") ?? defaultRunShell(job) ?? defaultRunShell(workflowFields);
+  return !run.includes("\n") && yamlScalar(run) === "bash .github/scripts/release-gate.sh" &&
+    stepField(step, "if") === undefined && stepField(step, "continue-on-error") === undefined &&
+    (shell === undefined || yamlScalar(shell) === "bash") &&
+    ![stepFields(step), job, workflowFields].some(hasShellStartupOverride);
+}
+
+const shellCheckout = new RegExp(
+  String.raw`\bgit\s+(?:(?:(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)${shellArgument}|--[\w-]+)\s+)*` +
+  String.raw`(?:checkout|switch|restore|reset|worktree|pull|fetch)\b`,
+);
 
 function checksOutAnotherRef(step) {
-  if (!/^(?: {8})?uses: actions\/checkout@/m.test(step)) return false;
-  const ref = /^ {10}ref:[ \t]*(.*)$/m.exec(step)?.[1];
-  return ref !== undefined && !/^\$\{\{\s*github\.sha\s*\}\}$/.test(ref);
+  const run = stepField(step, "run") ?? "";
+  if (shellCheckout.test(run.replace(/\\\r?\n/g, " "))) return true;
+  if (!yamlScalar(stepField(step, "uses")).startsWith("actions/checkout@")) return false;
+  const inputs = stepField(step, "with");
+  const ref = mappingField(inputs, "ref");
+  return mappingField(inputs, "repository") !== undefined ||
+    (ref !== undefined && !/^\$\{\{\s*github\.sha\s*\}\}$/.test(yamlScalar(ref)));
 }
 
 function ungatedJobs(text) {
+  const workflowFields = text.split(/^jobs:\n/m)[0];
   return Object.entries(jobs(text))
     .filter(([, block]) => {
-      const job = header(block);
+      const job = jobFields(block);
       const all = steps(block);
       const protectedStep = all.findIndex((step) => readsSecret.test(step) || productionCommand.test(step));
-      const gate = all.findIndex(gateStep);
+      const gate = all.findIndex((step) => gateStep(step, job, workflowFields));
       return (
         /^ {4}continue-on-error:/m.test(job) ||
         readsSecret.test(job) ||
@@ -289,7 +387,7 @@ function ungatedJobs(text) {
         all.some((step) =>
           checksOutAnotherRef(step) ||
           ((readsSecret.test(step) || productionCommand.test(step)) &&
-            runsAfterFailure.test(stepCondition.exec(step)?.[1] ?? "")),
+            runsAfterFailure.test(stepCondition(step))),
         )
       );
     })
@@ -347,12 +445,39 @@ for (const [name, before, after] of [
   ],
   ["custom gate shell", "      - name: Gate", "      - name: Gate\n        shell: bash -n {0}"],
   ["different checkout ref", "actions/checkout@fixture", "actions/checkout@fixture\n        with:\n          ref: fixture-ref"],
+  ["another checkout repository", "actions/checkout@fixture", "actions/checkout@fixture\n        with:\n          repository: example/fixture"],
+  ["different checkout ref in a flow mapping", "actions/checkout@fixture", "actions/checkout@fixture\n        with: {persist-credentials: false, ref: 'fixture-ref'}"],
+  ["shell checkout after the gate", "      - name: Deploy", "      - run: git -C . checkout fixture-ref\n      - name: Deploy"],
+  ["shell fetch after the gate", "      - name: Deploy", "      - run: |\n          git fetch origin fixture-ref\n      - name: Deploy"],
+  ["gate step BASH_ENV", "      - name: Gate", "      - name: Gate\n        env: {BASH_ENV: ./fixture.sh}"],
+  ["gate step ENV", "      - name: Gate", "      - name: Gate\n        env:\n          ENV: ./fixture.sh"],
+  ["workflow BASH_ENV", "jobs:", "env:\n  BASH_ENV: ./fixture.sh\njobs:"],
+  ["job ENV", "    steps:", "    env: {ENV: ./fixture.sh}\n    steps:"],
+  ["workflow default gate shell", "jobs:", "defaults:\n  run:\n    shell: bash -n {0}\njobs:"],
+  ["job default gate shell", "    steps:", "    defaults: {run: {shell: 'bash -n {0}'}}\n    steps:"],
+  ["folded failure condition", "      - name: Deploy", "      - name: Deploy\n        if: >- # fixture\n          ${{ failure() &&\n              inputs.fixture }}"],
+  ["literal failure condition", "      - name: Deploy", "      - name: Deploy\n        if: |\n          ${{ cancelled() ||\n              failure() }}"],
+  ["negated success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ !success() }}"],
 ]) {
   test(`release gate rejects ${name}`, () => {
     assert.ok(releaseFixture.includes(before));
     assert.deepEqual(ungatedJobs(releaseFixture.replace(before, after)), ["fixture"]);
   });
 }
+
+test("release gate accepts explicit bash over an inherited shell", () => {
+  const text = releaseFixture
+    .replace("jobs:", "defaults:\n  run:\n    shell: bash -n {0}\njobs:")
+    .replace("      - name: Gate", "      - name: Gate\n        shell: bash");
+  assert.deepEqual(ungatedJobs(text), []);
+});
+
+test("release gate accepts an explicit event SHA and a success-only condition", () => {
+  const text = releaseFixture
+    .replace("actions/checkout@fixture", "actions/checkout@fixture\n        with: {ref: '${{ github.sha }}'}")
+    .replace("      - name: Deploy", "      - name: Deploy\n        if: >-\n          ${{ success() &&\n              inputs.fixture }}");
+  assert.deepEqual(ungatedJobs(text), []);
+});
 
 test("release gate allows cleanup after failure", () => {
   const cleanup = "      - if: always()\n        run: echo cleanup\n";
