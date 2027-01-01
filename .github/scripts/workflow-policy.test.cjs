@@ -331,6 +331,47 @@ const readsSecret = /\bsecrets[ \t]*(?:\.|\[)/i;
 const stepFields = (step) => `        ${step}`;
 const stepField = (step, key) => mappingField(stepFields(step), key);
 
+function decodeYamlDoubleQuoted(text) {
+  let out = "";
+  const escapes = { "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
+  for (let i = 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '"') break;
+    if (ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      if (next === "\r" || next === "\n") {
+        i += next === "\r" && text[i + 2] === "\n" ? 2 : 1;
+        while (i + 1 < text.length && (text[i + 1] === " " || text[i + 1] === "\t")) i += 1;
+        continue;
+      }
+      if (next === "x" && /^[0-9a-fA-F]{2}/.test(text.slice(i + 2))) {
+        out += String.fromCodePoint(parseInt(text.slice(i + 2, i + 4), 16));
+        i += 3;
+      } else if (next === "u" && /^[0-9a-fA-F]{4}/.test(text.slice(i + 2))) {
+        out += String.fromCodePoint(parseInt(text.slice(i + 2, i + 6), 16));
+        i += 5;
+      } else if (next === "U" && /^[0-9a-fA-F]{8}/.test(text.slice(i + 2))) {
+        const cp = parseInt(text.slice(i + 2, i + 10), 16);
+        if (cp <= 0x10ffff) out += String.fromCodePoint(cp);
+        i += 9;
+      } else if (Object.prototype.hasOwnProperty.call(escapes, next)) {
+        out += escapes[next];
+        i += 1;
+      } else {
+        out += next;
+        i += 1;
+      }
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      out = out.replace(/[ \t]+$/, "") + " ";
+      while (i + 1 < text.length && (text[i + 1] === " " || text[i + 1] === "\t")) i += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function stepCondition(step) {
   const condition = stepField(step, "if") ?? "";
   const firstLine = yamlScalar(condition);
@@ -338,24 +379,22 @@ function stepCondition(step) {
     return condition.slice(condition.indexOf("\n") + 1);
   }
   const trimmed = condition.trim();
-  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
-    const q = trimmed[0];
+  if (trimmed.startsWith('"')) {
+    return decodeYamlDoubleQuoted(trimmed);
+  }
+  if (trimmed.startsWith("'")) {
     let out = "";
     for (let i = 1; i < trimmed.length; i += 1) {
-      const ch = trimmed[i];
-      if (q === '"' && ch === "\\" && i + 1 < trimmed.length) {
-        out += trimmed[i + 1];
-        i += 1;
-      } else if (q === "'" && ch === "'" && trimmed[i + 1] === "'") {
+      if (trimmed[i] === "'" && trimmed[i + 1] === "'") {
         out += "'";
         i += 1;
-      } else if (ch === q) {
-        return out.replace(/\s*\r?\n\s*/g, " ");
+      } else if (trimmed[i] === "'") {
+        break;
       } else {
-        out += ch;
+        out += trimmed[i];
       }
     }
-    return out.replace(/\s*\r?\n\s*/g, " ");
+    return out.replace(/[ \t]*\r?\n[ \t]*/g, " ");
   }
   return condition
     .split(/\r?\n/)
@@ -483,6 +522,9 @@ for (const [name, before, after] of [
   ["literal failure condition", "      - name: Deploy", "      - name: Deploy\n        if: |\n          ${{ cancelled() ||\n              failure() }}"],
   ["multiline plain-scalar failure condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ inputs.fixture ||\n          failure() }}"],
   ["multiline quoted failure condition", "      - name: Deploy", "      - name: Deploy\n        if: \"${{ inputs.fixture ||\n          failure() }}\""],
+  ["unicode-escaped quoted failure condition", "      - name: Deploy", "      - name: Deploy\n        if: \"\\u0066ailure() ||\n          inputs.fixture\""],
+  ["hex-escaped quoted failure condition", "      - name: Deploy", "      - name: Deploy\n        if: \"\\x66ailure() || inputs.fixture\""],
+  ["line-continued quoted failure condition", "      - name: Deploy", "      - name: Deploy\n        if: \"fail\\\n          ure() || inputs.fixture\""],
   ["negated success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ !success() }}"],
 ]) {
   test(`release gate rejects ${name}`, () => {
