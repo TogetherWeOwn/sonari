@@ -15,18 +15,32 @@ const workflows = readdirSync(dir)
     text: stripCommentLines(readFileSync(join(dir, f), "utf8")),
   }));
 
+const jobKeyPattern = `"(?:\\\\.|[^"\\\\])*"|'(?:''|[^'])*'|[^:\\s"'#][^:\\r\\n]*?`;
+
 function jobs(text) {
-  const body = text.split(/^jobs:\n/m)[1] ?? "";
+  const jobsStart = /^["']?jobs["']?:[ \t]*(?:#.*)?\r?\n/m.exec(text);
+  if (!jobsStart) return {};
+  const rest = text.slice(jobsStart.index + jobsStart[0].length);
+  const nextTop = /^[^ \t\r\n#]/m.exec(rest);
+  const body = nextTop ? rest.slice(0, nextTop.index) : rest;
+  const splitRe = new RegExp(`^(?=  (?:${jobKeyPattern})[ \\t]*:(?:[ \\t]*#.*)?(?:\\r?\\n|$))`, "m");
+  const headRe = new RegExp(`^  (${jobKeyPattern})[ \\t]*:(?:[ \\t]*#.*)?(?:\\r?\\n|$)`);
   const found = {};
-  for (const block of body.split(/^(?=  [\w-]+:\n)/m)) {
-    const name = /^  ([\w-]+):\n/.exec(block)?.[1];
+  for (const block of body.split(splitRe)) {
+    const m = headRe.exec(block);
+    if (!m) continue;
+    const name = decodeYamlKey(m[1]);
     if (name) found[name] = block;
   }
   return found;
 }
 
-const header = (block) => block.split(/^ {4}steps:\n/m)[0];
-const steps = (block) => block.split(/^ {6}- /m).slice(1);
+const header = (block) => block.split(/^ {4}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n/m)[0];
+const steps = (block) => {
+  const m = /^ {4}(?:"steps"|'steps'|steps)[ \t]*:(?:[ \t]*#.*)?\r?\n/m.exec(block);
+  if (!m) return [];
+  return block.slice(m.index + m[0].length).split(/^ {6}- /m).slice(1);
+};
 const canWrite = (block) =>
   /contents: write|write-all|create-github-app-token|packages: write/.test(block);
 const runsProjectCode = (block) =>
@@ -52,12 +66,12 @@ for (const { file, text } of workflows) {
   });
 
   test(`${file}: secrets reach steps, never the whole workflow or job`, () => {
-    const top = text.split(/^jobs:\n/m)[0];
-    assert.doesNotMatch(top, /secrets\./, "workflow-level env holds a secret");
+    const top = text.split(/^["']?jobs["']?:[ \t]*(?:#.*)?\r?\n/m)[0];
+    assert.doesNotMatch(decodeYamlText(top), /secrets\./, "workflow-level env holds a secret");
     for (const [name, block] of Object.entries(jobs(text))) {
       if (/^ {4}uses: /m.test(block)) continue; // reusable workflow call passes secrets: explicitly
-      const env = /^ {4}env:\n((?: {6}.*\n)*)/m.exec(header(block))?.[1] ?? "";
-      assert.doesNotMatch(env, /secrets\./, `${name} puts a secret in job-level env`);
+      const env = mappingField(jobFields(block), "env") ?? "";
+      assert.doesNotMatch(decodeYamlText(env), /secrets\./, `${name} puts a secret in job-level env`);
     }
   });
 
@@ -221,7 +235,7 @@ function environmentName(block) {
 
 const productionCommand = /deploy-worker\.py production/;
 const deploysProduction = (text) =>
-  productionCommand.test(text) || Object.values(jobs(text)).some((block) =>
+  productionCommand.test(decodeYamlText(text)) || Object.values(jobs(text)).some((block) =>
     /^production$|\$\{\{/i.test(environmentName(block)),
   );
 
@@ -607,20 +621,22 @@ function checksOutAnotherRef(step) {
 }
 
 function ungatedJobs(text) {
-  const workflowFields = text.split(/^jobs:\n/m)[0];
+  const workflowFields = text.split(/^["']?jobs["']?:[ \t]*(?:#.*)?\r?\n/m)[0];
   return Object.entries(jobs(text))
     .filter(([, block]) => {
       const job = jobFields(block);
       const all = steps(block);
-      const protectedStep = all.findIndex((step) => readsSecret.test(decodeYamlText(step)) || productionCommand.test(step));
+      const protectedStep = all.findIndex(
+        (step) => readsSecret.test(decodeYamlText(step)) || productionCommand.test(decodeYamlText(step)),
+      );
       const gate = all.findIndex((step) => gateStep(step, job, workflowFields));
       return (
-        /^ {4}continue-on-error:/m.test(job) ||
-        readsSecret.test(job) ||
+        mappingField(job, "continue-on-error") !== undefined ||
+        readsSecret.test(decodeYamlText(job)) ||
         (protectedStep >= 0 && (gate < 0 || gate >= protectedStep)) ||
         all.some((step) =>
           checksOutAnotherRef(step) ||
-          ((readsSecret.test(decodeYamlText(step)) || productionCommand.test(step)) &&
+          ((readsSecret.test(decodeYamlText(step)) || productionCommand.test(decodeYamlText(step))) &&
             runsAfterFailure.test(stepCondition(step))),
         )
       );
@@ -740,6 +756,35 @@ test("release gate allows cleanup after failure", () => {
   assert.deepEqual(ungatedJobs(releaseFixture), []);
   assert.deepEqual(ungatedJobs(releaseFixture + cleanup), []);
 });
+
+test("release gate catches YAML-escaped job-level secrets and quoted job IDs", () => {
+  const escapedJobSecret = releaseFixture.replace(
+    "    steps:",
+    '    env:\n      TOKEN: "${{ \\u0073ecrets.FIXTURE }}"\n    steps:',
+  );
+  assert.deepEqual(ungatedJobs(escapedJobSecret), ["fixture"]);
+
+  const quotedJobIdUngated = releaseFixture
+    .replace("  fixture:", '  "fixture":')
+    .replace("        run: bash .github/scripts/release-gate.sh\n", "");
+  assert.deepEqual(ungatedJobs(quotedJobIdUngated), ["fixture"]);
+
+  const escapedQuotedJobId = releaseFixture
+    .replace("  fixture:", '  "\\u0066ixture":')
+    .replace("        run: bash .github/scripts/release-gate.sh\n", "");
+  assert.deepEqual(ungatedJobs(escapedQuotedJobId), ["fixture"]);
+
+  const quotedContinueOnError = releaseFixture.replace(
+    "    steps:",
+    '    "continue-on-error": true\n    steps:',
+  );
+  assert.deepEqual(ungatedJobs(quotedContinueOnError), ["fixture"]);
+
+  const quotedProdJob = `on: push\njobs:\n  "fixture":\n    environment: production\n    steps:\n      - run: echo fixture\n`;
+  assert.equal(deploysProduction(quotedProdJob), true);
+  assert.equal(reachesProduction(quotedProdJob), true);
+});
+
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
   for (const { file, text } of workflows) {
