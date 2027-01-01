@@ -103,10 +103,13 @@ test("a pull_request job that reads secrets runs only the default branch's code"
   }
 });
 
+const productionCommand = /deploy-worker\.py production/;
+const deploysProduction = (text) =>
+  productionCommand.test(text) || /^ {6}name: production$/m.test(text) ||
+  /^ {4}environment:[ \t]*(?:production|'production'|"production")[ \t]*(?:#.*)?$/m.test(text);
+
 test("production deploys only from a production- tag, one run at a time, never cancelled", () => {
-  const deploying = workflows.filter(
-    ({ text }) => /^ {6}name: production$|deploy-worker\.py production/m.test(text),
-  );
+  const deploying = workflows.filter(({ text }) => deploysProduction(text));
   assert.deepEqual(
     deploying.map(({ file }) => file),
     ["deploy-production.yml"],
@@ -121,6 +124,14 @@ test("production deploys only from a production- tag, one run at a time, never c
   for (const [name, block] of Object.entries(jobs(text))) {
     assert.match(header(block), /^ {4}if: .*startsWith\(github\.ref, 'refs\/tags\/production-'\)/m, `${name} deploys any ref`);
   }
+});
+
+test("the production deployment rule sees a second workflow using production credentials", () => {
+  const fixture = (environment) =>
+    `on: workflow_dispatch\njobs:\n  fixture:\n    environment:${environment}\n    steps:\n      - run: echo fixture\n`;
+  assert.equal(deploysProduction(fixture("\n      name: production")), true);
+  assert.equal(deploysProduction(fixture(" production")), true);
+  assert.equal(deploysProduction(fixture(" test-sites")), false);
 });
 
 test("the production deploy checks the key-policy pin before the upload and reads it back after", () => {
@@ -158,11 +169,14 @@ function triggers(text) {
   return [...block.matchAll(new RegExp(`^${indent}(?:- *)?["']?(\\w+)`, "gm"))].map((m) => m[1]);
 }
 
+const productionDispatch = /\bgh\s+workflow\s+run\s+(?:(?:-R|--repo|-r|--ref)(?:=|\s+)\S+\s+)*(?:"Deploy production"|'Deploy production'|["']?deploy-[\w-]*production(?:\.ya?ml)?["']?)(?=\s|$|[;&|])/;
+
 // A job reaches production through the environment that holds its credentials, or by starting a workflow that does.
 const reachesProduction = (text) =>
   Object.values(jobs(text)).some((block) =>
     /production|\$\{\{/.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
-  ) || /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(text);
+  ) || /(?:workflow run|workflows\/|workflow_id:) *["']?deploy-[\w-]*production/.test(text) ||
+  productionDispatch.test(text.replace(/\\\r?\n/g, " "));
 
 test("only a manual run starts a workflow that can reach production", () => {
   const reaching = workflows.filter(({ text }) => reachesProduction(text));
@@ -190,6 +204,19 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
     "workflow_dispatch",
   ]);
 });
+
+for (const [name, run] of [
+  ["workflow filename", "gh workflow run deploy-production.yml"],
+  ["repository option", "gh workflow run -R example/fixture deploy-production.yml"],
+  ["workflow title", 'gh workflow run "Deploy production"'],
+  ["continued command", "gh workflow run \\\n          deploy-production.yml"],
+  ["unrelated workflow", "gh workflow run deploy-preview.yml"],
+]) {
+  test(`production workflow dispatch detection: ${name}`, () => {
+    const text = `on: push\njobs:\n  fixture:\n    steps:\n      - run: |\n          ${run}\n`;
+    assert.equal(reachesProduction(text), name !== "unrelated workflow");
+  });
+}
 
 test("a release stops unless its commit is the head of main with a passed Check", (t) => {
   const bin = mkdtempSync(join(tmpdir(), "release-gate-"));
@@ -233,28 +260,91 @@ test("a release stops unless its commit is the head of main with a passed Check"
   }
 });
 
-// The gate counts only as a step of its own that always runs and whose failure stops the job.
+const readsSecret = /\bsecrets[ \t]*(?:\.|\[)/i;
+const stepCondition = /^(?: {8})?if:[ \t]*(.*)$/m;
+const runsAfterFailure = /\b(?:always|failure|cancelled)\s*\(/i;
+
+// The gate counts only as a step of its own that runs the command and whose failure stops the job.
 const gateStep = (step) =>
-  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) && !/^(?: {8})?(?:if|continue-on-error):/m.test(step);
+  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) &&
+  !/^(?: {8})?(?:if|continue-on-error|shell):/m.test(step);
+
+function checksOutAnotherRef(step) {
+  if (!/^(?: {8})?uses: actions\/checkout@/m.test(step)) return false;
+  const ref = /^ {10}ref:[ \t]*(.*)$/m.exec(step)?.[1];
+  return ref !== undefined && !/^\$\{\{\s*github\.sha\s*\}\}$/.test(ref);
+}
 
 function ungatedJobs(text) {
   return Object.entries(jobs(text))
     .filter(([, block]) => {
+      const job = header(block);
       const all = steps(block);
-      const secret = all.findIndex((step) => /secrets\./.test(step));
+      const protectedStep = all.findIndex((step) => readsSecret.test(step) || productionCommand.test(step));
       const gate = all.findIndex(gateStep);
-      return /^ {4}continue-on-error:/m.test(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
+      return (
+        /^ {4}continue-on-error:/m.test(job) ||
+        readsSecret.test(job) ||
+        (protectedStep >= 0 && (gate < 0 || gate >= protectedStep)) ||
+        all.some((step) =>
+          checksOutAnotherRef(step) ||
+          (productionCommand.test(step) && runsAfterFailure.test(stepCondition.exec(step)?.[1] ?? "")),
+        )
+      );
     })
     .map(([name]) => name);
 }
 
-test("each production job checks its commit before it reads a secret", () => {
+test("each production job checks its commit before it reads a secret or deploys", () => {
   const text = workflow("deploy-production.yml");
   assert.deepEqual(ungatedJobs(text), []);
   const run = "        run: bash .github/scripts/release-gate.sh\n";
   for (const broken of ["", `        if: false\n${run}`, `        continue-on-error: true\n${run}`]) {
     assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
   }
+});
+
+const releaseFixture = [
+  "jobs:",
+  "  fixture:",
+  "    steps:",
+  "      - uses: actions/checkout@fixture",
+  "      - name: Gate",
+  "        run: bash .github/scripts/release-gate.sh",
+  "      - name: Deploy",
+  "        env:",
+  "          TOKEN: ${{ secrets.FIXTURE }}",
+  "        run: python3 .github/scripts/deploy-worker.py production",
+  "",
+].join("\n");
+
+for (const [name, before, after] of [
+  [
+    "bracket secret before the gate",
+    "      - name: Gate",
+    [
+      "      - name: Setup",
+      "        env:",
+      "          TOKEN: ${{ secrets['FIXTURE'] }}",
+      "        run: echo fixture",
+      "      - name: Gate",
+    ].join("\n"),
+  ],
+  ["job-level secret", "    steps:", "    env:\n      TOKEN: ${{ secrets.FIXTURE }}\n    steps:"],
+  ["deploy condition that runs after failure", "      - name: Deploy", "      - name: Deploy\n        if: always()"],
+  ["custom gate shell", "      - name: Gate", "      - name: Gate\n        shell: bash -n {0}"],
+  ["different checkout ref", "actions/checkout@fixture", "actions/checkout@fixture\n        with:\n          ref: fixture-ref"],
+]) {
+  test(`release gate rejects ${name}`, () => {
+    assert.ok(releaseFixture.includes(before));
+    assert.deepEqual(ungatedJobs(releaseFixture.replace(before, after)), ["fixture"]);
+  });
+}
+
+test("release gate allows cleanup after failure", () => {
+  const cleanup = "      - if: always()\n        run: echo cleanup\n";
+  assert.deepEqual(ungatedJobs(releaseFixture), []);
+  assert.deepEqual(ungatedJobs(releaseFixture + cleanup), []);
 });
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
