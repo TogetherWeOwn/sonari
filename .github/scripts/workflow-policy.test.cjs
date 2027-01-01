@@ -103,12 +103,73 @@ test("a pull_request job that reads secrets runs only the default branch's code"
   }
 });
 
+function decodeYamlDoubleQuoted(text) {
+  let out = "";
+  const escapes = { "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
+  for (let i = 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '"') break;
+    if (ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      if (next === "\r" || next === "\n") {
+        i += next === "\r" && text[i + 2] === "\n" ? 2 : 1;
+        while (i + 1 < text.length && (text[i + 1] === " " || text[i + 1] === "\t")) i += 1;
+        continue;
+      }
+      if (next === "x" && /^[0-9a-fA-F]{2}/.test(text.slice(i + 2))) {
+        out += String.fromCodePoint(parseInt(text.slice(i + 2, i + 4), 16));
+        i += 3;
+      } else if (next === "u" && /^[0-9a-fA-F]{4}/.test(text.slice(i + 2))) {
+        out += String.fromCodePoint(parseInt(text.slice(i + 2, i + 6), 16));
+        i += 5;
+      } else if (next === "U" && /^[0-9a-fA-F]{8}/.test(text.slice(i + 2))) {
+        const cp = parseInt(text.slice(i + 2, i + 10), 16);
+        if (cp <= 0x10ffff) out += String.fromCodePoint(cp);
+        i += 9;
+      } else if (Object.prototype.hasOwnProperty.call(escapes, next)) {
+        out += escapes[next];
+        i += 1;
+      } else {
+        out += next;
+        i += 1;
+      }
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      out = out.replace(/[ \t]+$/, "") + " ";
+      while (i + 1 < text.length && (text[i + 1] === " " || text[i + 1] === "\t")) i += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function decodeYamlSingleQuoted(text) {
+  let out = "";
+  for (let i = 1; i < text.length; i += 1) {
+    if (text[i] === "'" && text[i + 1] === "'") {
+      out += "'";
+      i += 1;
+    } else if (text[i] === "'") {
+      break;
+    } else {
+      out += text[i];
+    }
+  }
+  return out.replace(/[ \t]*\r?\n[ \t]*/g, " ");
+}
+
+function decodeYamlKey(rawKey) {
+  const k = rawKey.trim();
+  if (k.startsWith('"')) return decodeYamlDoubleQuoted(k);
+  if (k.startsWith("'")) return decodeYamlSingleQuoted(k);
+  return k;
+}
+
 // Read the fields used by these checks from block or flow mappings.
 function mappingField(text = "", key) {
   const flow = text.trimStart();
-  const field = `(?:${key}|'${key}'|"${key}")[ \\t]*:`;
   if (flow.startsWith("{")) {
-    const entry = new RegExp(`^\\s*${field}\\s*([\\s\\S]*)$`);
     let depth = 1;
     let start = 1;
     // Quoted values and expressions may themselves contain mapping delimiters.
@@ -116,8 +177,9 @@ function mappingField(text = "", key) {
       const [delimiter] = token;
       if (depth === 1 && (delimiter === "," || delimiter === "}")) {
         const end = token.index + 1;
-        const match = entry.exec(flow.slice(start, end));
-        if (match) return match[1].trim();
+        const part = flow.slice(start, end).trim();
+        const km = /^("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s"']+)[ \t]*:[ \t]*([\s\S]*)$/.exec(part);
+        if (km && decodeYamlKey(km[1]) === key) return km[2].trim();
         if (delimiter === "}") break;
         start = end + 1;
       }
@@ -128,12 +190,22 @@ function mappingField(text = "", key) {
   }
   const indent = /^( *)(?=[^ \t\r\n#])/m.exec(text)?.[1];
   if (indent === undefined) return undefined;
-  const value = `([^\\r\\n]*(?:\\r?\\n(?:[ \\t]*\\r?\\n)* {${indent.length + 1}}[^\\r\\n]*)*)`;
-  return new RegExp(`^${indent}${field}[ \\t]*${value}`, "m").exec(text)?.[1];
+  const entryRe = new RegExp(
+    `^${indent}("(?:\\\\.|[^"\\\\])*"|'(?:''|[^'])*'|[^:\\s"'#][^:\\r\\n]*?)[ \\t]*:[ \\t]*([^\\r\\n]*(?:\\r?\\n(?:[ \\t]*\\r?\\n)* {${indent.length + 1}}[^\\r\\n]*)*)`,
+    "gm",
+  );
+  for (const m of text.matchAll(entryRe)) {
+    if (decodeYamlKey(m[1]) === key) return m[2];
+  }
+  return undefined;
 }
 
-const yamlScalar = (value = "") =>
-  stripInlineTomlComment(value.split(/\r?\n/, 1)[0]).trim().replace(/^("|')(.*)\1$/, "$2");
+function yamlScalar(value = "") {
+  const first = stripInlineTomlComment(value.split(/\r?\n/, 1)[0]).trim();
+  if (first.startsWith('"')) return decodeYamlDoubleQuoted(first);
+  if (first.startsWith("'")) return decodeYamlSingleQuoted(first);
+  return first;
+}
 
 const jobFields = (block) => header(block).slice(block.indexOf("\n") + 1);
 
@@ -177,6 +249,8 @@ test("the production deployment rule sees a second workflow using production cre
 
 for (const [name, environment, production] of [
   ["flow mapping", "{url: 'https://example.invalid/', name: 'production'}", true],
+  ["escaped double-quoted scalar", '"\\x70roduction"', true],
+  ["escaped double-quoted flow key and value", '{"\\u006eame": "\\u0070roduction"}', true],
   ["scalar expression", "${{ inputs.environment }}", true],
   ["block mapping expression", "\n      name: ${{ inputs.environment }}", true],
   ["flow mapping expression", "{name: '${{ inputs.environment }}'}", true],
@@ -331,47 +405,6 @@ const readsSecret = /\bsecrets[ \t]*(?:\.|\[)/i;
 const stepFields = (step) => `        ${step}`;
 const stepField = (step, key) => mappingField(stepFields(step), key);
 
-function decodeYamlDoubleQuoted(text) {
-  let out = "";
-  const escapes = { "0": "\0", a: "\x07", b: "\b", t: "\t", "\t": "\t", n: "\n", v: "\v", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\", N: "\u0085", _: "\u00a0", L: "\u2028", P: "\u2029" };
-  for (let i = 1; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '"') break;
-    if (ch === "\\" && i + 1 < text.length) {
-      const next = text[i + 1];
-      if (next === "\r" || next === "\n") {
-        i += next === "\r" && text[i + 2] === "\n" ? 2 : 1;
-        while (i + 1 < text.length && (text[i + 1] === " " || text[i + 1] === "\t")) i += 1;
-        continue;
-      }
-      if (next === "x" && /^[0-9a-fA-F]{2}/.test(text.slice(i + 2))) {
-        out += String.fromCodePoint(parseInt(text.slice(i + 2, i + 4), 16));
-        i += 3;
-      } else if (next === "u" && /^[0-9a-fA-F]{4}/.test(text.slice(i + 2))) {
-        out += String.fromCodePoint(parseInt(text.slice(i + 2, i + 6), 16));
-        i += 5;
-      } else if (next === "U" && /^[0-9a-fA-F]{8}/.test(text.slice(i + 2))) {
-        const cp = parseInt(text.slice(i + 2, i + 10), 16);
-        if (cp <= 0x10ffff) out += String.fromCodePoint(cp);
-        i += 9;
-      } else if (Object.prototype.hasOwnProperty.call(escapes, next)) {
-        out += escapes[next];
-        i += 1;
-      } else {
-        out += next;
-        i += 1;
-      }
-    } else if (ch === "\r" || ch === "\n") {
-      if (ch === "\r" && text[i + 1] === "\n") i += 1;
-      out = out.replace(/[ \t]+$/, "") + " ";
-      while (i + 1 < text.length && (text[i + 1] === " " || text[i + 1] === "\t")) i += 1;
-    } else {
-      out += ch;
-    }
-  }
-  return out;
-}
-
 function stepCondition(step) {
   const condition = stepField(step, "if") ?? "";
   const firstLine = yamlScalar(condition);
@@ -383,18 +416,7 @@ function stepCondition(step) {
     return decodeYamlDoubleQuoted(trimmed);
   }
   if (trimmed.startsWith("'")) {
-    let out = "";
-    for (let i = 1; i < trimmed.length; i += 1) {
-      if (trimmed[i] === "'" && trimmed[i + 1] === "'") {
-        out += "'";
-        i += 1;
-      } else if (trimmed[i] === "'") {
-        break;
-      } else {
-        out += trimmed[i];
-      }
-    }
-    return out.replace(/[ \t]*\r?\n[ \t]*/g, " ");
+    return decodeYamlSingleQuoted(trimmed);
   }
   return condition
     .split(/\r?\n/)
@@ -675,6 +697,7 @@ for (const [name, before, after] of [
   ["reversed equality false success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ false == success() }}"],
   ["disjunction with success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ success() || inputs.fixture }}"],
   ["multiline always condition", "      - name: Deploy", "      - name: Deploy\n        if: >\n          ${{ always() }}"],
+  ["escaped quoted if key", "      - name: Deploy", "      - name: Deploy\n        \"i\\u0066\": always()"],
 ]) {
   test(`release gate rejects ${name}`, () => {
     assert.ok(releaseFixture.includes(before));
