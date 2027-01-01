@@ -288,7 +288,8 @@ function ungatedJobs(text) {
         (protectedStep >= 0 && (gate < 0 || gate >= protectedStep)) ||
         all.some((step) =>
           checksOutAnotherRef(step) ||
-          (productionCommand.test(step) && runsAfterFailure.test(stepCondition.exec(step)?.[1] ?? "")),
+          ((readsSecret.test(step) || productionCommand.test(step)) &&
+            runsAfterFailure.test(stepCondition.exec(step)?.[1] ?? "")),
         )
       );
     })
@@ -332,6 +333,18 @@ for (const [name, before, after] of [
   ],
   ["job-level secret", "    steps:", "    env:\n      TOKEN: ${{ secrets.FIXTURE }}\n    steps:"],
   ["deploy condition that runs after failure", "      - name: Deploy", "      - name: Deploy\n        if: always()"],
+  [
+    "secret-reading step that runs after failure",
+    "      - name: Deploy",
+    [
+      "      - name: Notify",
+      "        if: always()",
+      "        env:",
+      "          TOKEN: ${{ secrets.FIXTURE }}",
+      "        run: echo notify",
+      "      - name: Deploy",
+    ].join("\n"),
+  ],
   ["custom gate shell", "      - name: Gate", "      - name: Gate\n        shell: bash -n {0}"],
   ["different checkout ref", "actions/checkout@fixture", "actions/checkout@fixture\n        with:\n          ref: fixture-ref"],
 ]) {
