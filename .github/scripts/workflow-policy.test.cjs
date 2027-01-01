@@ -712,8 +712,9 @@ function findGateRunLine(text) {
 }
 
 function gateBypassMutations(found) {
+  const removed = found.prefix === found.indent ? "" : `${found.prefix}name: gate removed\n`;
   return [
-    "",
+    removed,
     `${found.prefix}if: false\n${found.indent}${found.rest}`,
     `${found.prefix}continue-on-error: true\n${found.indent}${found.rest}`,
   ];
@@ -758,7 +759,12 @@ test("gate-removal matcher handles quoted, commented, and sequence-item release-
     assert.deepEqual(ungatedJobs(wf), []);
     const found = findGateRunLine(wf);
     assert.ok(found, `expected to find gate line in ${gateStep.join(" / ")}`);
-    for (const broken of gateBypassMutations(found)) {
+    const [removed, ...restMutations] = gateBypassMutations(found);
+    const withoutGate = wf.replace(found.line, removed);
+    const afterRemoval = steps(jobs(withoutGate).deploy_production);
+    assert.equal(afterRemoval.length, 3, "removing gate keeps neighboring step boundaries");
+    assert.equal(stepField(afterRemoval[0], "shell"), undefined, "removing gate does not attach fields to preceding step");
+    for (const broken of [removed, ...restMutations]) {
       assert.notDeepEqual(ungatedJobs(wf.replace(found.line, broken)), [], broken || "the gate removed");
     }
   }
