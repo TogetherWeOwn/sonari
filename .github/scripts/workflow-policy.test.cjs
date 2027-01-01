@@ -403,7 +403,151 @@ function stepCondition(step) {
     .join(" ");
 }
 
-const runsAfterFailure = /\b(?:always|failure|cancelled)\s*\(|!\s*\(*\s*success\s*\(/i;
+const hasStatusFunction = /\b(?:always|failure|cancelled|success)\s*\(/i;
+
+// Evaluate a step `if:` expression conservatively under non-success states
+// (failure and cancellation). Returns true (unsafe) if the expression could
+// evaluate to truthy when success() is false, or if it cannot be safely parsed.
+function conditionCanRunWithoutSuccess(condition) {
+  const trimmed = condition.trim();
+  if (!trimmed || !hasStatusFunction.test(trimmed)) return false;
+  const expr = trimmed.replace(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/, "$1");
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    if (/\s/.test(expr[i])) { i += 1; continue; }
+    const two = expr.slice(i, i + 2);
+    if (two === "&&" || two === "||" || two === "==" || two === "!=") {
+      tokens.push({ t: two });
+      i += 2;
+      continue;
+    }
+    if (expr[i] === "(" || expr[i] === ")" || expr[i] === "!") {
+      tokens.push({ t: expr[i] });
+      i += 1;
+      continue;
+    }
+    if (expr[i] === "'") {
+      i += 1;
+      while (i < expr.length) {
+        if (expr[i] === "'" && expr[i + 1] === "'") { i += 2; continue; }
+        if (expr[i] === "'") { i += 1; break; }
+        i += 1;
+      }
+      tokens.push({ t: "atom", v: "unknown" });
+      continue;
+    }
+    const statusCall = /^(always|failure|cancelled|success)\s*\(\s*\)/i.exec(expr.slice(i));
+    if (statusCall) {
+      tokens.push({ t: "atom", v: statusCall[1].toLowerCase() });
+      i += statusCall[0].length;
+      continue;
+    }
+    const boolLit = /^(true|false)(?![\w.$\-])/i.exec(expr.slice(i));
+    if (boolLit) {
+      tokens.push({ t: "atom", v: boolLit[1].toLowerCase() });
+      i += boolLit[0].length;
+      continue;
+    }
+    const ident = /^[A-Za-z_][\w.\-[\]]*(?:\([^()]*\))?/.exec(expr.slice(i));
+    if (ident) {
+      if (hasStatusFunction.test(ident[0])) return true;
+      tokens.push({ t: "atom", v: "unknown" });
+      i += ident[0].length;
+      continue;
+    }
+    const num = /^-?\d+(?:\.\d+)?/.exec(expr.slice(i));
+    if (num) {
+      tokens.push({ t: "atom", v: "unknown" });
+      i += num[0].length;
+      continue;
+    }
+    return true;
+  }
+
+  function evalState(state) {
+    let pos = 0;
+    const peek = () => tokens[pos];
+    const next = () => tokens[pos++];
+    // 3-valued truth sets: bit 1 = can be false, bit 2 = can be true.
+    const F = 1, T = 2, U = 3;
+    const parseOr = () => {
+      let left = parseAnd();
+      while (peek()?.t === "||") {
+        next();
+        const right = parseAnd();
+        let res = 0;
+        if ((left & F) && (right & F)) res |= F;
+        if ((left & T) || (right & T)) res |= T;
+        left = res;
+      }
+      return left;
+    };
+    const parseAnd = () => {
+      let left = parseEq();
+      while (peek()?.t === "&&") {
+        next();
+        const right = parseEq();
+        let res = 0;
+        if ((left & F) || (right & F)) res |= F;
+        if ((left & T) && (right & T)) res |= T;
+        left = res;
+      }
+      return left;
+    };
+    const parseEq = () => {
+      let left = parseUnary();
+      while (peek()?.t === "==" || peek()?.t === "!=") {
+        const op = next().t;
+        const right = parseUnary();
+        let res = 0;
+        for (const a of [false, true]) {
+          if (!(left & (a ? T : F))) continue;
+          for (const b of [false, true]) {
+            if (!(right & (b ? T : F))) continue;
+            const eq = op === "==" ? a === b : a !== b;
+            res |= eq ? T : F;
+          }
+        }
+        left = res;
+      }
+      return left;
+    };
+    const parseUnary = () => {
+      if (peek()?.t === "!") {
+        next();
+        const v = parseUnary();
+        return ((v & F) ? T : 0) | ((v & T) ? F : 0);
+      }
+      if (peek()?.t === "(") {
+        next();
+        const v = parseOr();
+        if (next()?.t !== ")") throw new Error("unclosed paren");
+        return v;
+      }
+      const tok = next();
+      if (!tok || tok.t !== "atom") throw new Error("unexpected token");
+      if (tok.v === "true") return T;
+      if (tok.v === "false") return F;
+      if (tok.v in state) return state[tok.v] ? T : F;
+      return U;
+    };
+    const out = parseOr();
+    if (pos !== tokens.length) throw new Error("trailing tokens");
+    return (out & T) !== 0;
+  }
+
+  try {
+    return (
+      evalState({ success: false, failure: true, cancelled: false, always: true }) ||
+      evalState({ success: false, failure: false, cancelled: true, always: true })
+    );
+  } catch {
+    return true;
+  }
+}
+
+const runsAfterFailure = { test: conditionCanRunWithoutSuccess };
 const defaultRunShell = (fields) => mappingField(mappingField(mappingField(fields, "defaults"), "run"), "shell");
 const hasShellStartupOverride = (fields) => {
   const env = mappingField(fields, "env");
@@ -526,6 +670,11 @@ for (const [name, before, after] of [
   ["hex-escaped quoted failure condition", "      - name: Deploy", "      - name: Deploy\n        if: \"\\x66ailure() || inputs.fixture\""],
   ["line-continued quoted failure condition", "      - name: Deploy", "      - name: Deploy\n        if: \"fail\\\n          ure() || inputs.fixture\""],
   ["negated success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ !success() }}"],
+  ["equality false success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ success() == false }}"],
+  ["inequality true success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ success() != true }}"],
+  ["reversed equality false success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ false == success() }}"],
+  ["disjunction with success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ success() || inputs.fixture }}"],
+  ["multiline always condition", "      - name: Deploy", "      - name: Deploy\n        if: >\n          ${{ always() }}"],
 ]) {
   test(`release gate rejects ${name}`, () => {
     assert.ok(releaseFixture.includes(before));
@@ -550,6 +699,11 @@ test("release gate accepts an explicit event SHA and a success-only condition", 
     "      - name: Deploy\n        if: ${{ inputs.fixture &&\n          success() }}",
   );
   assert.deepEqual(ungatedJobs(plainMultiline), []);
+  const successNotCancelled = releaseFixture.replace(
+    "      - name: Deploy",
+    "      - name: Deploy\n        if: ${{ success() && !cancelled() }}",
+  );
+  assert.deepEqual(ungatedJobs(successNotCancelled), []);
 });
 
 test("release gate allows cleanup after failure", () => {
