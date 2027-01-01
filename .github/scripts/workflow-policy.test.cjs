@@ -333,11 +333,35 @@ const stepField = (step, key) => mappingField(stepFields(step), key);
 
 function stepCondition(step) {
   const condition = stepField(step, "if") ?? "";
-  const scalar = yamlScalar(condition);
-  if (/^[|>](?:[1-9][+-]?|[+-][1-9]?)?$/.test(scalar)) {
+  const firstLine = yamlScalar(condition);
+  if (/^[|>](?:[1-9][+-]?|[+-][1-9]?)?$/.test(firstLine)) {
     return condition.slice(condition.indexOf("\n") + 1);
   }
-  return scalar;
+  const trimmed = condition.trim();
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const q = trimmed[0];
+    let out = "";
+    for (let i = 1; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (q === '"' && ch === "\\" && i + 1 < trimmed.length) {
+        out += trimmed[i + 1];
+        i += 1;
+      } else if (q === "'" && ch === "'" && trimmed[i + 1] === "'") {
+        out += "'";
+        i += 1;
+      } else if (ch === q) {
+        return out.replace(/\s*\r?\n\s*/g, " ");
+      } else {
+        out += ch;
+      }
+    }
+    return out.replace(/\s*\r?\n\s*/g, " ");
+  }
+  return condition
+    .split(/\r?\n/)
+    .map((line) => stripInlineTomlComment(line).trim())
+    .filter(Boolean)
+    .join(" ");
 }
 
 const runsAfterFailure = /\b(?:always|failure|cancelled)\s*\(|!\s*\(*\s*success\s*\(/i;
@@ -457,6 +481,8 @@ for (const [name, before, after] of [
   ["job default gate shell", "    steps:", "    defaults: {run: {shell: 'bash -n {0}'}}\n    steps:"],
   ["folded failure condition", "      - name: Deploy", "      - name: Deploy\n        if: >- # fixture\n          ${{ failure() &&\n              inputs.fixture }}"],
   ["literal failure condition", "      - name: Deploy", "      - name: Deploy\n        if: |\n          ${{ cancelled() ||\n              failure() }}"],
+  ["multiline plain-scalar failure condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ inputs.fixture ||\n          failure() }}"],
+  ["multiline quoted failure condition", "      - name: Deploy", "      - name: Deploy\n        if: \"${{ inputs.fixture ||\n          failure() }}\""],
   ["negated success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ !success() }}"],
 ]) {
   test(`release gate rejects ${name}`, () => {
@@ -477,6 +503,11 @@ test("release gate accepts an explicit event SHA and a success-only condition", 
     .replace("actions/checkout@fixture", "actions/checkout@fixture\n        with: {ref: '${{ github.sha }}'}")
     .replace("      - name: Deploy", "      - name: Deploy\n        if: >-\n          ${{ success() &&\n              inputs.fixture }}");
   assert.deepEqual(ungatedJobs(text), []);
+  const plainMultiline = releaseFixture.replace(
+    "      - name: Deploy",
+    "      - name: Deploy\n        if: ${{ inputs.fixture &&\n          success() }}",
+  );
+  assert.deepEqual(ungatedJobs(plainMultiline), []);
 });
 
 test("release gate allows cleanup after failure", () => {
