@@ -201,10 +201,14 @@ function mappingField(text = "", key) {
 }
 
 function yamlScalar(value = "") {
-  const first = stripInlineTomlComment(value.split(/\r?\n/, 1)[0]).trim();
-  if (first.startsWith('"')) return decodeYamlDoubleQuoted(first);
-  if (first.startsWith("'")) return decodeYamlSingleQuoted(first);
-  return first;
+  const trimmed = value.trim();
+  if (trimmed.startsWith('"')) return decodeYamlDoubleQuoted(trimmed);
+  if (trimmed.startsWith("'")) return decodeYamlSingleQuoted(trimmed);
+  return stripInlineTomlComment(value.split(/\r?\n/, 1)[0]).trim();
+}
+
+function decodeYamlText(text = "") {
+  return text.replace(/"(?:\\[\s\S]|[^"\\])*"/g, (m) => JSON.stringify(decodeYamlDoubleQuoted(m)));
 }
 
 const jobFields = (block) => header(block).slice(block.indexOf("\n") + 1);
@@ -251,6 +255,7 @@ for (const [name, environment, production] of [
   ["flow mapping", "{url: 'https://example.invalid/', name: 'production'}", true],
   ["escaped double-quoted scalar", '"\\x70roduction"', true],
   ["escaped double-quoted flow key and value", '{"\\u006eame": "\\u0070roduction"}', true],
+  ["multiline line-continued quoted scalar", '"produc\\\n      tion"', true],
   ["scalar expression", "${{ inputs.environment }}", true],
   ["block mapping expression", "\n      name: ${{ inputs.environment }}", true],
   ["flow mapping expression", "{name: '${{ inputs.environment }}'}", true],
@@ -607,7 +612,7 @@ function ungatedJobs(text) {
     .filter(([, block]) => {
       const job = jobFields(block);
       const all = steps(block);
-      const protectedStep = all.findIndex((step) => readsSecret.test(step) || productionCommand.test(step));
+      const protectedStep = all.findIndex((step) => readsSecret.test(decodeYamlText(step)) || productionCommand.test(step));
       const gate = all.findIndex((step) => gateStep(step, job, workflowFields));
       return (
         /^ {4}continue-on-error:/m.test(job) ||
@@ -615,7 +620,7 @@ function ungatedJobs(text) {
         (protectedStep >= 0 && (gate < 0 || gate >= protectedStep)) ||
         all.some((step) =>
           checksOutAnotherRef(step) ||
-          ((readsSecret.test(step) || productionCommand.test(step)) &&
+          ((readsSecret.test(decodeYamlText(step)) || productionCommand.test(step)) &&
             runsAfterFailure.test(stepCondition(step))),
         )
       );
@@ -698,6 +703,7 @@ for (const [name, before, after] of [
   ["disjunction with success condition", "      - name: Deploy", "      - name: Deploy\n        if: ${{ success() || inputs.fixture }}"],
   ["multiline always condition", "      - name: Deploy", "      - name: Deploy\n        if: >\n          ${{ always() }}"],
   ["escaped quoted if key", "      - name: Deploy", "      - name: Deploy\n        \"i\\u0066\": always()"],
+  ["escaped secret reference before the gate", "      - name: Gate", "      - run: echo fixture\n        env:\n          TOKEN: \"${{ \\u0073ecrets.FIXTURE }}\"\n      - name: Gate"],
 ]) {
   test(`release gate rejects ${name}`, () => {
     assert.ok(releaseFixture.includes(before));
