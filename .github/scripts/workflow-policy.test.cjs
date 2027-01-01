@@ -701,12 +701,22 @@ function ungatedJobs(text) {
 }
 
 function findGateRunLine(text) {
-  for (const m of text.matchAll(/^([ \t]+)(?:["']?run["']?)[ \t]*:[ \t]*([^\r\n]*\r?\n?)/gm)) {
-    if (yamlScalar(m[2]) === "bash .github/scripts/release-gate.sh") {
-      return { line: m[0], indent: m[1] };
+  for (const m of text.matchAll(/^([ \t]+)(-[ \t]+)?(?:["']?run["']?)[ \t]*:[ \t]*([^\r\n]*\r?\n?)/gm)) {
+    if (yamlScalar(m[3]) === "bash .github/scripts/release-gate.sh") {
+      const prefix = `${m[1]}${m[2] ?? ""}`;
+      const indent = `${m[1]}${" ".repeat((m[2] ?? "").length)}`;
+      return { line: m[0], indent, prefix, rest: m[0].slice(prefix.length) };
     }
   }
   return null;
+}
+
+function gateBypassMutations(found) {
+  return [
+    "",
+    `${found.prefix}if: false\n${found.indent}${found.rest}`,
+    `${found.prefix}continue-on-error: true\n${found.indent}${found.rest}`,
+  ];
 }
 
 test("each production job checks its commit before it reads a secret or deploys", () => {
@@ -714,9 +724,8 @@ test("each production job checks its commit before it reads a secret or deploys"
   assert.deepEqual(ungatedJobs(text), []);
   const found = findGateRunLine(text);
   assert.ok(found, "deploy-production.yml must run release-gate.sh");
-  const { line: run, indent } = found;
-  for (const broken of ["", `${indent}if: false\n${run}`, `${indent}continue-on-error: true\n${run}`]) {
-    assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
+  for (const broken of gateBypassMutations(found)) {
+    assert.notDeepEqual(ungatedJobs(text.replace(found.line, broken)), [], broken || "the gate removed");
   }
 });
 
@@ -726,19 +735,20 @@ test("production tag condition accepts relational operators and rejects unsafe d
   assert.equal(requiresProductionTag("startsWith(github.ref, 'refs/tags/production-') || github.run_number > 0"), false);
 });
 
-test("gate-removal matcher handles quoted and commented release-gate run lines", () => {
-  for (const runLine of [
-    '      run: "bash .github/scripts/release-gate.sh"',
-    "      run: 'bash .github/scripts/release-gate.sh'",
-    "      run: bash .github/scripts/release-gate.sh # required gate",
+test("gate-removal matcher handles quoted, commented, and sequence-item release-gate run lines", () => {
+  for (const gateStep of [
+    ["    - name: Gate", '      run: "bash .github/scripts/release-gate.sh"'],
+    ["    - name: Gate", "      run: 'bash .github/scripts/release-gate.sh'"],
+    ["    - name: Gate", "      run: bash .github/scripts/release-gate.sh # required gate"],
+    ['    - run: "bash .github/scripts/release-gate.sh" # required gate'],
+    ["    - run: 'bash .github/scripts/release-gate.sh'", "      shell: bash"],
   ]) {
     const wf = [
       "jobs:",
       "  deploy_production:",
       "    steps:",
       "    - uses: actions/checkout@fixture",
-      "    - name: Gate",
-      runLine,
+      ...gateStep,
       "    - name: Deploy",
       "      env:",
       "        TOKEN: ${{ secrets.FIXTURE }}",
@@ -747,8 +757,10 @@ test("gate-removal matcher handles quoted and commented release-gate run lines",
     ].join("\n");
     assert.deepEqual(ungatedJobs(wf), []);
     const found = findGateRunLine(wf);
-    assert.ok(found, `expected to find gate line in ${runLine}`);
-    assert.notDeepEqual(ungatedJobs(wf.replace(found.line, "")), []);
+    assert.ok(found, `expected to find gate line in ${gateStep.join(" / ")}`);
+    for (const broken of gateBypassMutations(found)) {
+      assert.notDeepEqual(ungatedJobs(wf.replace(found.line, broken)), [], broken || "the gate removed");
+    }
   }
 });
 
